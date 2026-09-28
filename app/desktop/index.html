@@ -1,0 +1,1408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>probeX</title>
+  <link rel="icon" type="image/png" href="./assets/app-icon.png">
+  <script>
+    // preload.js has already run, so this is available before first paint. The
+    // frameless Linux window has no OS title bar, so the class both reveals
+    // `.system-menu` and reserves its row in the app grid.
+    if (window.probexDesktop && window.probexDesktop.hasCustomTitleBar) {
+      document.documentElement.classList.add('has-custom-titlebar');
+    }
+  </script>
+  <link rel="stylesheet" href="./node_modules/@xterm/xterm/css/xterm.css">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+    <!--
+      Icon set. Every glyph in the shell is one of these <symbol>s, referenced
+      from a button with <svg class="icon"><use href="#i-name"/></svg>. They are
+      drawn on a 24x24 grid with a 2px stroke and inherits `currentColor`, so a
+      button's own colour and hover state drive the icon. Kept inline rather
+      than in a sprite file: the app loads over file:// and this keeps the
+      icons available on the first paint, with no request to fail.
+    -->
+    <svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+      <!-- Icons share one ink box: drawn 3..21 on the 24 grid. The nine below
+           come from upstream at full bleed (2..22) and are scaled to match; the
+           stroke is thickened to 1/0.9 so the scale does not also thin the line. -->
+      <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+      <symbol id="i-square" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/></symbol>
+      <symbol id="i-restore" viewBox="0 0 24 24"><rect x="3" y="8" width="13" height="13" rx="2"/><path d="M8 8V5.5A2.5 2.5 0 0 1 10.5 3h8A2.5 2.5 0 0 1 21 5.5v8a2.5 2.5 0 0 1-2.5 2.5H16"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+      <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+      <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+      <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></symbol>
+      <symbol id="i-console" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 2.5 2.5L7 15"/><path d="M12.5 15H17"/></symbol>
+      <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></g></symbol>
+      <symbol id="i-crosshair" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="i-activity" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></g></symbol>
+      <symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
+      <symbol id="i-arrow-up-down" viewBox="0 0 24 24"><path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M16 8h5V3"/></symbol>
+      <symbol id="i-link" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></g></symbol>
+      <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></symbol>
+      <symbol id="i-external-link" viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
+      <!-- Export is "out of the tray", import is "into the tray": a matched pair
+           that stays readable at 13px, where a bare arrow does not. -->
+      <symbol id="i-export" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></symbol>
+      <symbol id="i-import" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></g></symbol>
+      <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5 19 12 7 19.5z" fill="currentColor" stroke="currentColor"/></symbol>
+      <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6.5" y="4.5" width="3.5" height="15" rx="1.2" fill="currentColor" stroke="none"/><rect x="14" y="4.5" width="3.5" height="15" rx="1.2" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-save" viewBox="0 0 24 24"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6M14 11v6"/></symbol>
+      <symbol id="i-pencil" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M21.2 6.8a2.8 2.8 0 0 0-4-4L3.8 16.2a2 2 0 0 0-.5.8l-1.3 4.4a.5.5 0 0 0 .6.6l4.4-1.3a2 2 0 0 0 .8-.5z"/><path d="m15 5 4 4"/></g></symbol>
+      <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8-4.2-4.1 5.8-.8z"/></symbol>
+      <symbol id="i-star-fill" viewBox="0 0 24 24"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8-4.2-4.1 5.8-.8z" fill="currentColor" stroke="currentColor"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+      <symbol id="i-backspace" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M10 5a2 2 0 0 0-1.34.52l-6.33 5.74a1 1 0 0 0 0 1.48l6.33 5.74A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z"/><path d="m12 9 6 6M18 9l-6 6"/></g></symbol>
+      <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-panel-right" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></symbol>
+      <symbol id="i-book" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></g></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M14.5 21.7a.5.5 0 0 0 .94-.03l6.5-19a.5.5 0 0 0-.63-.63l-19 6.5a.5.5 0 0 0-.03.94l7.93 3.18a2 2 0 0 1 1.11 1.11z"/><path d="m21.85 2.15-10.94 10.94"/></g></symbol>
+      <symbol id="i-zap" viewBox="0 0 24 24"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></symbol>
+      <!-- The decode toggle: two values trading places, which is what "0x⇄" was
+           reaching for but could not say at 13px. -->
+      <symbol id="i-swap" viewBox="0 0 24 24"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></symbol>
+      <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></symbol>
+      <symbol id="i-scan" viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2"/><path d="M16 4h2a2 2 0 0 1 2 2v2"/><path d="M20 16v2a2 2 0 0 1-2 2h-2"/><path d="M8 20H6a2 2 0 0 1-2-2v-2"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5.2l3.4 1.9"/></symbol>
+      <symbol id="i-radio" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.2 19.1 19.1"/></g></symbol>
+      <!-- The USB trident, for the device-tree mode. Drawn here rather than
+           reusing i-link/i-activity because the rail is scanned by shape. -->
+      <symbol id="i-usb" viewBox="0 0 24 24"><path d="M12 21V3"/><path d="m8 7 4-4 4 4"/><path d="M12 14H7.5A3.5 3.5 0 0 1 4 10.5V8"/><circle cx="4" cy="6" r="2"/><path d="M12 17h4.5A3.5 3.5 0 0 0 20 13.5V12"/><rect x="18" y="8" width="4" height="4"/></symbol>
+    </svg>
+  <div class="app-root" data-platform="linux">
+    <nav class="system-menu" aria-label="Application menu">
+      <div class="menu-items">
+        <span>File</span>
+        <span>Edit</span>
+        <span>View</span>
+        <span>Terminal</span>
+        <span>Navigate</span>
+        <span>Help</span>
+      </div>
+      <strong>probeX</strong>
+      <div class="window-dots">
+        <button type="button" class="window-dot" data-window-action="minimize"
+                title="Minimize" aria-label="Minimize"><svg class="icon"><use href="#i-minus"/></svg></button>
+        <button type="button" class="window-dot window-dot-maximize" data-window-action="maximize"
+                title="Maximize" aria-label="Maximize"><svg class="icon"><use href="#i-square"/></svg></button>
+        <button type="button" class="window-dot window-dot-close" data-window-action="close"
+                title="Close" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+    </nav>
+
+    <header class="top-bar">
+      <div class="top-brand">
+        <div class="brand-mark">
+          <img src="./assets/app-icon.png" alt="probeX icon" class="brand-mark-img">
+        </div>
+        <div class="brand-title">probeX</div>
+      </div>
+      <div class="port-leds" id="port-leds" title="Serial port indicators"></div>
+      <div class="top-actions">
+        <button id="open-command-palette" class="toolbar-btn palette-bar-btn" title="Command Palette (Ctrl+P)"><svg class="icon"><use href="#i-terminal"/></svg></button>
+      </div>
+    </header>
+
+    <div class="app-shell">
+      <aside class="activity-rail" aria-label="Workspace navigation">
+        <button class="rail-btn" data-rail-action="sessions" title="Sessions"><svg class="icon"><use href="#i-list"/></svg></button>
+        <button class="rail-btn is-active" data-rail-action="terminal" title="Terminal"><svg class="icon"><use href="#i-terminal"/></svg></button>
+        <button class="rail-btn" data-rail-action="explorer" title="Explorer"><svg class="icon"><use href="#i-folder"/></svg></button>
+        <button class="rail-btn" data-rail-action="analysis" title="Analysis"><svg class="icon"><use href="#i-activity"/></svg></button>
+        <button class="rail-btn" data-rail-action="sms-pdu" title="SMS PDU"><svg class="icon"><use href="#i-message"/></svg></button>
+        <button class="rail-btn" data-rail-action="file-xfer" title="File Transfer"><svg class="icon"><use href="#i-arrow-up-down"/></svg></button>
+        <button class="rail-btn" data-rail-action="editor" title="Editor"><svg class="icon"><use href="#i-pencil"/></svg></button>
+        <button class="rail-btn" data-rail-action="usb-tree" title="USB Device Tree"><svg class="icon"><use href="#i-usb"/></svg></button>
+        <button class="rail-btn" data-rail-action="settings" title="Settings"><svg class="icon"><use href="#i-settings"/></svg></button>
+        <span class="rail-spacer"></span>
+        <button id="collapse-sidebar-btn" class="rail-btn rail-collapse-btn" title="Collapse sidebar"><svg class="icon"><use href="#i-chevron-left"/></svg></button>
+      </aside>
+
+      <div class="sidebar-column">
+        <aside class="left-sidebar">
+          <!-- Every block ships collapsed: the sidebar opens as the menu, and
+               the renderer's setBlockExpanded('') re-states this on boot. The
+               classes are here so that the first paint is the menu too, before
+               any script has run. -->
+          <section id="sidebar-explorer" class="sidebar-block sidebar-explorer is-collapsed">
+            <div class="block-head">
+              <span class="section-label">Explorer</span>
+              <span class="block-head-actions">
+                <button id="explorer-use-active-ssh" class="icon-btn" title="Use active SSH"><svg class="icon"><use href="#i-link"/></svg></button>
+                <button id="explorer-up" class="icon-btn" title="Parent directory"><svg class="icon"><use href="#i-arrow-up"/></svg></button>
+                <button id="explorer-refresh" class="icon-btn" title="Refresh explorer"><svg class="icon"><use href="#i-refresh"/></svg></button>
+                <button id="explorer-follow-terminal" class="icon-btn" title="Follow terminal folder"><svg class="icon"><use href="#i-crosshair"/></svg></button>
+                <button id="explorer-close-session" class="icon-btn session-delete-btn" title="Close current session"><svg class="icon"><use href="#i-x"/></svg></button>
+                <button class="icon-btn sidebar-collapse-btn" data-collapse-block="sidebar-explorer" title="Collapse section"><svg class="icon"><use href="#i-chevron-down"/></svg></button>
+              </span>
+            </div>
+            <div class="block-body">
+              <input id="explorer-path" class="compact-input explorer-path-input" type="text" value="." placeholder="/home/saikia">
+              <details class="explorer-auth-fold">
+                <summary>Fallback SFTP Auth</summary>
+                <div class="explorer-auth-row">
+                  <input id="explorer-password" class="compact-input" type="password" placeholder="SFTP password">
+                  <input id="explorer-key-file" class="compact-input" type="text" placeholder="Key file">
+                </div>
+              </details>
+              <div id="explorer-tree" class="explorer-tree" aria-label="Remote file explorer">
+                <div class="explorer-empty">Use an active SSH session, then refresh.</div>
+              </div>
+              <div class="explorer-actions">
+                <button id="explorer-upload" class="action-btn action-small" type="button">Upload</button>
+                <button id="explorer-download" class="action-btn action-small" type="button">Download</button>
+              </div>
+            </div>
+          </section>
+
+        <section id="sidebar-session-ctrl" class="sidebar-block is-collapsed">
+          <div class="block-head">
+            <span class="section-label">Session Controls</span>
+            <span class="block-head-actions">
+              <button id="refresh-ports" class="icon-btn" title="Refresh serial ports"><svg class="icon"><use href="#i-refresh"/></svg></button>
+              <button class="icon-btn sidebar-collapse-btn" data-collapse-block="sidebar-session-ctrl" title="Collapse section"><svg class="icon"><use href="#i-chevron-down"/></svg></button>
+            </span>
+          </div>
+          <div class="block-body">
+          <div class="recent-ports-row" id="recent-ports-row"></div>
+          <div class="session-ctrl-cards" id="session-ctrl-cards">
+            <div class="empty-note">No active sessions.<br>Connect a device to see controls.</div>
+          </div>
+          <div class="global-actions" id="global-actions">
+            <div class="global-actions-divider"><span>Global Actions</span></div>
+            <div class="action-grid action-grid-global">
+              <button id="build-prompt" class="action-btn action-ai"><svg class="icon"><use href="#i-zap"/></svg>Ask AI</button>
+              <button id="close-session" class="action-btn action-neutral">Close</button>
+            </div>
+          </div>
+          </div>
+        </section>
+
+        <section id="sidebar-quick" class="sidebar-block is-collapsed">
+          <div class="block-head">
+            <span class="section-label">Quick Commands</span>
+            <span class="block-head-actions">
+              <button id="qc-manage-btn" class="icon-btn" title="Manage command library"><svg class="icon"><use href="#i-book"/></svg></button>
+              <button class="icon-btn sidebar-collapse-btn" data-collapse-block="sidebar-quick" title="Collapse section"><svg class="icon"><use href="#i-chevron-down"/></svg></button>
+            </span>
+          </div>
+          <div class="block-body">
+          <div class="qc-search-row">
+            <input id="qc-search" class="compact-input qc-search-input" type="text" placeholder="Filter commands…">
+          </div>
+          <div id="quick-command-list" class="quick-command-list"></div>
+          <div class="qc-footer-row">
+            <button id="qc-add-new-btn" class="action-btn action-small qc-add-btn">+ New</button>
+          </div>
+          </div>
+        </section>
+
+        <section id="sidebar-log-monitor" class="sidebar-block is-collapsed">
+          <div class="block-head">
+            <span class="section-label">Log Monitor</span>
+            <span class="block-head-actions">
+              <button id="log-monitor-toggle" class="icon-btn log-monitor-toggle-btn" title="Start/Stop monitoring"><svg class="icon"><use href="#i-play"/></svg></button>
+              <button id="log-monitor-export" class="icon-btn" title="Export monitor report"><svg class="icon"><use href="#i-export"/></svg></button>
+              <button class="icon-btn sidebar-collapse-btn" data-collapse-block="sidebar-log-monitor" title="Collapse section"><svg class="icon"><use href="#i-chevron-down"/></svg></button>
+            </span>
+          </div>
+          <div class="block-body">
+          <div class="log-monitor-add-row">
+            <input id="log-monitor-keyword-input" class="compact-input log-monitor-input" type="text" placeholder="Keyword(s), comma separated…">
+            <button id="log-monitor-add-btn" class="action-btn action-small log-monitor-add-btn" title="Add keyword">+ Add</button>
+          </div>
+          <div class="log-monitor-options-row">
+            <label class="log-monitor-opt">
+              <input id="log-monitor-case-sensitive" type="checkbox"> Case
+            </label>
+            <label class="log-monitor-opt">
+              <input id="log-monitor-is-regex" type="checkbox"> Regex
+            </label>
+            <label class="log-monitor-opt">
+              <span>Win</span>
+              <input id="log-monitor-context-window" class="compact-input log-monitor-win-select" type="number" value="10" min="1" max="500" step="1">
+            </label>
+            <label class="log-monitor-opt" title="Write the markdown report straight to the configured report directory">
+              <input id="log-monitor-report-dir-toggle" type="checkbox"> Report dir
+            </label>
+          </div>
+          <div id="log-monitor-keyword-list" class="log-monitor-keyword-list">
+            <div class="empty-note">No keywords. Add keywords above to start tracking.</div>
+          </div>
+          <div id="log-monitor-stats" class="log-monitor-stats hidden">
+            <div class="log-monitor-stat-row">
+              <span class="log-monitor-stat-label">Hits</span>
+              <span id="log-monitor-hit-count" class="log-monitor-stat-value">0</span>
+            </div>
+            <div class="log-monitor-stat-row">
+              <span class="log-monitor-stat-label">Lines</span>
+              <span id="log-monitor-line-count" class="log-monitor-stat-value">0</span>
+            </div>
+            <div class="log-monitor-stat-row">
+              <span class="log-monitor-stat-label">Dropped</span>
+              <span id="log-monitor-dropped-count" class="log-monitor-stat-value">0</span>
+            </div>
+            <div class="log-monitor-stat-row">
+              <span class="log-monitor-stat-label">Status</span>
+              <span id="log-monitor-status" class="log-monitor-stat-value log-monitor-status-idle">Idle</span>
+            </div>
+          </div>
+          <div id="log-monitor-last-match" class="log-monitor-last-match hidden"></div>
+          <div id="track-hits" class="track-hits"></div>
+          <div class="log-monitor-actions-row">
+            <button id="log-monitor-clear" class="action-btn action-small action-neutral">Clear All</button>
+            <button id="log-monitor-load-observe" class="action-btn action-small action-neutral">Load Observe…</button>
+          </div>
+          <input id="observe-file-input" type="file" accept=".yaml,.yml" hidden>
+          <input id="config-file-input" type="file" accept=".json,application/json" hidden>
+          </div>
+        </section>
+      </aside>
+
+      <aside class="session-drawer hidden" id="session-drawer" aria-label="Session browser">
+        <div class="drawer-head">
+          <span class="section-label">Sessions</span>
+          <span class="drawer-head-actions">
+            <button id="drawer-refresh-sessions" class="icon-btn" title="Refresh sessions"><svg class="icon"><use href="#i-refresh"/></svg></button>
+            <button id="drawer-close-session-panel" class="icon-btn" title="Close session panel"><svg class="icon"><use href="#i-x"/></svg></button>
+          </span>
+        </div>
+        <div class="drawer-body">
+          <button id="drawer-new-session" class="new-session-btn drawer-new-btn">+ New Session</button>
+          <div id="drawer-session-list" class="session-list"></div>
+          <div id="drawer-recent-label" class="section-label drawer-section-label hidden">Recent</div>
+          <div id="drawer-recent-list" class="session-list"></div>
+        </div>
+      </aside>
+      </div><!-- /.sidebar-column -->
+
+      <div class="sidebar-resize-handle" id="sidebar-resize-handle" title="Drag to resize sidebar"></div>
+
+      <!-- data-active-tab starts on the mode the app opens in, so the matching
+           .header-context-group is visible on first paint instead of waiting
+           for setActiveTab to run at the end of boot. -->
+      <main class="workspace" data-active-tab="terminal">
+        <header class="workspace-header">
+          <!-- One box for the whole workspace, and the only one on this line:
+               the active mode's name, then whatever that mode contributes.
+               Only the group matching [data-active-tab] is shown, so the box
+               holds one mode's contents at a time and swaps wholesale on a
+               switch. The name is static text inside each group rather than a
+               single element the renderer rewrites, which is what keeps the
+               swap pure CSS. Switching modes is the activity rail's job now —
+               the five tabs that used to sit here said the same thing twice.
+               The ids are unchanged from when these lived in the panels' own
+               head rows, so the renderer's lookups still resolve. -->
+          <div class="header-context" id="header-context">
+            <!-- Terminal: live session + the log actions that act on it. -->
+            <div class="header-context-group" data-context="terminal">
+              <span class="header-mode-name">Terminal</span>
+              <span id="terminal-session-badge" class="terminal-session-badge no-session">
+                <span id="terminal-session-badge-text" class="terminal-session-badge-text">No session</span>
+                <button id="close-terminal-session" class="session-close-btn hidden" title="Close current terminal session"><svg class="icon"><use href="#i-x"/></svg></button>
+              </span>
+              <!-- Empty until a scan runs. It is the group's flex sponge, so
+                   when it does hold text it ellipsizes instead of pushing the
+                   buttons right. -->
+              <span id="scan-result" class="info-copy info-copy-sm"></span>
+              <span class="terminal-head-actions">
+                <button id="clear-line-selection-head" class="icon-btn clear-range-btn has-label hidden" title="Clear line selection"><svg class="icon"><use href="#i-backspace"/></svg>Clear</button>
+                <button id="copy-terminal-log" class="icon-btn copy-log-btn has-label" title="Copy log (selected range or full)"><svg class="icon"><use href="#i-copy"/></svg>Copy</button>
+                <button id="export-terminal-log" class="icon-btn export-log-btn has-label" title="Export log"><svg class="icon"><use href="#i-export"/></svg>Export</button>
+              </span>
+            </div>
+
+            <!-- The three modes that own no header controls: the name is the
+                 whole of what they contribute, and the box is what says which
+                 mode the workspace is on. -->
+            <div class="header-context-group" data-context="analysis">
+              <span class="header-mode-name">Analysis</span>
+            </div>
+
+            <div class="header-context-group" data-context="sms-pdu">
+              <span class="header-mode-name">SMS PDU</span>
+            </div>
+
+            <div class="header-context-group" data-context="file-xfer">
+              <span class="header-mode-name">File Xfer</span>
+            </div>
+
+            <!-- Editor: which file is open and how to get it back on the box. -->
+            <div class="header-context-group" data-context="editor">
+              <span class="header-mode-name">Editor</span>
+              <span class="editor-path" id="editor-path" title="Remote file path">No file open</span>
+              <span class="editor-status" id="editor-status"></span>
+              <span class="editor-head-actions">
+                <button id="editor-save-btn" class="icon-btn has-label" title="Save (Ctrl+S)"><svg class="icon"><use href="#i-save"/></svg>Save</button>
+                <button id="editor-reload-btn" class="icon-btn" title="Reload from server"><svg class="icon"><use href="#i-refresh"/></svg></button>
+                <button id="editor-close-btn" class="icon-btn session-delete-btn" title="Close editor"><svg class="icon"><use href="#i-x"/></svg></button>
+              </span>
+            </div>
+
+            <!-- USB tree: what the last scan found, and how complete it is. The
+                 degraded case is stated here, in the row the user is already
+                 looking at, rather than only inside the pane. -->
+            <div class="header-context-group" data-context="usb-tree">
+              <span class="header-mode-name">USB Tree</span>
+              <span class="info-copy info-copy-sm" id="usb-tree-head-status">Not loaded</span>
+            </div>
+          </div>
+
+          <div class="header-toolbar" id="header-toolbar">
+            <span class="at-status-pill" id="at-status-pill" title="AT Panel Off">AT<span class="at-dot"></span></span>
+
+            <button id="decode-toggle" class="icon-btn has-label" title="Toggle numeral decode (hover/select)"><svg class="icon"><use href="#i-swap"/></svg>Decode</button>
+
+            <div class="header-overflow">
+              <button class="icon-btn header-more-btn" id="header-more-btn" title="More actions"><svg class="icon"><use href="#i-more"/></svg></button>
+              <div class="header-overflow-menu hidden" id="header-overflow-menu">
+                <button id="header-clear-terminal" class="menu-item">Clear Terminal</button>
+                <button id="header-clear-range" class="menu-item hidden" data-menu-clear-range>Clear Range</button>
+                <button id="header-export-log" class="menu-item">Export Log</button>
+                <button id="header-export-ai-prompt" class="menu-item">Export AI Prompt</button>
+                <button id="header-focus-analysis" class="menu-item">Focus Analysis</button>
+                <button id="header-toggle-ai-panel" class="menu-item">Toggle AI Panel</button>
+              </div>
+            </div>
+
+            <button id="header-ai-panel-btn" class="icon-btn" title="Toggle AI Panel"><svg class="icon"><use href="#i-panel-right"/></svg></button>
+          </div>
+        </header>
+
+        <section class="main-panel">
+          <section class="panel is-active" data-panel="terminal">
+            <div class="terminal-stage">
+              <div class="terminal-live-panel">
+                <div class="terminal-live-body">
+                  <pre id="xterm-line-numbers" class="xterm-line-numbers" aria-hidden="true"></pre>
+                  <div id="xterm-host" class="xterm-host">
+                    <div id="track-rail" class="track-rail hidden" aria-hidden="true"></div>
+                    <div id="line-jump-marker" class="line-jump-marker hidden" aria-hidden="true"></div>
+                    <!-- Go to line: floated over the terminal's top-left corner,
+                         anchored to the host so it needs no coordinate math. -->
+                    <div id="line-jump-bar" class="line-jump-bar hidden" role="dialog" aria-label="Go to line number">
+                      <span class="line-jump-title">Line</span>
+                      <input id="line-jump-input" class="line-jump-input" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-label="Line number" />
+                      <span id="line-jump-range" class="line-jump-range"></span>
+                      <button id="line-jump-go" class="line-jump-btn is-primary" type="button">Jump</button>
+                      <button id="line-jump-close" class="line-jump-btn" type="button" title="Close (Esc)"><svg class="icon"><use href="#i-x"/></svg></button>
+                    </div>
+                  </div>
+                  <div id="decode-popup" class="hidden">
+                    <div class="decode-popup-header">
+                      <span class="decode-popup-title">Decode</span>
+                      <span class="decode-popup-actions">
+                        <button id="decode-popup-pin" class="decode-popup-btn" title="Pin popup"><svg class="icon"><use href="#i-pin"/></svg></button>
+                        <button id="decode-popup-close" class="decode-popup-btn" title="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+                      </span>
+                    </div>
+                    <div id="decode-popup-results"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div id="at-composer-dock" class="composer-shell input-dock is-hidden" aria-hidden="true">
+              <div class="command-row">
+                <span class="mode-group mode-group-inline" id="at-mode-group">
+                  <button class="mode-chip is-active" id="at-text-mode">TXT</button>
+                  <button class="mode-chip" id="at-hex-mode">HEX</button>
+                </span>
+                <input class="terminal-input" id="terminal-input" type="text" value="AT+CSQ" aria-label="Serial input" placeholder="Type command… Enter to send, ↑/↓ history">
+                <button class="send-btn" id="send-command">Send</button>
+              </div>
+              <details class="script-block">
+                <summary>Script runner</summary>
+                <textarea id="script-lines" class="script-input" placeholder="AT&#10;ATI&#10;AT+CSQ"></textarea>
+                <div class="script-row">
+                  <label class="inline-input">
+                    <span>Script delay (ms)</span>
+                    <input id="script-delay" class="compact-input" type="number" value="200" min="0">
+                  </label>
+                  <input id="script-file-input" type="file" accept=".txt,.log,.cfg,.at,.csv" hidden>
+                  <button id="import-script-file" class="toolbar-btn">Import Script</button>
+                  <button id="send-script" class="toolbar-btn">Send Script</button>
+                </div>
+              </details>
+              <details class="script-block" id="send-file-block">
+                <summary>Send file</summary>
+                <div class="script-row">
+                  <button id="send-file-select" class="toolbar-btn">Select File</button>
+                  <span id="send-file-name" class="send-file-name">No file selected</span>
+                </div>
+                <div class="script-row">
+                  <label class="inline-input">
+                    <span>Mode</span>
+                    <select id="send-file-protocol" class="compact-select">
+                      <option value="bridge">Raw stream (keep session open)</option>
+                      <option value="raw">Raw via CLI</option>
+                      <option value="xmodem">XMODEM</option>
+                      <option value="ymodem">YMODEM</option>
+                      <option value="zmodem">ZMODEM</option>
+                    </select>
+                  </label>
+                  <label class="inline-input" id="send-file-chunk-wrap">
+                    <span>Chunk delay (ms)</span>
+                    <input id="send-file-chunk-delay" class="compact-input" type="number" value="0" min="0">
+                  </label>
+                  <button id="send-file-send" class="toolbar-btn" disabled>Send</button>
+                  <button id="send-file-cancel" class="toolbar-btn hidden">Cancel</button>
+                </div>
+                <div id="send-file-progress" class="send-progress hidden">
+                  <div class="send-progress-track"><div id="send-file-bar" class="send-progress-fill"></div></div>
+                  <span id="send-file-progress-label" class="send-progress-label">0%</span>
+                </div>
+                <div id="send-file-status" class="send-file-status"></div>
+              </details>
+            </div>
+          </section>
+
+          <section class="panel" data-panel="analysis">
+            <div id="analysis-summary" class="summary-card"></div>
+            <div class="analysis-stack">
+              <div class="console-tabs">
+                <button class="console-tab is-active" data-console-tab="output">Output</button>
+                <button class="console-tab" data-console-tab="device">Device</button>
+                <button class="console-tab" data-console-tab="ai">AI Trace</button>
+                <button class="console-tab" data-console-tab="monitor">Monitor</button>
+                <button class="console-tab" data-console-tab="scan">Scan</button>
+              </div>
+              <pre class="terminal-viewport terminal-secondary" id="analysis-console"></pre>
+              <div id="analysis-detail" class="analysis-detail hidden"></div>
+            </div>
+          </section>
+
+          <section class="panel" data-panel="sms-pdu">
+            <div class="sms-pdu-grid">
+              <!-- Encode Column -->
+              <div class="sms-pdu-card">
+                <div class="sms-pdu-card-head">
+                  <span class="section-label">Encode SMS-SUBMIT</span>
+                  <span class="info-copy">Generate PDU for AT+CMGS</span>
+                </div>
+                <div class="sms-pdu-card-body">
+                  <label class="sms-field">
+                    <span>Destination Number (DA)</span>
+                    <input id="sms-encode-da" class="compact-input" type="text" placeholder="+8613800138000">
+                  </label>
+                  <label class="sms-field">
+                    <span>Message Text</span>
+                    <textarea id="sms-encode-text" class="sms-textarea" rows="3" placeholder="Hello"></textarea>
+                  </label>
+                  <div class="sms-field-row">
+                    <label class="sms-field sms-field-half">
+                      <span>SMSC (optional)</span>
+                      <input id="sms-encode-smsc" class="compact-input" type="text" placeholder="SIM default">
+                    </label>
+                    <label class="sms-field sms-field-half">
+                      <span>DCS (auto if empty)</span>
+                      <select id="sms-encode-dcs" class="compact-select">
+                        <option value="">Auto-detect</option>
+                        <option value="0x00">0x00 — GSM 7-bit</option>
+                        <option value="0x08">0x08 — UCS-2</option>
+                        <option value="0x04">0x04 — 8-bit data</option>
+                        <option value="0x10">0x10 — GSM 7-bit (Flash)</option>
+                        <option value="0x18">0x18 — UCS-2 (Flash)</option>
+                      </select>
+                    </label>
+                  </div>
+                  <button id="sms-encode-btn" class="action-btn action-primary">Encode PDU</button>
+                  <div id="sms-encode-result" class="sms-result hidden">
+                    <div class="sms-result-head">
+                      <span class="info-copy">PDU Hex</span>
+                      <button class="icon-btn sms-copy-btn" data-target="sms-encode-pdu-hex" title="Copy PDU"><svg class="icon"><use href="#i-copy"/></svg></button>
+                    </div>
+                    <pre id="sms-encode-pdu-hex" class="sms-pdu-output"></pre>
+                    <div id="sms-encode-meta" class="sms-meta"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Decode Column -->
+              <div class="sms-pdu-card">
+                <div class="sms-pdu-card-head">
+                  <span class="section-label">Decode SMS-DELIVER</span>
+                  <span class="info-copy">Parse AT+CMGL / AT+CMGR output</span>
+                </div>
+                <div class="sms-pdu-card-body">
+                  <label class="sms-field">
+                    <span>PDU Hex String</span>
+                    <textarea id="sms-decode-pdu" class="sms-textarea sms-pdu-input" rows="5" placeholder="Paste PDU hex or AT command response line..."></textarea>
+                  </label>
+                  <button id="sms-decode-btn" class="action-btn action-primary">Decode PDU</button>
+                  <div id="sms-decode-result" class="sms-result hidden">
+                    <div id="sms-decode-fields" class="sms-decode-fields"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel" data-panel="file-xfer">
+            <div class="file-xfer-grid">
+              <!-- Connection block -->
+              <div class="file-xfer-conn">
+                <div class="file-xfer-card-head">
+                  <span class="section-label">Connection</span>
+                </div>
+                <div class="file-xfer-card-body">
+                  <div class="fx-connection-status">
+                    <span id="fx-connection-label">No remote target selected.</span>
+                    <button id="fx-use-active-ssh" class="action-btn action-small" type="button">Use Active SSH</button>
+                  </div>
+                  <div class="ns-type-tabs" style="margin:0">
+                    <button class="ns-type-tab is-active" data-xfer-proto="ftp">FTP</button>
+                    <button class="ns-type-tab" data-xfer-proto="sftp">SFTP</button>
+                  </div>
+                  <div class="ns-config-row" style="margin-top:8px">
+                    <div class="ns-field ns-field-wide">
+                      <span class="ns-field-label">Host</span>
+                      <input id="fx-host" class="compact-input" type="text" placeholder="192.168.1.1">
+                    </div>
+                    <div class="ns-field">
+                      <span class="ns-field-label">Port</span>
+                      <input id="fx-port" class="compact-input" type="number" value="21" min="1" max="65535">
+                    </div>
+                  </div>
+                  <div class="ns-config-row">
+                    <div class="ns-field">
+                      <span class="ns-field-label">Username</span>
+                      <input id="fx-user" class="compact-input" type="text" placeholder="anonymous">
+                    </div>
+                    <div class="ns-field">
+                      <span class="ns-field-label">Password</span>
+                      <input id="fx-password" class="compact-input" type="password" placeholder="Password">
+                    </div>
+                  </div>
+                  <!-- SFTP-only fields -->
+                  <div id="fx-sftp-extra" class="hidden">
+                    <div class="ns-config-row">
+                      <div class="ns-field ns-field-wide">
+                        <span class="ns-field-label">Private Key Path (optional)</span>
+                        <input id="fx-key-file" class="compact-input" type="text" placeholder="~/.ssh/id_rsa">
+                      </div>
+                    </div>
+                    <div class="ns-config-row">
+                      <div class="ns-field">
+                        <label class="toggle-label"><input id="fx-strict-check" type="checkbox" checked> Strict Host Key Check</label>
+                      </div>
+                    </div>
+                  </div>
+                  <!-- FTP-only fields -->
+                  <div id="fx-ftp-extra">
+                    <div class="ns-config-row">
+                      <div class="ns-field">
+                        <label class="toggle-label"><input id="fx-passive" type="checkbox" checked> Passive Mode</label>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Operations block -->
+              <div class="file-xfer-ops">
+                <div class="file-xfer-card file-xfer-browser">
+                  <div class="file-xfer-card-head fx-browser-head">
+                    <span class="section-label">Remote Explorer</span>
+                    <div class="fx-browser-actions">
+                      <button id="fx-up-btn" class="icon-btn" title="Parent directory"><svg class="icon"><use href="#i-arrow-up"/></svg></button>
+                      <button id="fx-refresh-btn" class="icon-btn" title="Refresh directory"><svg class="icon"><use href="#i-refresh"/></svg></button>
+                    </div>
+                  </div>
+                  <div class="file-xfer-card-body">
+                    <label class="sms-field">
+                      <span>Current Path</span>
+                      <input id="fx-current-path" class="compact-input" type="text" value="." placeholder="/home/user">
+                    </label>
+                    <div id="fx-tree" class="fx-tree" aria-label="Remote file tree">
+                      <div class="fx-tree-empty">Connect and refresh to browse remote files.</div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- List -->
+                <div class="file-xfer-card">
+                  <div class="file-xfer-card-head">
+                    <span class="section-label">List Directory</span>
+                  </div>
+                  <div class="file-xfer-card-body">
+                    <label class="sms-field">
+                      <span>Remote Path</span>
+                      <input id="fx-list-path" class="compact-input" type="text" value="." placeholder=".">
+                    </label>
+                    <button id="fx-list-btn" class="action-btn action-primary">List</button>
+                    <pre id="fx-list-output" class="fx-output hidden"></pre>
+                  </div>
+                </div>
+
+                <!-- Upload -->
+                <div class="file-xfer-card">
+                  <div class="file-xfer-card-head">
+                    <span class="section-label">Upload</span>
+                  </div>
+                  <div class="file-xfer-card-body">
+                    <label class="sms-field">
+                      <span>Local File Path</span>
+                      <div class="fx-path-picker">
+                        <input id="fx-upload-local" class="compact-input" type="text" placeholder="/path/to/local.file">
+                        <button id="fx-upload-local-browse" class="icon-btn" type="button" title="Choose local file"><svg class="icon"><use href="#i-folder"/></svg></button>
+                      </div>
+                    </label>
+                    <label class="sms-field">
+                      <span>Remote File Path</span>
+                      <input id="fx-upload-remote" class="compact-input" type="text" placeholder="/remote/path/file.name">
+                    </label>
+                    <button id="fx-upload-btn" class="action-btn action-primary">Upload</button>
+                    <div id="fx-upload-progress" class="fx-progress hidden" aria-label="Upload progress">
+                      <div class="fx-progress-bar"></div>
+                      <span>Uploading...</span>
+                    </div>
+                    <pre id="fx-upload-output" class="fx-output hidden"></pre>
+                  </div>
+                </div>
+
+                <!-- Download -->
+                <div class="file-xfer-card">
+                  <div class="file-xfer-card-head">
+                    <span class="section-label">Download</span>
+                  </div>
+                  <div class="file-xfer-card-body">
+                    <label class="sms-field">
+                      <span>Remote File Path</span>
+                      <input id="fx-download-remote" class="compact-input" type="text" placeholder="/remote/path/file.name">
+                    </label>
+                    <label class="sms-field">
+                      <span>Local File Path</span>
+                      <div class="fx-path-picker">
+                        <input id="fx-download-local" class="compact-input" type="text" placeholder="/path/to/local.file">
+                        <button id="fx-download-local-browse" class="icon-btn" type="button" title="Choose save location"><svg class="icon"><use href="#i-folder"/></svg></button>
+                      </div>
+                    </label>
+                    <button id="fx-download-btn" class="action-btn action-primary">Download</button>
+                    <div id="fx-download-progress" class="fx-progress hidden" aria-label="Download progress">
+                      <div class="fx-progress-bar"></div>
+                      <span>Downloading...</span>
+                    </div>
+                    <pre id="fx-download-output" class="fx-output hidden"></pre>
+                  </div>
+                </div>
+
+                <!-- Delete -->
+                <div class="file-xfer-card">
+                  <div class="file-xfer-card-head">
+                    <span class="section-label">Delete</span>
+                  </div>
+                  <div class="file-xfer-card-body">
+                    <label class="sms-field">
+                      <span>Remote File Path</span>
+                      <input id="fx-delete-remote" class="compact-input" type="text" placeholder="/remote/path/file.name">
+                    </label>
+                    <button id="fx-delete-btn" class="action-btn action-danger">Delete</button>
+                    <pre id="fx-delete-output" class="fx-output hidden"></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel" data-panel="editor">
+            <div class="editor-stage">
+              <div class="editor-body">
+                <div id="editor-empty" class="editor-empty">
+                  <div class="editor-empty-title">Remote Text Editor</div>
+                  <div class="editor-empty-copy">Double-click a file in the Explorer tree to open it here. Save writes changes back to the server over SFTP.</div>
+                </div>
+                <textarea id="editor-textarea" class="editor-textarea hidden" spellcheck="false" aria-label="File editor" wrap="off"></textarea>
+              </div>
+            </div>
+          </section>
+
+          <!-- USB device tree. Read-only by design: nothing on this page opens
+               a port, asserts DTR or writes to a device. The only action that
+               leaves it is "open a session on this port", which hands the port
+               to the existing terminal flow. -->
+          <section class="panel" data-panel="usb-tree">
+            <div class="usb-stage">
+              <div class="usb-bar">
+                <div class="usb-bar-main">
+                  <span class="usb-bar-title">USB Device Tree</span>
+                  <span class="info-copy info-copy-sm" id="usb-tree-meta"></span>
+                </div>
+                <div class="usb-bar-actions">
+                  <input id="usb-tree-filter" class="compact-input usb-filter" type="text" placeholder="Filter nodes…" aria-label="Filter USB tree nodes">
+                  <button id="usb-tree-expand" class="icon-btn has-label" title="Expand all branches">Expand</button>
+                  <button id="usb-tree-collapse" class="icon-btn has-label" title="Collapse to host controllers">Collapse</button>
+                  <button id="usb-tree-copy" class="icon-btn" title="Copy the tree as indented text"><svg class="icon"><use href="#i-copy"/></svg></button>
+                  <button id="usb-tree-refresh" class="icon-btn" title="Rescan the USB bus"><svg class="icon"><use href="#i-refresh"/></svg></button>
+                </div>
+              </div>
+
+              <!-- Filled from the backend's detail_note when the platform could
+                   not supply raw descriptors. Empty and hidden otherwise: the
+                   degradation is stated, never implied. -->
+              <div id="usb-tree-note" class="usb-note hidden"></div>
+
+              <div class="usb-split">
+                <div id="usb-tree-list" class="usb-list" role="tree" aria-label="USB device tree"></div>
+                <div id="usb-tree-detail" class="usb-detail">
+                  <div class="usb-detail-empty" id="usb-tree-detail-empty">
+                    Select a node to see its descriptors, its driver and the evidence behind each label.
+                  </div>
+                  <div id="usb-tree-detail-body" class="usb-detail-body hidden"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </section>
+      </main>
+
+      <aside id="ai-assistant-panel" class="ai-assistant-panel is-collapsed">
+        <div class="ai-panel-head">
+          <span class="section-label">probeX Assistant</span>
+          <div class="ai-panel-head-actions">
+            <select id="ai-tool-select" class="ai-tool-select" title="AI tool">
+              <option value="claude">Claude</option>
+              <option value="codex">Codex</option>
+              <option value="copilot">Copilot</option>
+            </select>
+            <button id="toggle-console" class="icon-btn" title="Collapse/Expand AI panel"><svg class="icon"><use href="#i-chevron-right"/></svg></button>
+          </div>
+        </div>
+        <div id="chat-thread" class="chat-thread" aria-live="polite"></div>
+        <!-- Shown only while an AI task holds the session. The point is that the
+             human can see the port is not theirs right now, and take it back. -->
+        <div id="ai-agent-banner" class="agent-banner hidden" role="status">
+          <span class="agent-banner-dot"></span>
+          <span class="agent-banner-text">AI 操作中 · 串口输入已锁定</span>
+          <button id="ai-agent-stop" class="agent-banner-stop">停止并收回</button>
+        </div>
+        <div class="chat-input-bar">
+          <textarea id="ai-question-input"
+                    placeholder="Ask about the current debug session…"
+                    rows="2"
+                    aria-label="AI question input"></textarea>
+          <div class="chat-input-actions">
+            <div class="ctx-toggles">
+              <label class="ctx-toggle" title="Include hardware info">
+                <input type="checkbox" id="ctx-hw" checked> <span>HW</span>
+              </label>
+              <label class="ctx-toggle" title="Include terminal log">
+                <input type="checkbox" id="ctx-log" checked> <span>Log</span>
+              </label>
+              <!-- Grants the AI write access to this session. Deliberately not
+                   persisted: a per-session grant that survives a restart is a
+                   grant nobody remembers giving. -->
+              <label class="ctx-toggle ctx-toggle-drive"
+                     title="让 AI 直接操作当前串口（可随时收回；危险命令仍需确认）">
+                <input type="checkbox" id="ai-drive-toggle"> <span>AI 操作</span>
+              </label>
+            </div>
+            <button id="ai-send-btn" class="ai-send-btn">Ask</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="status-bar" aria-label="Runtime status">
+      <span class="status-item" id="footer-runtime"><span class="status-dot"></span>probeX</span>
+      <span class="status-item" id="footer-session"><span class="status-dot"></span>No session</span>
+      <span class="status-spacer"></span>
+      <span class="status-item" id="footer-markers">Markers 0</span>
+      <span class="status-item" id="footer-mode">Text</span>
+      <span class="status-item" id="footer-platform">Linux</span>
+      <!-- Filled from window.probexDesktop.appVersion on boot; never hardcode. -->
+      <span class="status-item" id="footer-version">v—</span>
+    </footer>
+
+    <div id="command-palette" class="palette-shell hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
+      <div class="palette-panel">
+        <input id="palette-input" class="palette-input" type="text" placeholder="Type a command…">
+        <div id="palette-list" class="palette-list"></div>
+        <div class="palette-hint">Enter: run • Esc: close • ↑/↓: navigate</div>
+      </div>
+    </div>
+
+    <div id="settings-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-label="Settings">
+      <div class="settings-window">
+        <div class="settings-window-head">
+          <div>
+            <span class="section-label">Settings</span>
+            <div class="settings-window-title">Runtime Preferences</div>
+          </div>
+          <button id="settings-modal-close" class="icon-btn" title="Close Settings"><svg class="icon"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="summary-card settings-page-card">
+          <div class="summary-row"><span class="summary-key">Scope</span><span class="summary-value">Desktop App</span></div>
+          <div id="settings-save-status" class="settings-save-status" aria-live="polite">Profile sync status: idle</div>
+        </div>
+        <div class="settings-page-stack">
+          <div class="settings-layout">
+            <section class="settings-card">
+              <h3 class="settings-card-title">Input Behavior</h3>
+              <p class="settings-card-desc">Control automatic AT workflow behavior.</p>
+              <div class="settings-card-body">
+                <label class="toggle-label"><input id="setting-auto-open-at-panel" type="checkbox"> Auto open AT panel for AT ports</label>
+              </div>
+            </section>
+
+            <section class="settings-card">
+              <h3 class="settings-card-title">AT Panel</h3>
+              <p class="settings-card-desc">Instantly show or hide the AT command composer at the bottom of terminal view.</p>
+              <div class="settings-card-body">
+                <label class="toggle-label"><input id="setting-at-panel-visible" type="checkbox"> Show AT panel now</label>
+              </div>
+            </section>
+
+            <section class="settings-card settings-card-wide">
+              <h3 class="settings-card-title">Reconnect</h3>
+              <p class="settings-card-desc">Auto-reconnect behavior when the serial connection drops unexpectedly.</p>
+              <div class="settings-card-body">
+                <label class="toggle-label"><input id="setting-auto-reconnect" type="checkbox" checked> Auto reconnect on failure</label>
+                <label class="inline-input">
+                  <span>Delay (ms)</span>
+                  <input id="setting-reconnect-delay" class="compact-input" type="number" value="2200" min="250" step="100">
+                </label>
+                <label class="inline-input">
+                  <span>Max attempts</span>
+                  <input id="setting-reconnect-attempts" class="compact-input" type="number" value="5" min="1" max="30">
+                </label>
+              </div>
+            </section>
+
+            <section class="settings-card settings-card-wide">
+              <h3 class="settings-card-title">Export</h3>
+              <p class="settings-card-desc">Choose where logs are written when exporting from terminal and analysis views.</p>
+              <div class="settings-card-body">
+                <input id="export-dir-input" class="compact-input" type="text" placeholder="Export path (optional)">
+                <div class="info-copy">Leave empty to use the default exports directory.</div>
+              </div>
+            </section>
+
+            <section class="settings-card settings-card-wide">
+              <div class="settings-card-head-row">
+                <div>
+                  <h3 class="settings-card-title">Terminal Display</h3>
+                  <p class="settings-card-desc">Text size of the serial terminal, in pixels (8–32). Only the terminal text scales — the sidebar, composer and dialogs keep their size.</p>
+                </div>
+                <div class="settings-card-head-actions">
+                  <button id="terminal-font-minus" class="action-btn action-small" type="button" title="Zoom terminal text out">A−</button>
+                  <button id="terminal-font-plus" class="action-btn action-small" type="button" title="Zoom terminal text in">A+</button>
+                </div>
+              </div>
+              <div class="settings-card-body">
+                <label class="inline-input">
+                  <span>Font size (px)</span>
+                  <input id="setting-terminal-font-size" class="compact-input" type="number" value="12" min="8" max="32" step="1">
+                </label>
+                <div class="info-copy"><strong>Ctrl</strong> + <strong>+</strong> zooms in, <strong>Ctrl</strong> + <strong>−</strong> zooms out, <strong>Ctrl</strong> + <strong>0</strong> restores the default. Applies to every open terminal immediately.</div>
+              </div>
+            </section>
+
+            <section class="settings-card settings-card-wide">
+              <h3 class="settings-card-title">Terminal Buffer</h3>
+              <p class="settings-card-desc">History lines retained per terminal for long serial logs. Clamped to 1000–200000; values above ~100000 use a lot of memory, so prefer exporting a log file.</p>
+              <div class="settings-card-body">
+                <label class="inline-input">
+                  <span>Scrollback lines</span>
+                  <input id="setting-scrollback" class="compact-input" type="number" value="20000" min="1000" max="200000" step="1000">
+                </label>
+                <div class="info-copy">Applies to new terminals and the current one immediately.</div>
+              </div>
+            </section>
+
+            <section class="settings-card settings-card-wide">
+              <h3 class="settings-card-title">Keyword Tracker</h3>
+              <p class="settings-card-desc">Default context window for the Log Monitor keyword tracker, in lines before and after each hit (1–500). "Report dir" writes markdown reports straight to the directory below instead of prompting.</p>
+              <div class="settings-card-body">
+                <label class="inline-input">
+                  <span>Window size (lines)</span>
+                  <input id="setting-track-window" class="compact-input" type="number" value="10" min="1" max="500" step="1">
+                </label>
+                <label class="inline-input">
+                  <span>Report directory</span>
+                  <input id="setting-track-report-dir" class="compact-input" type="text" placeholder="~/probex-reports" spellcheck="false">
+                </label>
+                <div class="info-copy">Supports <code>~</code>, absolute paths, or paths relative to the project root. Leave empty to always prompt.</div>
+              </div>
+            </section>
+
+            <section class="settings-card settings-card-wide">
+              <div class="settings-card-head-row">
+                <div>
+                  <h3 class="settings-card-title">MCP Server</h3>
+                  <p class="settings-card-desc">Expose this tool to AI assistants over the Model Context Protocol (stdio JSON-RPC). Tools: serial_list_ports, serial_send, ssh_exec, scan_log, skill_search.</p>
+                </div>
+                <div class="settings-card-head-actions">
+                  <button id="mcp-copy-btn" class="action-btn action-small" type="button">Copy .mcp.json</button>
+                  <button id="mcp-write-btn" class="action-btn action-small" type="button">Write .mcp.json</button>
+                </div>
+              </div>
+              <div class="settings-card-body">
+                <div id="mcp-command" class="info-copy mcp-command">Resolving MCP server…</div>
+                <textarea id="mcp-snippet" class="script-input mcp-snippet" readonly spellcheck="false" aria-label="MCP config snippet"></textarea>
+                <span id="mcp-status" class="editor-test-status"></span>
+              </div>
+            </section>
+
+            <section class="settings-card settings-card-wide">
+              <div class="settings-card-head-row">
+                <div>
+                  <h3 class="settings-card-title">Data Directory</h3>
+                  <p class="settings-card-desc">Where profiles, exports, backups and recent sessions are stored.</p>
+                </div>
+                <div class="settings-card-head-actions">
+                  <button id="open-data-dir-btn" class="action-btn action-small" type="button">Open Data Directory</button>
+                  <button id="open-exports-dir-btn" class="action-btn action-small" type="button">Open Exports</button>
+                </div>
+              </div>
+              <div class="settings-card-body">
+                <div id="data-dir-path" class="info-copy">—</div>
+              </div>
+            </section>
+
+            <section class="settings-card settings-card-wide">
+              <div class="settings-card-head-row">
+                <div>
+                  <h3 class="settings-card-title">Config Backup</h3>
+                  <p class="settings-card-desc">Export or import quick commands, highlight rules and serial defaults. A snapshot of the current config is saved before an import.</p>
+                </div>
+                <div class="settings-card-head-actions">
+                  <button id="config-export-btn" class="action-btn action-small" type="button">Export Config</button>
+                  <button id="config-import-btn" class="action-btn action-small" type="button">Import Config</button>
+                </div>
+              </div>
+              <div class="settings-card-body">
+                <span id="config-io-status" class="editor-test-status"></span>
+              </div>
+            </section>
+
+            <section class="settings-card settings-card-wide">
+              <div class="settings-card-head-row">
+                <div>
+                  <h3 class="settings-card-title">Editor Preferences</h3>
+                  <p class="settings-card-desc">Choose the external editor used to open files on this machine.</p>
+                </div>
+                <button id="editor-detect-btn" class="action-btn action-small" type="button">Detect Available Editors</button>
+              </div>
+              <div class="settings-card-body">
+                <label class="inline-input">
+                  <span>Default editor</span>
+                  <select id="editor-default-select" class="compact-select">
+                    <option value="">Auto (first available)</option>
+                  </select>
+                </label>
+                <label class="inline-input">
+                  <span>Custom editor path</span>
+                  <input id="editor-custom-path" class="compact-input" type="text" placeholder="/usr/bin/vim" spellcheck="false">
+                </label>
+                <div class="editor-test-row">
+                  <button id="editor-test-btn" class="action-btn action-small" type="button">Test</button>
+                  <span id="editor-test-status" class="editor-test-status"></span>
+                </div>
+                <div id="editor-availability-list" class="editor-availability-list">
+                  <div class="empty-note">Click "Detect Available Editors" to scan this system.</div>
+                </div>
+                <div class="info-copy" style="margin-top:8px">Terminal editors open in a new terminal window; GUI editors run detached.</div>
+              </div>
+            </section>
+
+            <section id="highlight-rules-card" class="settings-card settings-card-full is-collapsed">
+              <div class="settings-card-head-row">
+                <div class="settings-card-head-main">
+                  <h3 class="settings-card-title">
+                    <button id="highlight-rules-head" class="settings-card-title-btn" type="button" aria-expanded="false" aria-controls="highlight-rules-body">Highlight Rules<span id="highlight-rules-count" class="settings-card-count">0</span></button>
+                  </h3>
+                  <p class="settings-card-desc">Define text patterns to color in the terminal. Rules are matched in order; first match wins.</p>
+                </div>
+                <div class="settings-card-head-actions">
+                  <button id="highlight-add-rule" class="action-btn action-small" type="button">+ Add Rule</button>
+                  <button id="highlight-collapse-btn" class="icon-btn settings-collapse-btn" type="button" title="Expand section" aria-expanded="false" aria-controls="highlight-rules-body"><svg class="icon"><use href="#i-chevron-down"/></svg></button>
+                </div>
+              </div>
+              <div id="highlight-rules-body" class="settings-card-body">
+                <div id="highlight-rules-list" class="highlight-rules-list">
+                  <div class="empty-note">No custom highlight rules. Click "+ Add Rule" to create one.</div>
+                </div>
+                <div class="info-copy" style="margin-top:8px">Changes take effect immediately. Rules are saved with your profile.</div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="new-session-modal" class="ns-overlay hidden" role="dialog" aria-modal="true" aria-label="New Session">
+      <div class="ns-panel">
+        <div class="ns-header">
+          <span class="ns-title">New Session</span>
+          <button id="ns-close" class="icon-btn ns-close-btn" title="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+        </div>
+
+        <!-- Session type tabs -->
+        <div class="ns-type-tabs">
+          <button class="ns-type-tab is-active" data-ns-type="serial">Serial</button>
+          <button class="ns-type-tab" data-ns-type="ssh">SSH</button>
+          <button class="ns-type-tab" data-ns-type="telnet">Telnet</button>
+          <button class="ns-type-tab" data-ns-type="rdp">RDP</button>
+        </div>
+
+        <!-- Serial config (shown when Serial tab active) -->
+        <div id="ns-serial-fields" class="ns-type-fields">
+        <div class="ns-section-label">Available Ports</div>
+        <div id="ns-port-list" class="ns-port-list">
+          <div class="ns-loading">Scanning…</div>
+        </div>
+
+        <div id="ns-recent-wrap" class="ns-recent-wrap hidden">
+          <div class="ns-section-label">Recent</div>
+          <div id="ns-recent-list" class="ns-recent-list"></div>
+        </div>
+
+        <div class="ns-config-row">
+          <div class="ns-field">
+            <span class="ns-field-label">Baud Rate</span>
+            <select id="ns-baud" class="compact-select">
+              <option value="9600">9600</option>
+              <option value="19200">19200</option>
+              <option value="38400">38400</option>
+              <option value="57600">57600</option>
+              <option value="115200" selected>115200</option>
+              <option value="230400">230400</option>
+              <option value="460800">460800</option>
+              <option value="921600">921600</option>
+            </select>
+          </div>
+          <div class="ns-field">
+            <span class="ns-field-label">Data Bits</span>
+            <select id="ns-bytesize" class="compact-select">
+              <option value="8" selected>8 bits</option>
+              <option value="7">7 bits</option>
+              <option value="6">6 bits</option>
+              <option value="5">5 bits</option>
+            </select>
+          </div>
+          <div class="ns-field">
+            <span class="ns-field-label">Parity</span>
+            <select id="ns-parity" class="compact-select">
+              <option value="N" selected>None</option>
+              <option value="E">Even</option>
+              <option value="O">Odd</option>
+              <option value="M">Mark</option>
+              <option value="S">Space</option>
+            </select>
+          </div>
+        </div>
+        <div class="ns-config-row">
+          <div class="ns-field">
+            <span class="ns-field-label">Stop Bits</span>
+            <select id="ns-stopbits" class="compact-select">
+              <option value="1" selected>1 bit</option>
+              <option value="1.5">1.5 bits</option>
+              <option value="2">2 bits</option>
+            </select>
+          </div>
+          <div class="ns-field">
+            <span class="ns-field-label">Line Ending</span>
+            <select id="ns-line-ending" class="compact-select">
+              <option value="crlf" selected>CRLF</option>
+              <option value="lf">LF</option>
+              <option value="cr">CR</option>
+              <option value="none">None</option>
+            </select>
+          </div>
+          <div class="ns-field ns-flow-toggles">
+            <span class="ns-field-label">Flow Control</span>
+            <div class="ns-toggle-row">
+              <label class="toggle-label"><input id="ns-rtscts" type="checkbox"> RTS/CTS</label>
+              <label class="toggle-label"><input id="ns-xonxoff" type="checkbox"> XON/XOFF</label>
+            </div>
+          </div>
+        </div>
+
+        <div id="ns-selected-info" class="ns-selected-info hidden">
+          <span id="ns-selected-label"></span>
+        </div>
+        </div><!-- /ns-serial-fields -->
+
+        <!-- SSH config (shown when SSH tab active) -->
+        <div id="ns-ssh-fields" class="ns-type-fields hidden">
+          <div class="ns-ssh-presets">
+            <button class="ns-preset-btn is-active" type="button" data-ssh-preset="server">Server</button>
+            <button class="ns-preset-btn" type="button" data-ssh-preset="module">Module</button>
+            <button class="ns-preset-btn" type="button" data-ssh-preset="custom">Custom</button>
+          </div>
+          <div class="ns-config-row">
+            <div class="ns-field ns-field-wide">
+              <span class="ns-field-label">Host</span>
+              <input id="ns-ssh-host" class="compact-input" type="text" placeholder="192.168.1.1 or hostname">
+            </div>
+            <div class="ns-field">
+              <span class="ns-field-label">Port</span>
+              <input id="ns-ssh-port" class="compact-input" type="number" value="22" min="1" max="65535">
+            </div>
+          </div>
+          <div class="ns-config-row">
+            <div class="ns-field">
+              <span class="ns-field-label">Username</span>
+              <input id="ns-ssh-user" class="compact-input" type="text" placeholder="Prompt in terminal">
+            </div>
+            <div class="ns-field">
+              <span class="ns-field-label">Auth Method</span>
+              <select id="ns-ssh-auth-method" class="compact-select">
+                <option value="prompt">Prompt in Terminal</option>
+                <option value="password">Password</option>
+                <option value="key">Key File</option>
+                <option value="agent">SSH Agent / Config</option>
+              </select>
+            </div>
+          </div>
+          <div class="ns-config-row" id="ns-ssh-password-row">
+            <div class="ns-field ns-field-wide">
+              <span class="ns-field-label">Password</span>
+              <input id="ns-ssh-password" class="compact-input" type="password" placeholder="SSH password">
+            </div>
+          </div>
+          <div class="ns-config-row hidden" id="ns-ssh-key-row">
+            <div class="ns-field ns-field-wide">
+              <span class="ns-field-label">Private Key Path</span>
+              <input id="ns-ssh-key-file" class="compact-input" type="text" placeholder="~/.ssh/id_rsa">
+            </div>
+          </div>
+          <div class="ns-config-row">
+            <div class="ns-field ns-field-wide">
+              <span class="ns-field-label">Startup Command</span>
+              <input id="ns-ssh-command" class="compact-input" type="text" placeholder="Interactive login shell">
+            </div>
+          </div>
+          <div class="ns-config-row">
+            <div class="ns-field">
+              <label class="toggle-label"><input id="ns-ssh-strict-check" type="checkbox"> Strict Host Key Check</label>
+            </div>
+            <div class="ns-field">
+              <label class="toggle-label"><input id="ns-ssh-get-pty" type="checkbox" checked> Allocate PTY</label>
+            </div>
+          </div>
+          <div class="ns-ssh-summary" id="ns-ssh-summary">
+            <span class="ns-ssh-summary-title">ssh target</span>
+            <span id="ns-ssh-summary-text">Enter host to preview connection.</span>
+          </div>
+          <div class="ns-ssh-actions">
+            <button id="ns-ssh-browse-files" class="action-btn" type="button" disabled>Browse Files</button>
+          </div>
+        </div><!-- /ns-ssh-fields -->
+
+        <!-- Telnet config (shown when Telnet tab active) -->
+        <div id="ns-telnet-fields" class="ns-type-fields hidden">
+          <div class="ns-config-row">
+            <div class="ns-field ns-field-wide">
+              <span class="ns-field-label">Host</span>
+              <input id="ns-telnet-host" class="compact-input" type="text" placeholder="192.168.1.1 or hostname">
+            </div>
+            <div class="ns-field">
+              <span class="ns-field-label">Port</span>
+              <input id="ns-telnet-port" class="compact-input" type="number" value="23" min="1" max="65535">
+            </div>
+          </div>
+          <div class="ns-config-row">
+            <div class="ns-field">
+              <span class="ns-field-label">Username</span>
+              <input id="ns-telnet-user" class="compact-input" type="text" placeholder="root">
+            </div>
+            <div class="ns-field">
+              <span class="ns-field-label">Password</span>
+              <input id="ns-telnet-password" class="compact-input" type="password" placeholder="Telnet password">
+            </div>
+          </div>
+          <div class="ns-config-row">
+            <div class="ns-field ns-field-wide">
+              <span class="ns-field-label">Command</span>
+              <input id="ns-telnet-command" class="compact-input" type="text" placeholder="uname -a">
+            </div>
+          </div>
+          <details class="ns-advanced-fold">
+            <summary class="ns-advanced-summary">Advanced options</summary>
+            <div class="ns-config-row">
+              <div class="ns-field">
+                <span class="ns-field-label">Shell Prompt</span>
+                <input id="ns-telnet-prompt" class="compact-input" type="text" value="# " placeholder="# ">
+              </div>
+              <div class="ns-field">
+                <span class="ns-field-label">Encoding</span>
+                <select id="ns-telnet-encoding" class="compact-select">
+                  <option value="utf-8">UTF-8</option>
+                  <option value="ascii">ASCII</option>
+                  <option value="latin-1">Latin-1</option>
+                </select>
+              </div>
+            </div>
+            <div class="ns-config-row">
+              <div class="ns-field">
+                <span class="ns-field-label">Login Prompt</span>
+                <input id="ns-telnet-login-prompt" class="compact-input" type="text" value="login: " placeholder="login: ">
+              </div>
+              <div class="ns-field">
+                <span class="ns-field-label">Password Prompt</span>
+                <input id="ns-telnet-password-prompt" class="compact-input" type="text" value="Password: " placeholder="Password: ">
+              </div>
+            </div>
+          </details>
+        </div><!-- /ns-telnet-fields -->
+
+        <!-- RDP config (shown when RDP tab active) -->
+        <div id="ns-rdp-fields" class="ns-type-fields hidden">
+          <div class="ns-config-row">
+            <div class="ns-field ns-field-wide">
+              <span class="ns-field-label">Host</span>
+              <input id="ns-rdp-host" class="compact-input" type="text" placeholder="192.168.1.1 or hostname">
+            </div>
+            <div class="ns-field">
+              <span class="ns-field-label">Port</span>
+              <input id="ns-rdp-port" class="compact-input" type="number" value="3389" min="1" max="65535">
+            </div>
+          </div>
+          <div class="ns-config-row">
+            <div class="ns-field">
+              <span class="ns-field-label">Username</span>
+              <input id="ns-rdp-user" class="compact-input" type="text" placeholder="Administrator">
+            </div>
+            <div class="ns-field">
+              <span class="ns-field-label">Password</span>
+              <input id="ns-rdp-password" class="compact-input" type="password" placeholder="RDP password (xfreerdp)">
+            </div>
+          </div>
+          <div class="ns-config-row">
+            <div class="ns-field">
+              <label class="toggle-label"><input id="ns-rdp-fullscreen" type="checkbox"> Fullscreen</label>
+            </div>
+          </div>
+          <div id="ns-rdp-command-display" class="ns-rdp-command hidden">
+            <div class="ns-section-label">Native Command</div>
+            <pre id="ns-rdp-command-text" class="ns-rdp-cmd"></pre>
+          </div>
+        </div><!-- /ns-rdp-fields -->
+
+        <div class="ns-footer">
+          <button id="ns-refresh" class="toolbar-btn"><svg class="icon"><use href="#i-refresh"/></svg>Refresh</button>
+          <button id="ns-connect" class="action-btn action-primary ns-connect-btn">Connect</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Quick Commands: context menu -->
+    <div id="qc-context-menu" class="qc-context-menu hidden">
+      <button class="qc-menu-item" data-qc-action="send"><svg class="icon"><use href="#i-send"/></svg>Send</button>
+      <button class="qc-menu-item" data-qc-action="favorite"><svg class="icon"><use href="#i-star"/></svg>Toggle Favorite</button>
+      <button class="qc-menu-item" data-qc-action="copy"><svg class="icon"><use href="#i-copy"/></svg>Copy Command</button>
+      <button class="qc-menu-item" data-qc-action="edit"><svg class="icon"><use href="#i-pencil"/></svg>Edit</button>
+      <button class="qc-menu-item" data-qc-action="delete"><svg class="icon"><use href="#i-trash"/></svg>Delete</button>
+    </div>
+
+    <!-- File explorer: "Open with" context menu -->
+    <div id="file-context-menu" class="file-context-menu hidden" role="menu"></div>
+
+    <!-- Terminal line numbers: right-click menu -->
+    <div id="line-context-menu" class="line-context-menu hidden" role="menu"></div>
+
+    <!-- Quick Commands: parameter fill modal -->
+    <div id="qc-param-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-label="Fill Parameters">
+      <div class="settings-window" style="width:420px">
+        <div class="settings-window-head">
+          <div>
+            <span class="section-label">Fill Parameters</span>
+            <div id="qc-param-title" class="settings-window-title">Command</div>
+          </div>
+          <button id="qc-param-close" class="icon-btn" title="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+        </div>
+        <div id="qc-param-fields" class="qc-param-fields"></div>
+        <div class="ns-footer">
+          <button id="qc-param-cancel" class="toolbar-btn">Cancel</button>
+          <button id="qc-param-send" class="action-btn action-primary">Send</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Quick Commands: management modal -->
+    <div id="qc-manage-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-label="Manage Quick Commands">
+      <div class="settings-window" style="width:min(620px, calc(100vw - 32px))">
+        <div class="settings-window-head">
+          <div>
+            <span class="section-label">Command Library</span>
+            <div class="settings-window-title">Manage Quick Commands</div>
+          </div>
+          <button id="qc-manage-close" class="icon-btn" title="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="qc-manage-body">
+          <!-- Toolbar -->
+          <div class="qc-manage-toolbar">
+            <button id="qc-manage-add" class="action-btn action-small">+ Add Command</button>
+            <button id="qc-manage-import" class="toolbar-btn"><svg class="icon"><use href="#i-import"/></svg>Import JSON</button>
+            <button id="qc-manage-export" class="toolbar-btn"><svg class="icon"><use href="#i-export"/></svg>Export JSON</button>
+            <input id="qc-manage-import-file" type="file" accept=".json" hidden>
+          </div>
+          <!-- Command list -->
+          <div id="qc-manage-list" class="qc-manage-list"></div>
+          <!-- Edit form -->
+          <div id="qc-manage-form" class="qc-manage-form hidden">
+            <div class="ns-config-row">
+              <div class="ns-field">
+                <span class="ns-field-label">Name</span>
+                <input id="qc-edit-name" class="compact-input" type="text" placeholder="Display name">
+              </div>
+              <div class="ns-field">
+                <span class="ns-field-label">Category</span>
+                <select id="qc-edit-category" class="compact-select">
+                  <option value="custom">Custom</option>
+                  <option value="at">AT</option>
+                  <option value="linux">Linux</option>
+                </select>
+              </div>
+            </div>
+            <div class="ns-config-row">
+              <div class="ns-field ns-field-wide">
+                <span class="ns-field-label">Command</span>
+                <input id="qc-edit-command" class="compact-input" type="text" placeholder="Actual command to send">
+              </div>
+            </div>
+            <div class="ns-config-row">
+              <div class="ns-field ns-field-wide">
+                <span class="ns-field-label">Description</span>
+                <input id="qc-edit-desc" class="compact-input" type="text" placeholder="What does this command do?">
+              </div>
+            </div>
+            <div class="ns-config-row">
+              <div class="ns-field ns-field-wide">
+                <span class="ns-field-label">Tags (comma-separated)</span>
+                <input id="qc-edit-tags" class="compact-input" type="text" placeholder="device, info">
+              </div>
+            </div>
+            <div class="ns-config-row">
+              <div class="ns-field">
+                <label class="toggle-label"><input id="qc-edit-favorite" type="checkbox"> Favorite</label>
+              </div>
+            </div>
+            <div class="qc-manage-form-btns">
+              <button id="qc-edit-save" class="action-btn action-primary">Save</button>
+              <button id="qc-edit-cancel" class="toolbar-btn">Cancel</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./node_modules/@xterm/xterm/lib/xterm.js"></script>
+  <script src="./node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
+  <script src="./tracker-model.js"></script>
+  <script src="./renderer.js"></script>
+</body>
+</html>
