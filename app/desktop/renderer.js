@@ -16,7 +16,9 @@ const DEFAULT_TRACK_WINDOW_SIZE = 10;
 // Terminal history budget, mirroring `probex.webviewScrollback`.
 const MIN_SCROLLBACK = 1000;
 const MAX_SCROLLBACK = 200000;
-const DEFAULT_SCROLLBACK = 20000;
+const DEFAULT_SCROLLBACK = 10000;
+// Approximate budget at typical terminal widths, not a hard memory limit.
+const SCROLLBACK_MB_PER_LINE = 0.007;
 
 // Terminal font size, mirroring `probex.webviewFontSize`. The desktop app has no
 // host editor to inherit from, so unlike the extension the size is absolute and
@@ -25,6 +27,375 @@ const MIN_TERMINAL_FONT_SIZE = 8;
 const MAX_TERMINAL_FONT_SIZE = 32;
 const DEFAULT_TERMINAL_FONT_SIZE = 12;
 const TERMINAL_FONT_SIZE_STEP = 1;
+
+// The Analysis dock's height, mirroring `analysisPanelHeight` in the profile.
+// The server clamps to the same range; the renderer clamps again against the
+// window's current height when it lays the panel out.
+const MIN_ANALYSIS_DOCK_HEIGHT = 140;
+const MAX_ANALYSIS_DOCK_HEIGHT = 900;
+const DEFAULT_ANALYSIS_DOCK_HEIGHT = 280;
+const ANALYSIS_DOCK_SNAP_CLOSE_HEIGHT = 130;
+// What the dock may never take from the workspace's grid area: the mode header
+// (30px) and the grab track (5px) are fixed, the three row gaps are 4px each,
+// and the panel above keeps at least 150px. The CSS mirrors this number as
+// --analysis-dock-reserve on .workspace, so the track's own max and this
+// ceiling cannot disagree -- when they did (CSS said 150, this said 197) a
+// remembered height that only CSS capped would eat into the mode panel's 150px
+// and a zero-distance drag would then snap the dock down to the JS ceiling.
+const ANALYSIS_DOCK_RESERVED_HEIGHT = 30 + 5 + 4 * 3 + 150;
+// The dock views that do NOT put text in #analysis-console: Problems, Markers
+// and Filter replace the <pre> with a rendered detail view and .hidden it, so
+// anything that wants to put the caret in the console -- Ctrl+F, above all --
+// has to ask first: focus() on a display:none element does nothing, and the key
+// would be spent for nought. renderConsole reads the same list, so the two
+// cannot disagree about which tab shows what. Declared up here with the other
+// dock constants because the shortcut handler runs before the render section is
+// evaluated.
+const DETAIL_CONSOLE_TABS = ['problems', 'markers', 'filter', 'scan', 'monitor'];
+
+// ── Keyboard shortcuts ────────────────────────────────────────────────
+//
+// Two measured facts shape everything below, both taken on Linux against the
+// real app with sendRawData replaced by a probe:
+//
+//   1. xterm turns Ctrl+<letter> into a control byte and hands it to onData
+//      before any document-level handler runs. Ctrl+F is 0x06, Ctrl+L 0x0c,
+//      Ctrl+P 0x10, Ctrl+M 0x0d, Ctrl+R 0x12, Ctrl+3 0x1b (ESC). So an app
+//      shortcut sitting on a bare Ctrl+<key> both fires *and* puts that byte on
+//      the serial wire -- which is what Ctrl+F did: it never opened anything and
+//      reliably fed a 0x06 to the device.
+//   2. The document handler runs on the bubble phase, which is already too late
+//      to stop (1): xterm handled the key on its own helper textarea. The only
+//      place to drop the byte is attachCustomKeyEventHandler, ahead of xterm's
+//      translation.
+//
+// So the table below answers both questions at once -- "what does this combo
+// do?" and "may xterm send it?" -- and the two answers cannot drift apart.
+const APP_PLATFORM = window.probexDesktop?.platform || 'linux';
+// On Linux every unshifted Ctrl+<letter> belongs to the device, so an app
+// shortcut that would otherwise be bare has to carry Shift while the terminal
+// has focus. Windows keeps the bare Ctrl spellings.
+const TERMINAL_SHORTCUTS_NEED_SHIFT = APP_PLATFORM === 'linux';
+
+// `shift` is one of three things:
+//   'always' — carries Shift everywhere, in both contexts (Ctrl+Shift+S scan,
+//              Ctrl+Shift+M monitor). Matched first and strictly, so Ctrl+Shift+S
+//              is never read as "Ctrl+S, save the editor".
+//   'any'    — sits on a modified non-letter key, where the control-byte problem
+//              does not apply (Ctrl+Enter sends the command). Shift is ignored.
+//   absent   — the platform rule decides: Shift required inside the terminal on
+//              Linux, either spelling accepted outside it.
+const APP_SHORTCUTS = [
+  { id: 'scan', keys: ['s'], shift: 'always' },
+  { id: 'monitor', keys: ['m'], shift: 'always' },
+  { id: 'send-command', keys: ['enter'], shift: 'any' },
+  { id: 'find', keys: ['f'] },
+  { id: 'palette', keys: ['p'] },
+  { id: 'clear', keys: ['l'] },
+  { id: 'focus-input', keys: ['k'] },
+  { id: 'go-to-line', keys: ['g'] },
+  { id: 'save', keys: ['s'] },
+  { id: 'tab-terminal', keys: ['1'] },
+  { id: 'tab-analysis', keys: ['2'] },
+  { id: 'settings', keys: ['3'] },
+];
+
+/**
+ * The app's shortcut for this key event, or null to leave the key alone.
+ *
+ * Pure -- no DOM and no state -- so the whole platform x focus x combo table can
+ * be pinned by a test. `inTerminal` is the one piece of context the caller
+ * supplies, because the same combo means different things depending on where
+ * focus sits.
+ */
+function resolveAppShortcut(event, { inTerminal } = {}) {
+  if (!event || event.altKey) { return null; }
+  if (!(event.ctrlKey || event.metaKey)) { return null; }
+  const key = String(event.key || '').toLowerCase();
+  if (!key) { return null; }
+  const shifted = Boolean(event.shiftKey);
+  const forKey = APP_SHORTCUTS.filter((item) => item.keys.includes(key));
+
+  const alwaysShift = forKey.find((item) => item.shift === 'always');
+  if (alwaysShift && shifted) { return { id: alwaysShift.id }; }
+
+  const anyShift = forKey.find((item) => item.shift === 'any');
+  if (anyShift) { return { id: anyShift.id }; }
+
+  const plain = forKey.find((item) => !item.shift);
+  if (!plain) { return null; }
+  // Inside the terminal the platform decides whether Shift is required. Outside
+  // it both spellings are accepted, so a user who learned Ctrl+Shift+F in the
+  // terminal is not stranded the moment focus moves to a settings field.
+  if (inTerminal && shifted !== TERMINAL_SHORTCUTS_NEED_SHIFT) { return null; }
+  return { id: plain.id };
+}
+
+/**
+ * The clipboard half of the same problem, kept separate because its answer
+ * depends on the selection rather than on focus.
+ *
+ * Ctrl+C is the interesting one: with a selection it copies, so the 0x03 never
+ * reaches a device that would read it as an interrupt; with no selection it
+ * stays the device's key. Ctrl+Shift+C is the always-copy path and needs no
+ * selection check at all.
+ */
+function resolveTerminalClipboardAction(event, { hasSelection } = {}) {
+  if (!event || event.altKey) { return null; }
+  const key = String(event.key || '').toLowerCase();
+
+  // Shift+Insert is the traditional terminal paste and carries no Ctrl at all.
+  if (key === 'insert') {
+    return event.shiftKey && !event.ctrlKey && !event.metaKey ? { id: 'paste' } : null;
+  }
+  if (!(event.ctrlKey || event.metaKey)) { return null; }
+
+  const shifted = Boolean(event.shiftKey);
+  if (key === 'c') {
+    if (shifted) { return { id: 'copy' }; }
+    return hasSelection ? { id: 'copy' } : null;
+  }
+  // Every other clipboard action needs Shift on Linux, so bare Ctrl+X / V / A
+  // stay with the device.
+  if (TERMINAL_SHORTCUTS_NEED_SHIFT && !shifted) { return null; }
+  if (key === 'x') { return { id: 'cut' }; }
+  if (key === 'v') { return { id: 'paste' }; }
+  if (key === 'a') { return { id: 'select-all' }; }
+  return null;
+}
+
+/**
+ * True when the app is going to handle this combo, which is the hook's cue to
+ * stop xterm from translating it into a control byte. The zoom keys are part of
+ * the same answer, so the hook asks one question rather than three.
+ */
+function keyBelongsToApp(event, { hasSelection, inTerminal = true } = {}) {
+  if (resolveTerminalZoomAction(event)) { return true; }
+  if (resolveTerminalClipboardAction(event, { hasSelection })) { return true; }
+  return Boolean(resolveAppShortcut(event, { inTerminal }));
+}
+
+/**
+ * How a shortcut is spelled in the command palette.
+ *
+ * The terminal spelling, because that is where these commands are almost always
+ * invoked from -- and on Linux it is also the only one that does not put a
+ * control byte on the wire. The unshifted form still works everywhere outside
+ * the terminal, it is just not what the list advertises.
+ */
+// The toolbar is static markup and cannot know the platform, so the one hint it
+// carries is written here -- from the same function the key handling uses, so
+// the advertisement and the behaviour cannot drift apart. It is the only one
+// that needs it: the editor's Save sits outside the terminal, where bare Ctrl is
+// still the right spelling on every platform.
+function syncShortcutHints() {
+  const label = terminalShortcutLabel('P');
+  if (els.openPaletteBtn) {
+    els.openPaletteBtn.title = `Command Palette (${label})`;
+  }
+  if (els.headerPaletteBtn) {
+    els.headerPaletteBtn.title = `Command Palette (${label})`;
+  }
+  // The title-bar box shows the key beside its label. It is static markup, so
+  // the spelling is written here from the resolver's own label.
+  if (els.paletteKeyHint) {
+    els.paletteKeyHint.textContent = label;
+  }
+}
+
+function terminalShortcutLabel(key) {
+  const base = APP_PLATFORM === 'darwin' ? 'Cmd' : 'Ctrl';
+  // Derived from the same flag the resolver uses, so the label cannot drift from
+  // the key that actually fires.
+  return TERMINAL_SHORTCUTS_NEED_SHIFT ? `${base}+Shift+${key}` : `${base}+${key}`;
+}
+
+/**
+ * Is this event coming from inside a terminal? Every xterm slot in the app --
+ * the boot terminal and each session's -- is mounted in els.xtermHost, so one
+ * containment test covers all of them.
+ */
+function terminalHasFocus(event) {
+  const target = event?.target;
+  return target instanceof Node && Boolean(els.xtermHost?.contains(target));
+}
+
+/**
+ * Runs the shortcut, returning whether it actually did anything. `false` is a
+ * real answer, not a failure: Ctrl+S only means "save" while the external editor
+ * is open, and when it is not, the S has to stay available to a device.
+ */
+function runAppShortcut(id) {
+  switch (id) {
+    case 'find':
+      // Only divert terminal find when the caret is actually inside the dock.
+      if (analysisDockHasFocus() && state.activeConsoleTab === 'output') {
+        els.eventsSearch?.focus();
+        els.eventsSearch?.select();
+        return true;
+      }
+      if (analysisDockHasFocus() && ['problems', 'markers', 'filter'].includes(state.activeConsoleTab)) {
+        const input = state.activeConsoleTab === 'filter' ? els.analysisFilterInput : els.analysisSearchInput;
+        input?.focus();
+        input?.select();
+        return true;
+      }
+      if (analysisDockHasFocus() && analysisConsoleShowsText()) {
+        els.analysisConsole?.focus();
+        return true;
+      }
+      openFindBar();
+      return true;
+    case 'palette':
+      openCommandPalette();
+      return true;
+    case 'clear':
+      clearTerminals();
+      return true;
+    case 'focus-input':
+      // The command input lives in the AT composer dock, which is off by
+      // default -- and focus() on a display:none element is a silent no-op, so
+      // this used to leave focus on <body>: the shortcut blurred whatever had
+      // the caret and put it nowhere. Reveal the dock first, which is the same
+      // door the toolbar's AT button and the palette's "Toggle AT Panel" use.
+      // Deliberately not persisted: the dock's visibility is the user's setting,
+      // and this key is about where the caret goes.
+      if (!state.atPanelVisible) { setAtPanelVisible(true); }
+      els.terminalInput?.focus();
+      els.terminalInput?.select();
+      return true;
+    case 'go-to-line':
+      openLineJumpBar(0);
+      return true;
+    case 'save':
+      if (!state.editor.open) { return false; }
+      void saveEditorFile();
+      return true;
+    case 'send-command':
+      void sendCommand();
+      return true;
+    case 'scan':
+      void scanCurrentLog();
+      return true;
+    case 'monitor':
+      logMonitorToggle();
+      return true;
+    case 'tab-terminal':
+      setActiveTab('terminal');
+      return true;
+    case 'tab-analysis':
+      // A panel toggle, matching the rail button and the app menu item: the
+      // workspace behind it keeps whichever mode it is showing.
+      toggleAnalysisDock();
+      return true;
+    case 'settings':
+      openSettingsModal();
+      return true;
+    default:
+      return false;
+  }
+}
+
+function runTerminalClipboardAction(id) {
+  switch (id) {
+    case 'copy': copyTerminalSelection(); return true;
+    case 'cut': cutTerminalSelection(); return true;
+    case 'select-all': selectActiveTerminal(); return true;
+    case 'paste': pasteClipboardToTerminal(); return true;
+    default: return false;
+  }
+}
+
+// The terminal the user is looking at. The copy path used to read `xterm`
+// directly, which is the terminal the app booted with: once a session is
+// connected that element is hidden behind the session's own slot, so the
+// shortcut copied whatever stale selection it still held instead of what was
+// highlighted on screen.
+function activeTerminalForClipboard() {
+  return activeTerminalForJump();
+}
+
+function activeTerminalHasSelection() {
+  const term = activeTerminalForClipboard();
+  return Boolean(term && typeof term.hasSelection === 'function' && term.hasSelection());
+}
+
+// `navigator.clipboard` is the real path; execCommand stays behind it because a
+// synthesized key event is not always treated as a user gesture.
+function writeClipboardText(text) {
+  const value = String(text ?? '');
+  if (!value) { return; }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(value).catch(() => copyTextFallback(value));
+    return;
+  }
+  copyTextFallback(value);
+}
+
+function copyTextFallback(text) {
+  const scratch = document.createElement('textarea');
+  scratch.value = text;
+  scratch.setAttribute('readonly', 'readonly');
+  scratch.style.position = 'fixed';
+  scratch.style.left = '-9999px';
+  document.body.appendChild(scratch);
+  scratch.select();
+  try { document.execCommand('copy'); } catch (_) { /* nothing left to try */ }
+  scratch.remove();
+}
+
+function copyTerminalSelection() {
+  const term = activeTerminalForClipboard();
+  const selected = term && typeof term.getSelection === 'function' ? term.getSelection() : '';
+  const text = selected || window.getSelection().toString();
+  if (!text) { return false; }
+  writeClipboardText(text);
+  appendTerminal(`[app] copied selection to clipboard (${text.length.toLocaleString()} chars).`);
+  return true;
+}
+
+// There is no such thing as cutting text out of a terminal — the scrollback is a
+// record of what the device already sent. Cutting therefore copies and then
+// drops the highlight, so the key does the half of "cut" that is meaningful here
+// rather than nothing at all.
+function cutTerminalSelection() {
+  const term = activeTerminalForClipboard();
+  const selected = term && typeof term.getSelection === 'function' ? term.getSelection() : '';
+  if (!selected) { return false; }
+  writeClipboardText(selected);
+  if (typeof term.clearSelection === 'function') { term.clearSelection(); }
+  appendTerminal(`[app] cut selection to clipboard (${selected.length.toLocaleString()} chars).`);
+  return true;
+}
+
+function selectActiveTerminal() {
+  const term = activeTerminalForClipboard();
+  if (!term || typeof term.selectAll !== 'function') { return false; }
+  term.selectAll();
+  return true;
+}
+
+function pasteClipboardToTerminal() {
+  if (!navigator.clipboard || !navigator.clipboard.readText) { return false; }
+  navigator.clipboard.readText().then((text) => {
+    if (!text) { return; }
+    if (resolveActiveSessionId()) {
+      void sendRawData(text);
+      return;
+    }
+    // Nothing connected yet: the paste belongs in the command input, which is
+    // the only place a user could have meant it.
+    const input = els.terminalInput;
+    if (!input) { return; }
+    input.focus();
+    const start = input.selectionStart;
+    const end = input.selectionEnd;
+    input.value = input.value.slice(0, start) + text + input.value.slice(end);
+    const caret = start + text.length;
+    input.setSelectionRange(caret, caret);
+  }).catch(() => { /* clipboard read refused — silent, as it was before */ });
+  return true;
+}
 
 // Sidebar drag limits. The floor is not cosmetic: a session row carries three
 // fixed-width icon buttons (open / retry / remove) plus a status dot, and only
@@ -35,6 +406,39 @@ const MIN_SIDEBAR_W = 180;
 const MAX_SIDEBAR_W = 480;
 const SIDEBAR_SNAP_CLOSE_W = 130; // dragged to or below this, the sidebar collapses
 const SIDEBAR_SNAP_OPEN_DELTA = 24; // drag right this far to reopen a collapsed sidebar
+
+// Assistant panel drag limits. The floor fits the header (title, tool picker,
+// MCP, collapse) on one line; the workspace keeps at least
+// MIN_WORKSPACE_BESIDE_AI_PANEL so widening the panel never buries the terminal.
+const MIN_AI_PANEL_W = 260;
+const MAX_AI_PANEL_W = 900;
+const MIN_WORKSPACE_BESIDE_AI_PANEL = 320;
+const AI_PANEL_SNAP_CLOSE_W = 160; // dragged to or below this, the panel collapses
+const AI_PANEL_KEY_STEP = 16;
+const AI_PANEL_WIDTH_STORAGE_KEY = 'probex.aiPanelWidth';
+
+const APP_THEME_COLORS = window.probexTheme.colors;
+
+/**
+ * Resolves an assistant-panel drag into the layout it should produce:
+ * `{ collapsed: true }`, or `{ collapsed: false, width }` with a width in
+ * [MIN_AI_PANEL_W, ceiling].
+ *
+ * The handle sits on the panel's LEFT edge, so moving the pointer left
+ * (negative `delta`) widens the panel. Like the sidebar there are two
+ * thresholds: the width stops at the floor, and the panel folds once the
+ * pointer travels on past AI_PANEL_SNAP_CLOSE_W. `maxWidth` is what the layout
+ * can spare right now; it never lowers the ceiling below the floor.
+ */
+function resolveAiPanelWidth({ delta, fromWidth, maxWidth = MAX_AI_PANEL_W }) {
+  const raw = fromWidth - delta;
+  if (raw <= AI_PANEL_SNAP_CLOSE_W) { return { collapsed: true }; }
+  const ceiling = Math.max(MIN_AI_PANEL_W, Math.min(MAX_AI_PANEL_W, maxWidth));
+  return {
+    collapsed: false,
+    width: Math.round(Math.min(ceiling, Math.max(MIN_AI_PANEL_W, raw))),
+  };
+}
 
 // The xterm palette, shared by every terminal instance (main panel, per-session
 // slots). One literal because three copies of a 16-colour theme is three places
@@ -73,6 +477,7 @@ const SIDEBAR_BLOCK_IDS = [
   'sidebar-session-ctrl',
   'sidebar-quick',
   'sidebar-log-monitor',
+  'sidebar-auto-reply',
 ];
 // The rail button that owns a sidebar block instead of the main area. The other
 // rail buttons are main-area modes and light `is-active`; this one lights the
@@ -83,11 +488,35 @@ const RAIL_SIDEBAR_BLOCK = {
 };
 
 // The rail buttons that set their own light. Explorer lights the
-// `is-sidebar-active` dot from setBlockExpanded, and Sessions lights (or
-// unlights, back to the main-area mode) with its drawer -- so bindActivityRail
-// must not re-apply the clicked action over the top of them, or the click that
-// closes the drawer would leave the Sessions button lit over an empty column.
-const RAIL_SELF_LIT_ACTIONS = new Set(['sessions'].concat(Object.keys(RAIL_SIDEBAR_BLOCK)));
+// `is-sidebar-active` dot from setBlockExpanded, Sessions lights (or unlights,
+// back to the main-area mode) with its drawer, and Analysis lights the
+// `is-dock-active` dot from applyAnalysisDockChrome -- so bindActivityRail must
+// not re-apply "you are the current mode" over the top of them. Without
+// Analysis in here, clicking it would both toggle the dock and switch the
+// workspace to a mode that no longer exists.
+const RAIL_SELF_LIT_ACTIONS = new Set(['sessions', 'analysis', 'tools'].concat(Object.keys(RAIL_SIDEBAR_BLOCK)));
+
+// The workspace modes listed on the Tools page rather than on the rail. While
+// one of them is on screen the rail's Tools button carries the mode light.
+const TOOL_RAIL_ACTIONS = new Set(['iperf', 'sms-pdu', 'file-xfer', 'usb-tree']);
+
+// The application menu's fixed order and live state. Declared here, not beside
+// the menu functions further down, because bindUi() runs synchronously from
+// boot() before the rest of this file is evaluated -- and the menu's event
+// listeners are registered during that pass.
+const APP_MENU_NAMES = ['file', 'edit', 'view', 'terminal', 'navigate', 'help'];
+
+const appMenu = {
+  open: '',
+  anchor: null,
+  items: [],
+  // The editable element that held focus before the menu took it, and the
+  // element to hand focus back to when the menu closes. Opening a menu moves
+  // focus to the trigger, so `document.activeElement` at click time is the menu
+  // button -- never the field Edit commands are supposed to act on.
+  editTarget: null,
+  returnFocus: null,
+};
 
 // Serial file transfer state. Declared up here with the other boot-time
 // constants: `bindUi()` runs synchronously from boot() and touches
@@ -101,6 +530,14 @@ const sendFile = {
   source: null,
 };
 let sendFileHooksBound = false;
+
+// 0 means "no drag-out staging" rather than "unset", so unlike the other
+// numeric settings this one clamps to 0 instead of falling back to a default.
+function clampExplorerDragStageMb(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) { return EXPLORER_DRAG_STAGE_DEFAULT_MB; }
+  return Math.min(512, Math.floor(number));
+}
 
 function clampTrackWindowSize(value) {
   const number = Number(value);
@@ -141,9 +578,7 @@ function resolveSidebarWidth({ delta, fromWidth, collapsed }) {
 // Markers kept for rail positioning; each anchors one incoming chunk.
 const TRACKER_MAX_CHUNKS = 400;
 const MAX_TERMINAL_TEXT_CHARS = 400000;
-const MAX_DEVICE_TEXT_CHARS = 260000;
 const MAX_AI_TRACE_TEXT_CHARS = 260000;
-const UI_BUILD_ID = 'sidebar-port-picker-20260925-1';
 
 // ── Highlight engine constants ─────────────────────────────────────────
 const HIGHLIGHT_STYLE_PRESETS = {
@@ -168,6 +603,58 @@ const DEFAULT_HIGHLIGHT_RULES = [
   { text: 'Password:',          foreground: '#7eabe7', bold: true, caseSensitive: true,  wholeWord: false },
   { text: 'FATAL',              foreground: '#ffffff', background: '#cc334d', bold: true, caseSensitive: false, wholeWord: true },
 ];
+
+// ── Auto Reply constants ───────────────────────────────────────────────
+//
+// The reference feature ships seven rules. Two of them answer a password
+// prompt, which only the user can fill in, so they start disabled with an
+// empty response until one is typed; a rule with an empty response never
+// fires, so loading the defaults can never send a password nobody configured.
+//
+// Declared here, above `state`, for a load-bearing reason: the state
+// initialiser below seeds its rule list through autoReplySeedRule(), and that
+// function reads these constants. A `const` declared after `state` would be in
+// its temporal dead zone when the initialiser runs and take the whole script
+// down before bindUi() ever registers a listener.
+const AUTO_REPLY_MAX_RULES = 50;
+const AUTO_REPLY_MAX_DELAY_MS = 60000;
+// How long after a send a line identical to the response is treated as the
+// device echoing it rather than as fresh output. Short enough that a login
+// prompt printed a moment later still matches.
+const AUTO_REPLY_ECHO_WINDOW_MS = 2000;
+let autoReplyRuleIdCounter = 0;
+
+const AUTO_REPLY_DEFAULT_RULES = [
+  { pattern: 'Hit any key to stop', isRegex: false, response: ' ', delayMs: 0, enabled: true },
+  { pattern: 'login:', isRegex: false, response: 'root\\n', delayMs: 0, enabled: true },
+  { pattern: 'Password:', isRegex: false, response: '', delayMs: 0, enabled: false },
+  { pattern: '[Y/n]', isRegex: false, response: 'Y\\n', delayMs: 0, enabled: true },
+  { pattern: 'Press ENTER', isRegex: false, response: '\\n', delayMs: 0, enabled: true },
+  { pattern: 'yes/no', isRegex: false, response: 'yes\\n', delayMs: 0, enabled: true },
+  { pattern: '[sudo] password', isRegex: false, response: '', delayMs: 0, enabled: false },
+];
+
+function autoReplyClampDelay(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) { return 0; }
+  return Math.max(0, Math.min(AUTO_REPLY_MAX_DELAY_MS, Math.round(number)));
+}
+
+// Seeds one rule from a default or from a profile entry. Never reads `state`,
+// which is what makes it safe to call from the state initialiser.
+function autoReplySeedRule(definition) {
+  const source = definition && typeof definition === 'object' ? definition : {};
+  return {
+    id: `ar_${++autoReplyRuleIdCounter}`,
+    pattern: String(source.pattern || ''),
+    isRegex: source.isRegex === true,
+    caseSensitive: source.caseSensitive === true,
+    response: String(source.response == null ? '' : source.response),
+    delayMs: autoReplyClampDelay(source.delayMs),
+    enabled: source.enabled !== false,
+    sends: 0,
+  };
+}
 
 const MATERIAL_FILE_ICON_COLORS = {
   folder: '#90a4ae',
@@ -252,7 +739,7 @@ const state = {
   sessionId: '',
   sendMode: 'text',
   terminalText: '',
-  deviceText: '',
+  events: { items: [], query: '', level: '', session: 'all', follow: true, dropped: 0 },
   aiTraceText: '',
   commandHistory: [],
   historyCursor: -1,
@@ -277,6 +764,14 @@ const state = {
     targetKey: '',
     markerTimer: 0,
   },
+  // Find-in-terminal. `needle` is spelled out rather than `term` so it never
+  // reads as an xterm instance -- the surrounding code is full of those.
+  find: {
+    needle: '',
+    matches: [],
+    activeIndex: -1,
+    refreshTimer: 0,
+  },
   // Line marks: lines the user asked to keep hold of while the log keeps
   // scrolling. A mark holds an xterm marker, not a row number, so it follows
   // its line instead of naming a row that later holds something else.
@@ -290,12 +785,39 @@ const state = {
   contextItems: [],
   latestScan: null,
   isBusy: false,
-  activeTab: 'terminal',
+  // The app opens on the quick-navigation home view, not on a bare terminal:
+  // index.html ships the same panel is-active and the same
+  // [data-active-tab="home"], so the first paint and this agree before any
+  // script runs. Connecting a session or picking a mode leaves it, and the
+  // rail's Home button (or Navigate → Home) returns.
+  activeTab: 'home',
   // Which sidebar block owns the column, or '' for the menu of headers. In
   // memory only: boot is always the menu, so there is nothing to restore and
   // nothing to persist (see setBlockExpanded).
   sidebarExpandedBlock: '',
-  activeConsoleTab: 'output',
+  activeConsoleTab: 'output', // Kept as Events' internal ID for existing callers.
+  analysis: {
+    lines: [],
+    problems: [],
+    markers: [],
+    term: null,
+    refreshTimer: 0,
+    anchors: [],
+    renderedTerm: null,
+    renderedBuffer: null,
+    query: '',
+    severity: '',
+    filter: { query: '', caseSensitive: false, regex: false, enabled: false },
+  },
+  // The Analysis dock. `open` and `maximized` are state, not classes read back
+  // off the DOM: the boot harness reports every class as present, so classList
+  // can never be the source of truth for a branch. `height` is the drag
+  // position, persisted in the profile as analysisPanelHeight.
+  analysisDock: {
+    open: false,
+    maximized: false,
+    height: DEFAULT_ANALYSIS_DOCK_HEIGHT,
+  },
   aiPanelCollapsed: true,
   // AI drive mode. `aiAuthorized` is the switch the user flips; `agent` is the
   // task currently holding the port. Both are per-session and in memory only:
@@ -313,6 +835,25 @@ const state = {
   // but a duplicate "AI 已交还" card would read as a second handover that never
   // happened, so the guarantee is made here rather than assumed.
   agentHandovers: new Set(),
+  // Live text of a running task, by agentId: the deltas that make the agent
+  // look like it is working instead of frozen while a tool runs. A Map rather
+  // than a single slot because two sessions can each have a task, and deltas
+  // from different tasks must never land in one another's bubble.
+  agentStreams: new Map(),
+  // Approval cards still on screen, by requestId. `agent.confirm_closed` names
+  // the request that died, so the card has to be findable by that name -- once
+  // the server has forgotten the request there is nothing else to look it up
+  // by.
+  agentConfirms: new Map(),
+  // Tasks whose readiness has been announced. The CLI can re-send `init` on a
+  // later turn, and a second "AI 已连接" line reads as a second agent.
+  agentReadyAnnounced: new Set(),
+  // External MCP attachments, as last reported by the server. Kept here rather
+  // than fetched per render so the modal and the WS events agree on what is
+  // live. `mcpAttachDraft` is the config generated in this modal session; its
+  // token is shown once and is never re-derived from the attachment list.
+  mcpAttachments: [],
+  mcpAttachDraft: null,
   atPanelVisible: false,
   paletteOpen: false,
   paletteIndex: 0,
@@ -354,19 +895,40 @@ const state = {
     expanded: new Set(),
     loading: new Set(),
     errors: new Map(),
+    // `selectedPath` stays the most recent single pick: the File Transfer tab
+    // mirrors it into its own path fields. The set is what batch actions read.
     selectedPath: '',
+    selectedPaths: new Set(),
+    anchorPath: '',
+    // Visible rows in draw order, for shift-range selection. Rebuilt on render.
+    flat: [],
+    index: new Map(),
+    // { mode: 'copy' | 'cut', paths: [], dir: '' } — VS Code-style clipboard,
+    // in-app only; the OS clipboard holds local paths for the other direction.
+    clipboard: null,
+    busy: false,
+    // remotePath -> { localPath, stagedAt }: local copies kept for drag-out.
+    dragStage: new Map(),
+    // Set while an internal drag is in flight so a dragover of our own rows
+    // isn't mistaken for an OS drop.
+    dragging: null,
   },
   sidebarCollapsed: false,
   activeTerminalKey: '',
   highlightRules: [],
   // Folded by default: an unfolded rule list dominates the settings page.
   highlightRulesCollapsed: true,
+  // User-chosen order of the session drawer's rows, as stable row keys
+  // ("live:serial:/dev/ttyUSB0", "recent:<dedup key>"). Rows not listed keep
+  // their natural order after the listed ones.
+  sessionOrder: [],
   highlightCarryLength: 128,
   // Decode popup
   decodeEnabled: false,
   // Log Monitor
   logMonitor: {
     enabled: false,
+    markersVisible: true,
     keywords: [],          // { id, text, isRegex, caseSensitive, hits, lastMatch }
     contextWindow: 10,
     // One event per matching line: { lineNumber, position, line,
@@ -386,8 +948,33 @@ const state = {
     pendingLine: '',
     pendingPosition: null,
   },
+  // Auto Reply: watches the same active stream the monitor reads and answers a
+  // matched prompt. Off by default -- it types into the device on its own.
+  autoReply: {
+    enabled: false,
+    editingRuleId: '',
+    rules: AUTO_REPLY_DEFAULT_RULES.map(autoReplySeedRule),
+    // Line being assembled across writes, mirrored from the monitor's own
+    // assembly so a prompt with no newline after it can still match.
+    line: '',
+    // Session the half-line belongs to. A stream switch must not carry text
+    // from the old session into a match on the new one.
+    feedSession: '',
+    // Rule ids already answered on the current line, so a prompt that arrives
+    // in pieces (or a line that completes later) fires once, not per chunk.
+    fired: new Set(),
+    sent: 0,
+    lastFire: null,       // { pattern, at, bytes }
+    // Timers waiting out a rule's delay, so a stop or a session change can
+    // cancel a reply that has not gone out yet.
+    timers: new Set(),
+    // Responses sent recently, and when. The device echoes what is typed, and
+    // without this the echo would match the rule again and loop forever.
+    echoes: new Map(),
+  },
   // AI Assistant conversation history
   aiHistory: [],
+  aiTools: { tools: [], available: [], default: 'claude' },
   // Remote file editor
   editor: {
     open: false,
@@ -414,9 +1001,36 @@ const els = {
   appShell: document.querySelector('.app-shell'),
   leftSidebar: document.querySelector('.left-sidebar'),
   workspace: document.querySelector('.workspace'),
-  portLeds: document.getElementById('port-leds'),
   panels: Array.from(document.querySelectorAll('[data-panel]')),
   analysisConsole: document.getElementById('analysis-console'),
+  terminalFallback: null,
+  analysisDock: document.getElementById('analysis-dock'),
+  analysisDockResize: document.getElementById('analysis-dock-resize'),
+  analysisDockMaximizeBtn: document.getElementById('analysis-dock-maximize'),
+  analysisDockCloseBtn: document.getElementById('analysis-dock-close'),
+  analysisBadgeProblems: document.getElementById('analysis-badge-problems'),
+  analysisBadgeMarkers: document.getElementById('analysis-badge-markers'),
+  analysisDetail: document.getElementById('analysis-detail'),
+  analysisFilterBar: document.getElementById('analysis-filter-bar'),
+  analysisFilterInput: document.getElementById('analysis-filter-input'),
+  analysisFilterCase: document.getElementById('analysis-filter-case'),
+  analysisFilterRegex: document.getElementById('analysis-filter-regex'),
+  analysisFilterEnabled: document.getElementById('analysis-filter-enabled'),
+  analysisFilterState: document.getElementById('analysis-filter-state'),
+  analysisFilterCount: document.getElementById('analysis-filter-count'),
+  analysisSearchBar: document.getElementById('analysis-search-bar'),
+  analysisSearchInput: document.getElementById('analysis-search-input'),
+  analysisSeverity: document.getElementById('analysis-severity'),
+  analysisProblemSource: document.getElementById('analysis-problem-source'),
+  eventsToolbar: document.getElementById('events-toolbar'),
+  eventsSearch: document.getElementById('events-search'),
+  eventsLevel: document.getElementById('events-level'),
+  eventsSession: document.getElementById('events-session'),
+  eventsFollow: document.getElementById('events-follow'),
+  eventsCopy: document.getElementById('events-copy'),
+  eventsExport: document.getElementById('events-export'),
+  eventsClear: document.getElementById('events-clear'),
+  eventsCount: document.getElementById('events-count'),
   terminalInput: document.getElementById('terminal-input'),
   xtermHost: document.getElementById('xterm-host'),
   xtermLineNumbers: document.getElementById('xterm-line-numbers'),
@@ -426,6 +1040,12 @@ const els = {
   lineJumpGoBtn: document.getElementById('line-jump-go'),
   lineJumpCloseBtn: document.getElementById('line-jump-close'),
   lineJumpMarker: document.getElementById('line-jump-marker'),
+  findBar: document.getElementById('find-bar'),
+  findInput: document.getElementById('find-input'),
+  findStatus: document.getElementById('find-status'),
+  findPrevBtn: document.getElementById('find-prev'),
+  findNextBtn: document.getElementById('find-next'),
+  findCloseBtn: document.getElementById('find-close'),
   lineContextMenu: document.getElementById('line-context-menu'),
   clearLineSelectionHeadBtn: document.getElementById('clear-line-selection-head'),
   aiPanel: document.getElementById('ai-assistant-panel'),
@@ -438,17 +1058,59 @@ const els = {
   aiDriveToggle: document.getElementById('ai-drive-toggle'),
   aiAgentBanner: document.getElementById('ai-agent-banner'),
   aiAgentStop: document.getElementById('ai-agent-stop'),
+  mcpAttachOpen: document.getElementById('mcp-attach-open'),
+  mcpAttachModal: document.getElementById('mcp-attach-modal'),
+  mcpAttachClose: document.getElementById('mcp-attach-close'),
+  mcpAttachSession: document.getElementById('mcp-attach-session'),
+  mcpAttachMode: document.getElementById('mcp-attach-mode'),
+  mcpAttachLabel: document.getElementById('mcp-attach-label'),
+  mcpAttachTtl: document.getElementById('mcp-attach-ttl'),
+  mcpAttachCreate: document.getElementById('mcp-attach-create'),
+  mcpAttachStatus: document.getElementById('mcp-attach-status'),
+  mcpAttachCommand: document.getElementById('mcp-attach-command'),
+  mcpAttachConfig: document.getElementById('mcp-attach-config'),
+  mcpAttachCopyCommand: document.getElementById('mcp-attach-copy-command'),
+  mcpAttachCopyJson: document.getElementById('mcp-attach-copy-json'),
+  mcpAttachRefresh: document.getElementById('mcp-attach-refresh'),
+  mcpAttachList: document.getElementById('mcp-attach-list'),
+  settingLocalModelEndpoint: document.getElementById('setting-local-model-endpoint'),
+  settingLocalModelName: document.getElementById('setting-local-model-name'),
+  settingLocalModelDefault: document.getElementById('setting-local-model-default'),
+  localModelStatus: document.getElementById('local-model-status'),
+  localModelRefresh: document.getElementById('local-model-refresh'),
+  localModelPullName: document.getElementById('local-model-pull-name'),
+  localModelPull: document.getElementById('local-model-pull'),
+  localModelDelete: document.getElementById('local-model-delete'),
+  localModelProgress: document.getElementById('local-model-progress'),
+  localModelProgressLabel: document.getElementById('local-model-progress-label'),
   sendCommandBtn: document.getElementById('send-command'),
   consoleTabs: Array.from(document.querySelectorAll('[data-console-tab]')),
+  analysisDockBody: document.getElementById('analysis-dock-body'),
   toggleConsoleBtn: document.getElementById('toggle-console'),
   openPaletteBtn: document.getElementById('open-command-palette'),
+  headerPaletteBtn: document.getElementById('header-command-palette'),
+  paletteKeyHint: document.getElementById('palette-key-hint'),
   paletteShell: document.getElementById('command-palette'),
   paletteInput: document.getElementById('palette-input'),
   paletteList: document.getElementById('palette-list'),
   settingsModal: document.getElementById('settings-modal'),
   settingsModalClose: document.getElementById('settings-modal-close'),
+  settingsNav: document.getElementById('settings-nav'),
+  settingsContent: document.getElementById('settings-content'),
+  settingsSearchInput: document.getElementById('settings-search-input'),
+  settingsEmptyNote: document.getElementById('settings-empty-note'),
+  appMenuBar: document.getElementById('app-menu-bar'),
+  appMenuPopup: document.getElementById('app-menu-popup'),
+  shortcutsModal: document.getElementById('shortcuts-modal'),
+  shortcutsModalClose: document.getElementById('shortcuts-modal-close'),
+  shortcutsList: document.getElementById('shortcuts-list'),
+  aboutModal: document.getElementById('about-modal'),
+  aboutModalClose: document.getElementById('about-modal-close'),
+  aboutVersion: document.getElementById('about-version'),
+  aboutPlatform: document.getElementById('about-platform'),
+  aboutElectron: document.getElementById('about-electron'),
+  aboutChromium: document.getElementById('about-chromium'),
   analysisSummary: document.getElementById('analysis-summary'),
-  settingsSaveStatus: document.getElementById('settings-save-status'),
   textMode: document.getElementById('at-text-mode'),
   hexMode: document.getElementById('at-hex-mode'),
   quickCommandList: document.getElementById('quick-command-list'),
@@ -471,6 +1133,7 @@ const els = {
   settingAtPanelVisible: document.getElementById('setting-at-panel-visible'),
   settingAutoReconnect: document.getElementById('setting-auto-reconnect'),
   settingReconnectDelay: document.getElementById('setting-reconnect-delay'),
+  settingExplorerDragStageMb: document.getElementById('setting-explorer-drag-stage-mb'),
   settingReconnectAttempts: document.getElementById('setting-reconnect-attempts'),
   sendScriptBtn: document.getElementById('send-script'),
   sendFileSelectBtn: document.getElementById('send-file-select'),
@@ -485,7 +1148,11 @@ const els = {
   sendFileProgressLabel: document.getElementById('send-file-progress-label'),
   sendFileStatus: document.getElementById('send-file-status'),
   settingScrollback: document.getElementById('setting-scrollback'),
+  settingScrollbackLines: document.getElementById('setting-scrollback-lines'),
+  settingScrollbackMemory: document.getElementById('setting-scrollback-memory'),
   settingTerminalFontSize: document.getElementById('setting-terminal-font-size'),
+  settingTerminalMarkersVisible: document.getElementById('setting-terminal-markers-visible'),
+  settingAutoReplyEnabled: document.getElementById('setting-auto-reply-enabled'),
   terminalFontMinusBtn: document.getElementById('terminal-font-minus'),
   terminalFontPlusBtn: document.getElementById('terminal-font-plus'),
   settingTrackWindow: document.getElementById('setting-track-window'),
@@ -512,19 +1179,25 @@ const els = {
   footerPlatform: document.getElementById('footer-platform'),
   footerVersion: document.getElementById('footer-version'),
   railButtons: Array.from(document.querySelectorAll('[data-rail-action]')),
+  toolsDrawer: document.getElementById('tools-drawer'),
+  toolsDrawerCloseBtn: document.getElementById('tools-drawer-close'),
   sidebarToggleBtn: document.getElementById('collapse-sidebar-btn'),
-  explorerTarget: document.getElementById('explorer-target'),
   explorerPath: document.getElementById('explorer-path'),
-  explorerPassword: document.getElementById('explorer-password'),
-  explorerKeyFile: document.getElementById('explorer-key-file'),
   explorerTree: document.getElementById('explorer-tree'),
   explorerRefresh: document.getElementById('explorer-refresh'),
   explorerUp: document.getElementById('explorer-up'),
   explorerUseActiveSsh: document.getElementById('explorer-use-active-ssh'),
   explorerCloseSession: document.getElementById('explorer-close-session'),
   explorerFollowTerminal: document.getElementById('explorer-follow-terminal'),
-  explorerUpload: document.getElementById('explorer-upload'),
-  explorerDownload: document.getElementById('explorer-download'),
+  explorerStatus: document.getElementById('explorer-status'),
+  explorerInputModal: document.getElementById('explorer-input-modal'),
+  explorerInputLabel: document.getElementById('explorer-input-label'),
+  explorerInputTitle: document.getElementById('explorer-input-title'),
+  explorerInputField: document.getElementById('explorer-input-field'),
+  explorerInputError: document.getElementById('explorer-input-error'),
+  explorerInputConfirm: document.getElementById('explorer-input-confirm'),
+  explorerInputCancel: document.getElementById('explorer-input-cancel'),
+  explorerInputClose: document.getElementById('explorer-input-close'),
 
   // Session drawer
   sessionDrawer: document.getElementById('session-drawer'),
@@ -534,6 +1207,24 @@ const els = {
   drawerRefreshBtn: document.getElementById('drawer-refresh-sessions'),
   drawerCloseBtn: document.getElementById('drawer-close-session-panel'),
   drawerNewSessionBtn: document.getElementById('drawer-new-session'),
+  sessionContextMenu: document.getElementById('session-context-menu'),
+
+  // Home / quick navigation start view
+  homeVersion: document.getElementById('home-version'),
+  homeAssistantDot: document.getElementById('home-assistant-dot'),
+  homeAssistantStatus: document.getElementById('home-assistant-status'),
+  homePortsDot: document.getElementById('home-ports-dot'),
+  homePortsStatus: document.getElementById('home-ports-status'),
+  homeNavList: document.getElementById('home-nav-list'),
+  homeRecentList: document.getElementById('home-recent-list'),
+  homeRecentNote: document.getElementById('home-recent-note'),
+  homeNewSessionBtn: document.getElementById('home-new-session'),
+  homeAssistantCard: document.getElementById('home-assistant-card'),
+  homePortsCard: document.getElementById('home-ports-card'),
+  homeOpenDrawerBtn: document.getElementById('home-open-drawer'),
+  homeSettingsLink: document.getElementById('home-settings-link'),
+  homeAboutLink: document.getElementById('home-about-link'),
+  homeShortcutsLink: document.getElementById('home-shortcuts-link'),
 
   // Header toolbar
   atStatusPill: document.getElementById('at-status-pill'),
@@ -545,6 +1236,7 @@ const els = {
   headerExportLogBtn: document.getElementById('header-export-log'),
   headerExportAiPromptBtn: document.getElementById('header-export-ai-prompt'),
   headerFocusAnalysisBtn: document.getElementById('header-focus-analysis'),
+  headerToggleAnalysisBtn: document.getElementById('header-toggle-analysis'),
   headerToggleAiPanelBtn: document.getElementById('header-toggle-ai-panel'),
   headerAiPanelBtn: document.getElementById('header-ai-panel-btn'),
 
@@ -603,6 +1295,29 @@ const els = {
   fxDeleteRemote: document.getElementById('fx-delete-remote'),
   fxDeleteBtn: document.getElementById('fx-delete-btn'),
   fxDeleteOutput: document.getElementById('fx-delete-output'),
+  // iPerf3
+  iperfHeadStatus: document.getElementById('iperf-head-status'),
+  iperfStatus: document.getElementById('iperf-status'),
+  iperfStatusBtn: document.getElementById('iperf-status-btn'),
+  iperfHost: document.getElementById('iperf-host'),
+  iperfPort: document.getElementById('iperf-port'),
+  iperfProtocol: document.getElementById('iperf-protocol'),
+  iperfDuration: document.getElementById('iperf-duration'),
+  iperfInterval: document.getElementById('iperf-interval'),
+  iperfParallel: document.getElementById('iperf-parallel'),
+  iperfBitrate: document.getElementById('iperf-bitrate'),
+  iperfOmit: document.getElementById('iperf-omit'),
+  iperfReverse: document.getElementById('iperf-reverse'),
+  iperfBidir: document.getElementById('iperf-bidir'),
+  iperfZerocopy: document.getElementById('iperf-zerocopy'),
+  iperfRunBtn: document.getElementById('iperf-run-btn'),
+  iperfJsonInput: document.getElementById('iperf-json-input'),
+  iperfParseJson: document.getElementById('iperf-parse-json'),
+  iperfClear: document.getElementById('iperf-clear'),
+  iperfCopyReport: document.getElementById('iperf-copy-report'),
+  iperfDownloadReport: document.getElementById('iperf-download-report'),
+  iperfSummary: document.getElementById('iperf-summary'),
+  iperfReport: document.getElementById('iperf-report'),
   // Remote file editor
   editorPath: document.getElementById('editor-path'),
   editorStatus: document.getElementById('editor-status'),
@@ -662,6 +1377,26 @@ const els = {
   logMonitorClear: document.getElementById('log-monitor-clear'),
   logMonitorLoadObserve: document.getElementById('log-monitor-load-observe'),
   observeFileInput: document.getElementById('observe-file-input'),
+  // Auto Reply
+  autoReplyEnabled: document.getElementById('auto-reply-enabled'),
+  autoReplyPatternInput: document.getElementById('auto-reply-pattern-input'),
+  autoReplyResponseInput: document.getElementById('auto-reply-response-input'),
+  autoReplyPressEnter: document.getElementById('auto-reply-press-enter'),
+  autoReplyIsRegex: document.getElementById('auto-reply-is-regex'),
+  autoReplyCaseSensitive: document.getElementById('auto-reply-case-sensitive'),
+  autoReplyDelayInput: document.getElementById('auto-reply-delay-input'),
+  autoReplyAddBtn: document.getElementById('auto-reply-add-btn'),
+  autoReplyRuleList: document.getElementById('auto-reply-rule-list'),
+  autoReplySidebarRules: document.getElementById('auto-reply-sidebar-rules'),
+  autoReplyManage: document.getElementById('auto-reply-manage'),
+  autoReplyCancelEdit: document.getElementById('auto-reply-cancel-edit'),
+  autoReplyEditorError: document.getElementById('auto-reply-editor-error'),
+  settingAutoReplyStatus: document.getElementById('setting-auto-reply-status'),
+  autoReplyStatus: document.getElementById('auto-reply-status'),
+  autoReplySentCount: document.getElementById('auto-reply-sent-count'),
+  autoReplyLast: document.getElementById('auto-reply-last'),
+  autoReplyClear: document.getElementById('auto-reply-clear'),
+  autoReplyDefaults: document.getElementById('auto-reply-defaults-btn'),
   analysisDetail: document.getElementById('analysis-detail'),
 };
 
@@ -675,6 +1410,8 @@ let consoleRenderFrame = 0;
 let terminalDataFlushFrame = 0;
 const terminalDataQueue = new Map();
 let lastLineNumberHtml = '';
+const logMonitorHighlights = new Map();
+const logMonitorWriteQueues = new WeakMap();
 
 const nsModal = {
   el: null,
@@ -742,6 +1479,7 @@ boot();
 
 async function boot() {
   refreshSettingsElementRefs();
+  setAppTheme(window.probexDesktop?.initialTheme, { persist: false });
   bindUi();
   bindSidebarAccordion();
   // The sidebar opens as the menu, and that has to be true of the tree itself,
@@ -753,7 +1491,8 @@ async function boot() {
   setBlockExpanded('');
   updateMasterCollapseButton();
   bindMasterCollapseButton();
-  loadHighlightRules(DEFAULT_HIGHLIGHT_RULES);
+  state.rawHighlightRules = DEFAULT_HIGHLIGHT_RULES.map(rule => ({ ...rule }));
+  loadHighlightRules(state.rawHighlightRules);
 
   // Apply initial collapsed state for AI panel
   if (state.aiPanelCollapsed) {
@@ -762,6 +1501,11 @@ async function boot() {
 
   initXterm();
   initSidebarResize();
+  initAiPanelResize();
+  // After initXterm: the dock's first layout calls fitAllTerminals(), which
+  // needs the terminal map to exist, and before loadProfile() can reach
+  // applyAppSettings -- the listeners applyAnalysisDockChrome depends on.
+  initAnalysisDock();
   initWindowResizeHandler();
   initNewSessionModal();
   updateFxConnectionStatus();
@@ -799,29 +1543,46 @@ async function boot() {
   initQcManageModal();
 
   await loadProfile();
+  writeToTerminals(`${appTerminalNotice('probeX interactive terminal ready.')}\r\n`);
   await refreshPorts();
   await refreshSessions();
   await loadRecentSessions();
   await refreshContexts();
 
-  // Open on the session browser. The refresh above has already filled the
-  // drawer, and bindActivityRail() highlighted Terminal earlier in boot —
-  // so this overrides it once the list is actually populated.
-  setSessionDrawerVisible(true);
-  highlightRailAction('sessions');
+  // The app opens on the quick-navigation home view: state.activeTab starts
+  // there and bindUi()'s setActiveTab already put it on screen, so all that is
+  // left is repainting it with what the refreshes above fetched. The session
+  // drawer stays shut on boot — the home view's Sessions panel lists the same
+  // recents, and opening both would put the list on screen twice.
+  renderHomeView();
 
   // Populate the editor preference UI + context menu (non-blocking).
   void detectAvailableEditors(false);
 }
 
 function refreshSettingsElementRefs() {
+  els.settingThemeChoices = document.getElementById('setting-theme-choices');
+  els.settingsNav = document.getElementById('settings-nav');
+  els.settingsContent = document.getElementById('settings-content');
+  els.settingsSearchInput = document.getElementById('settings-search-input');
+  els.settingsEmptyNote = document.getElementById('settings-empty-note');
   els.exportDirInput = document.getElementById('export-dir-input');
   els.settingAutoOpenAtPanel = document.getElementById('setting-auto-open-at-panel');
   els.settingAtPanelVisible = document.getElementById('setting-at-panel-visible');
   els.settingAutoReconnect = document.getElementById('setting-auto-reconnect');
   els.settingReconnectDelay = document.getElementById('setting-reconnect-delay');
+  els.settingExplorerDragStageMb = document.getElementById('setting-explorer-drag-stage-mb');
+  els.settingLocalModelEndpoint = document.getElementById('setting-local-model-endpoint');
+  els.settingLocalModelName = document.getElementById('setting-local-model-name');
+  els.settingLocalModelDefault = document.getElementById('setting-local-model-default');
+  els.localModelStatus = document.getElementById('local-model-status');
+  els.localModelRefresh = document.getElementById('local-model-refresh');
+  els.localModelPullName = document.getElementById('local-model-pull-name');
+  els.localModelPull = document.getElementById('local-model-pull');
+  els.localModelDelete = document.getElementById('local-model-delete');
+  els.localModelProgress = document.getElementById('local-model-progress');
+  els.localModelProgressLabel = document.getElementById('local-model-progress-label');
   els.settingReconnectAttempts = document.getElementById('setting-reconnect-attempts');
-  els.settingsSaveStatus = document.getElementById('settings-save-status');
   els.highlightRulesCard = document.getElementById('highlight-rules-card');
   els.highlightRulesHead = document.getElementById('highlight-rules-head');
   els.highlightRulesCount = document.getElementById('highlight-rules-count');
@@ -841,7 +1602,14 @@ function refreshSettingsElementRefs() {
   els.lineJumpGoBtn = document.getElementById('line-jump-go');
   els.lineJumpCloseBtn = document.getElementById('line-jump-close');
   els.lineJumpMarker = document.getElementById('line-jump-marker');
+  els.findBar = document.getElementById('find-bar');
+  els.findInput = document.getElementById('find-input');
+  els.findStatus = document.getElementById('find-status');
+  els.findPrevBtn = document.getElementById('find-prev');
+  els.findNextBtn = document.getElementById('find-next');
+  els.findCloseBtn = document.getElementById('find-close');
   els.lineContextMenu = document.getElementById('line-context-menu');
+  els.sessionContextMenu = document.getElementById('session-context-menu');
 }
 
 // Title bar buttons for the frameless Linux window. The bridge only exists in
@@ -884,8 +1652,756 @@ function bindWindowControls() {
     .catch(() => { /* the icon is cosmetic; leave it on the default */ });
 }
 
+// ── Application menu bar ──────────────────────────────────────────────
+//
+// The custom Linux title bar's File / Edit / View / Terminal / Navigate / Help
+// row. It is drawn here rather than left to Electron because the window is
+// frameless (the native menu is never visible) and because every native
+// accelerator would shadow a key the serial device needs -- see app-menu.js for
+// that reasoning. Nothing below registers an accelerator: the shortcut column
+// only reports bindings that already exist in APP_SHORTCUTS and the terminal
+// clipboard rules. The menu is click-driven, like the title bar it sits in.
+//
+// `appMenu.items` (declared at the top, with the other boot-time constants) is
+// the model that was rendered, kept so a later click resolves the same
+// disabled/checked state the user saw rather than rebuilding it against a state
+// that moved.
+
+function appMenuModifier() {
+  return APP_PLATFORM === 'darwin' ? 'Cmd' : 'Ctrl';
+}
+
+function appMenuCombo(key, { shift = false } = {}) {
+  return `${appMenuModifier()}+${shift ? 'Shift+' : ''}${key}`;
+}
+
+function appMenuSeparator() {
+  return { separator: true };
+}
+
+function appMenuItem(id, label, run, extra = {}) {
+  return { id, label, run, disabled: false, checked: false, ...extra };
+}
+
+/**
+ * The element that would receive typed text, or null.
+ *
+ * xterm's helper textarea is deliberately excluded: it is a TEXTAREA, but the
+ * user is not editing text there -- treating it as one would turn Edit → Paste
+ * into an insertion into an invisible box instead of the terminal's own paste
+ * path.
+ */
+function editableElementFrom(target) {
+  if (!target || typeof target !== 'object') { return null; }
+  if (els.xtermHost && typeof els.xtermHost.contains === 'function' && els.xtermHost.contains(target)) {
+    return null;
+  }
+  if (target.isContentEditable) { return target; }
+  const tag = String(target.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA') { return target; }
+  if (tag === 'INPUT') {
+    const type = String(target.type || 'text').toLowerCase();
+    return ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'range', 'color', 'hidden'].includes(type)
+      ? null
+      : target;
+  }
+  return null;
+}
+
+function activeEditableElement() {
+  return editableElementFrom(document.activeElement);
+}
+
+/**
+ * The field the Edit menu should act on.
+ *
+ * Not `document.activeElement`: opening the menu focuses its trigger and
+ * clicking an item focuses that item, so by the time a command runs the live
+ * activeElement is a menu button. `bindAppMenu` tracks the last editable
+ * element that really held focus, keeps it while focus is inside the menu, and
+ * clears it the moment focus lands anywhere else. The visibility check drops a
+ * target that has since been hidden (a closed editor or dialog), so an enabled
+ * Undo cannot fire into a field the user can no longer see.
+ */
+function appMenuEditTarget() {
+  // A field that still holds focus is authoritative. Normally focusin recorded
+  // it already, but a programmatic open -- or a focus() in a window the window
+  // manager has not focused -- can move activeElement without dispatching
+  // focusin. Once the menu takes focus this yields null and the tracked target
+  // below is what keeps the command pointed at the field.
+  const active = activeEditableElement();
+  if (active) {
+    appMenu.editTarget = active;
+    return active;
+  }
+  const target = appMenu.editTarget;
+  if (!target) { return null; }
+  if (target.isConnected === false) {
+    appMenu.editTarget = null;
+    return null;
+  }
+  if (typeof target.getClientRects === 'function' && target.getClientRects().length === 0) {
+    return null;
+  }
+  return target;
+}
+
+function appMenuEditorOpen() {
+  return Boolean(state.editor.open && !state.editor.loading);
+}
+
+// Clipboard text for Edit → Paste inside a field. The preload bridge is tried
+// first because it needs no permission prompt; navigator.clipboard is the
+// browser fallback, so a plain file:// load still works.
+async function readClipboardTextForPaste() {
+  if (window.probexDesktop?.readClipboardText) {
+    try {
+      return await window.probexDesktop.readClipboardText();
+    } catch { /* fall through to the web API */ }
+  }
+  if (navigator.clipboard?.readText) {
+    try {
+      return await navigator.clipboard.readText();
+    } catch { /* nothing left to try */ }
+  }
+  return '';
+}
+
+function insertTextIntoEditable(target, text) {
+  if (!target || !text) { return false; }
+  target.focus();
+  if (document.execCommand('insertText', false, text)) {
+    return true;
+  }
+  // execCommand is deprecated and can decline a plain <input>; the direct
+  // splice keeps paste working there, and the input event is what marks the
+  // editor dirty and mirrors the value into state.
+  const tag = String(target.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'INPUT') {
+    const start = Number.isFinite(target.selectionStart) ? target.selectionStart : target.value.length;
+    const end = Number.isFinite(target.selectionEnd) ? target.selectionEnd : start;
+    target.value = target.value.slice(0, start) + text + target.value.slice(end);
+    const caret = start + text.length;
+    if (typeof target.setSelectionRange === 'function') { target.setSelectionRange(caret, caret); }
+    target.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  }
+  return false;
+}
+
+async function pasteClipboardIntoEditable(target) {
+  const text = await readClipboardTextForPaste();
+  insertTextIntoEditable(target, text);
+}
+
+/**
+ * Edit-menu commands. The terminal and a text field need different verbs, and
+ * the focused element is what chooses between them: there is no global "undo"
+ * for a scrollback, and execCommand cannot reach xterm.
+ */
+function runAppMenuEdit(action) {
+  const editable = appMenuEditTarget();
+  if (!editable) {
+    // Undo/redo have no terminal equivalent -- the scrollback is a record of
+    // what the device already sent, not an editing history.
+    if (action === 'undo' || action === 'redo') { return false; }
+    return runTerminalClipboardAction(action);
+  }
+  if (action === 'paste') {
+    void pasteClipboardIntoEditable(editable);
+    return true;
+  }
+  if (action === 'select-all') {
+    editable.focus();
+    if (typeof editable.select === 'function') {
+      editable.select();
+      return true;
+    }
+    return document.execCommand('selectAll');
+  }
+  editable.focus();
+  return document.execCommand(action);
+}
+
+function runAppMenuNavigate(action) {
+  if (action === 'sessions') {
+    // Opening, not toggling: the rail button is a toggle, but choosing
+    // Navigate → Sessions while the drawer is already open should leave it
+    // open rather than close the thing the user asked for.
+    if (els.sessionDrawer?.classList.contains('hidden')) {
+      void runRailAction('sessions');
+    }
+    return;
+  }
+  if (action === 'explorer') {
+    if (state.sidebarExpandedBlock !== 'sidebar-explorer') {
+      void runRailAction('explorer');
+    }
+    return;
+  }
+  if (action === 'settings') {
+    openSettingsModal();
+    highlightRailAction('settings');
+    return;
+  }
+  if (action === 'analysis') {
+    // Opening, not toggling: the rail button is a toggle, but choosing
+    // Navigate → Analysis while the panel is already open should leave it
+    // open. The workspace keeps its mode, so no rail light moves.
+    openAnalysisDock();
+    return;
+  }
+  setActiveTab(action);
+  highlightRailAction(action);
+}
+
+function buildShortcutReference() {
+  const terminal = (key) => terminalShortcutLabel(key);
+  return [
+    {
+      title: 'Terminal',
+      rows: [
+        { label: 'Find in terminal', keys: terminal('F') },
+        { label: 'Clear terminal', keys: terminal('L') },
+        { label: 'Go to line', keys: terminal('G') },
+        { label: 'Focus command input', keys: terminal('K') },
+        { label: 'Send command', keys: appMenuCombo('Enter') },
+        { label: 'Copy selection', keys: terminal('C') },
+        { label: 'Paste', keys: terminal('V') },
+        { label: 'Select all', keys: terminal('A') },
+        { label: 'Zoom in / out / reset', keys: `${appMenuCombo('=')} / ${appMenuCombo('-')} / ${appMenuCombo('0')}` },
+      ],
+    },
+    {
+      title: 'Workspace',
+      rows: [
+        { label: 'Command palette', keys: terminal('P') },
+        { label: 'Terminal view', keys: terminal('1') },
+        { label: 'Analysis panel', keys: terminal('2') },
+        { label: 'Settings', keys: terminal('3') },
+        { label: 'Scan log for failures', keys: appMenuCombo('S', { shift: true }) },
+        { label: 'Toggle log monitor', keys: appMenuCombo('M', { shift: true }) },
+        { label: 'Save editor file', keys: appMenuCombo('S') },
+        { label: 'Reload window', keys: appMenuCombo('R', { shift: true }) },
+        { label: 'Developer tools', keys: appMenuCombo('I', { shift: true }) },
+        { label: 'Close window', keys: appMenuCombo('W', { shift: true }) },
+        { label: 'Quit probeX', keys: appMenuCombo('Q', { shift: true }) },
+      ],
+    },
+  ];
+}
+
+/**
+ * The whole menu as data. Kept separate from the DOM so the entries and their
+ * enable/check state can be asserted by a test, and so a menu opened from the
+ * keyboard is built by exactly the same code as one opened by a click.
+ */
+function buildAppMenuModel() {
+  const editorOpen = appMenuEditorOpen();
+  const hasSession = Boolean(state.sessionId);
+  const editable = appMenuEditTarget();
+  const terminalSelection = activeTerminalHasSelection();
+  const hasBridge = Boolean(window.probexDesktop?.hasCustomTitleBar);
+  const canFullScreen = Boolean(window.probexDesktop?.toggleFullScreen);
+  const canDevTools = Boolean(window.probexDesktop?.toggleDevTools);
+  // With a field focused its editing keys are Chromium's bare Ctrl+X/C/V/A on
+  // every platform; the Shift spellings are what the terminal needs so a bare
+  // Ctrl+<letter> still reaches the device. The menu advertises whichever one
+  // the user's current target actually answers to.
+  const editShortcut = (key) => (editable ? appMenuCombo(key) : terminalShortcutLabel(key));
+
+  return [
+    {
+      id: 'file',
+      label: 'File',
+      items: [
+        // The session dialogs do not focus a control themselves. Restoring the
+        // terminal behind the dialog would let keystrokes reach the device, so
+        // these deliberately leave focus where it was.
+        appMenuItem('file-new-session', 'New Session…', () => void openNewSessionModal(), { restoreFocus: false }),
+        appMenuItem('file-new-ssh', 'New SSH Session…', () => void openNewSessionModal('ssh'), { restoreFocus: false }),
+        appMenuItem('file-new-telnet', 'New Telnet Session…', () => void openNewSessionModal('telnet'), { restoreFocus: false }),
+        appMenuItem('file-new-rdp', 'New RDP Session…', () => void openNewSessionModal('rdp'), { restoreFocus: false }),
+        appMenuSeparator(),
+        appMenuItem('file-close-session', 'Close Session', () => void closeSession(), { disabled: !hasSession }),
+        appMenuItem('file-disconnect', 'Disconnect', () => void disconnectPort(), { disabled: !hasSession }),
+        appMenuSeparator(),
+        appMenuItem('file-save', 'Save File', () => void saveEditorFile(), {
+          shortcut: appMenuCombo('S'),
+          disabled: !editorOpen,
+        }),
+        appMenuSeparator(),
+        appMenuItem('file-export-log', 'Export Terminal Log…', () => void exportTerminalLog()),
+        appMenuItem('file-export-prompt', 'Export AI Prompt…', () => void exportAiPrompt()),
+        appMenuItem('file-export-config', 'Export Configuration…', () => void exportConfigBundle()),
+        appMenuItem('file-import-config', 'Import Configuration…', () => els.configFileInput?.click()),
+        appMenuSeparator(),
+        appMenuItem('file-close-window', 'Close Window', () => window.probexDesktop?.closeWindow?.(),
+          { shortcut: appMenuCombo('W', { shift: true }), disabled: !hasBridge }),
+        appMenuItem('file-quit', 'Quit probeX', () => window.probexDesktop?.quitApp?.(),
+          { shortcut: appMenuCombo('Q', { shift: true }), disabled: !window.probexDesktop?.quitApp }),
+      ],
+    },
+    {
+      id: 'edit',
+      label: 'Edit',
+      items: [
+        appMenuItem('edit-undo', 'Undo', () => runAppMenuEdit('undo'), {
+          shortcut: appMenuCombo('Z'),
+          disabled: !editable,
+        }),
+        appMenuItem('edit-redo', 'Redo', () => runAppMenuEdit('redo'), {
+          shortcut: appMenuCombo('Z', { shift: true }),
+          disabled: !editable,
+        }),
+        appMenuSeparator(),
+        appMenuItem('edit-cut', 'Cut', () => runAppMenuEdit('cut'), {
+          shortcut: editShortcut('X'),
+          disabled: !editable && !terminalSelection,
+        }),
+        appMenuItem('edit-copy', 'Copy', () => runAppMenuEdit('copy'), {
+          shortcut: editShortcut('C'),
+          disabled: !editable && !terminalSelection,
+        }),
+        appMenuItem('edit-paste', 'Paste', () => runAppMenuEdit('paste'), {
+          shortcut: editShortcut('V'),
+        }),
+        appMenuItem('edit-select-all', 'Select All', () => runAppMenuEdit('select-all'), {
+          shortcut: editShortcut('A'),
+        }),
+        appMenuSeparator(),
+        appMenuItem('edit-find', 'Find in Terminal…', openFindBar, {
+          shortcut: terminalShortcutLabel('F'),
+        }),
+        appMenuItem('edit-clear-terminal', 'Clear Terminal', clearTerminals, {
+          shortcut: terminalShortcutLabel('L'),
+        }),
+        appMenuItem('edit-clear-range', 'Clear Line Selections', () => {
+          clearLineSelection();
+          syncLineSelectionControls();
+        }, { disabled: !state.lineSelection.active }),
+      ],
+    },
+    {
+      id: 'view',
+      label: 'View',
+      items: [
+        appMenuItem('view-toggle-sidebar', 'Sidebar', toggleSidebar, {
+          checked: !state.sidebarCollapsed,
+        }),
+        appMenuItem('view-toggle-at', 'AT Command Panel', () => {
+          setAtPanelVisible(!state.atPanelVisible);
+          void saveProfile();
+        }, { checked: state.atPanelVisible }),
+        appMenuItem('view-toggle-ai', 'AI Assistant Panel', toggleConsolePanel, {
+          checked: !state.aiPanelCollapsed,
+        }),
+        appMenuSeparator(),
+        appMenuItem('view-zoom-in', 'Zoom In', () => applyTerminalZoomAction('in'), {
+          shortcut: appMenuCombo('='),
+        }),
+        appMenuItem('view-zoom-out', 'Zoom Out', () => applyTerminalZoomAction('out'), {
+          shortcut: appMenuCombo('-'),
+        }),
+        appMenuItem('view-zoom-reset', 'Reset Zoom', () => applyTerminalZoomAction('reset'), {
+          shortcut: appMenuCombo('0'),
+        }),
+        appMenuSeparator(),
+        appMenuItem('view-fullscreen', 'Toggle Full Screen', () => window.probexDesktop?.toggleFullScreen?.(),
+          { shortcut: 'F11', disabled: !canFullScreen }),
+        appMenuItem('view-devtools', 'Toggle Developer Tools', () => window.probexDesktop?.toggleDevTools?.(),
+          { shortcut: appMenuCombo('I', { shift: true }), disabled: !canDevTools }),
+      ],
+    },
+    {
+      id: 'terminal',
+      label: 'Terminal',
+      items: [
+        appMenuItem('terminal-new-session', 'New Session…', () => void openNewSessionModal(), { restoreFocus: false }),
+        appMenuSeparator(),
+        appMenuItem('terminal-clear', 'Clear Terminal', clearTerminals, {
+          shortcut: terminalShortcutLabel('L'),
+        }),
+        appMenuItem('terminal-find', 'Find in Terminal…', openFindBar, {
+          shortcut: terminalShortcutLabel('F'),
+        }),
+        appMenuItem('terminal-go-to-line', 'Go to Line…', () => openLineJumpBar(0), {
+          shortcut: terminalShortcutLabel('G'),
+        }),
+        appMenuSeparator(),
+        appMenuItem('terminal-focus-input', 'Focus Command Input', () => { runAppShortcut('focus-input'); }, {
+          shortcut: terminalShortcutLabel('K'),
+        }),
+        appMenuItem('terminal-send', 'Send Command', () => void sendCommand(), {
+          shortcut: appMenuCombo('Enter'),
+        }),
+        appMenuSeparator(),
+        appMenuItem('terminal-scan', 'Scan Log for Failures', () => void scanCurrentLog(), {
+          shortcut: appMenuCombo('S', { shift: true }),
+        }),
+        appMenuItem('terminal-monitor', 'Toggle Log Monitor', logMonitorToggle, {
+          shortcut: appMenuCombo('M', { shift: true }),
+        }),
+        appMenuItem('terminal-auto-reply', 'Toggle Auto Reply', autoReplyToggle, {
+          disabled: !autoReplyHasUsableRules(),
+        }),
+      ],
+    },
+    {
+      id: 'navigate',
+      label: 'Navigate',
+      items: [
+        appMenuItem('navigate-home', 'Home', () => runAppMenuNavigate('home')),
+        appMenuItem('navigate-sessions', 'Sessions', () => runAppMenuNavigate('sessions')),
+        appMenuItem('navigate-terminal', 'Terminal', () => runAppMenuNavigate('terminal'), {
+          shortcut: terminalShortcutLabel('1'),
+        }),
+        appMenuItem('navigate-explorer', 'Explorer', () => runAppMenuNavigate('explorer')),
+        appMenuItem('navigate-analysis', 'Analysis Panel', () => runAppMenuNavigate('analysis'), {
+          shortcut: terminalShortcutLabel('2'),
+        }),
+        appMenuItem('navigate-iperf', 'iPerf3', () => runAppMenuNavigate('iperf')),
+        appMenuItem('navigate-sms-pdu', 'SMS PDU', () => runAppMenuNavigate('sms-pdu')),
+        appMenuItem('navigate-file-xfer', 'File Transfer', () => runAppMenuNavigate('file-xfer')),
+        appMenuItem('navigate-editor', 'Editor', () => runAppMenuNavigate('editor')),
+        appMenuItem('navigate-usb-tree', 'USB Device Tree', () => runAppMenuNavigate('usb-tree')),
+        appMenuItem('navigate-settings', 'Settings', () => runAppMenuNavigate('settings'), {
+          shortcut: terminalShortcutLabel('3'),
+          // The settings dialog takes focus into its own search field; handing
+          // it back to the terminal underneath would let keystrokes reach the
+          // device while the modal is up.
+          restoreFocus: false,
+        }),
+        appMenuSeparator(),
+        appMenuItem('navigate-palette', 'Command Palette…', openCommandPalette, {
+          shortcut: terminalShortcutLabel('P'),
+        }),
+      ],
+    },
+    {
+      id: 'help',
+      label: 'Help',
+      items: [
+        appMenuItem('help-shortcuts', 'Keyboard Shortcuts', openShortcutsModal),
+        appMenuSeparator(),
+        appMenuItem('help-about', 'About probeX', openAboutModal),
+      ],
+    },
+  ];
+}
+
+function buildAppMenuMarkup(items) {
+  return items.map((item, index) => {
+    if (item.separator) {
+      return '<div class="app-menu-separator" role="separator"></div>';
+    }
+    const checked = item.checked ? iconMarkup('check') : '';
+    const key = item.shortcut
+      ? `<span class="app-menu-key">${escapeHtml(item.shortcut)}</span>`
+      : '';
+    return `<button type="button" class="app-menu-item" role="menuitem"`
+      + ` data-app-menu-index="${index}"${item.disabled ? ' disabled aria-disabled="true"' : ''}>`
+      + `<span class="app-menu-check">${checked}</span>`
+      + `<span class="app-menu-label">${escapeHtml(item.label)}</span>${key}</button>`;
+  }).join('');
+}
+
+function appMenuFocusableButtons() {
+  if (!els.appMenuPopup?.querySelectorAll) { return []; }
+  return Array.from(els.appMenuPopup.querySelectorAll('[data-app-menu-index]:not(:disabled)'));
+}
+
+function moveAppMenuFocus(delta) {
+  const buttons = appMenuFocusableButtons();
+  if (!buttons.length) { return; }
+  const current = buttons.indexOf(document.activeElement);
+  const next = current < 0
+    ? (delta > 0 ? 0 : buttons.length - 1)
+    : (current + delta + buttons.length) % buttons.length;
+  buttons[next].focus();
+}
+
+function focusAppMenuEdge(last) {
+  const buttons = appMenuFocusableButtons();
+  if (!buttons.length) { return; }
+  (last ? buttons[buttons.length - 1] : buttons[0]).focus();
+}
+
+function openAppMenu(name, { focusFirst = false } = {}) {
+  if (!APP_MENU_NAMES.includes(name) || !els.appMenuPopup) { return; }
+  // A trigger click or keyboard focus has already recorded the real target;
+  // this fallback covers programmatic opens (shortcuts and tests).
+  if (!appMenu.returnFocus) { appMenu.returnFocus = document.activeElement; }
+  const model = buildAppMenuModel().find((menu) => menu.id === name);
+  const anchor = els.appMenuBar?.querySelector?.(`[data-app-menu="${name}"]`);
+  if (!model || !anchor) { return; }
+
+  if (appMenu.anchor && appMenu.anchor !== anchor) {
+    appMenu.anchor.setAttribute('aria-expanded', 'false');
+  }
+  appMenu.open = name;
+  appMenu.anchor = anchor;
+  appMenu.items = model.items;
+  els.appMenuPopup.innerHTML = buildAppMenuMarkup(model.items);
+  els.appMenuPopup.dataset.menu = name;
+  els.appMenuPopup.classList.remove('hidden');
+  anchor.setAttribute('aria-expanded', 'true');
+
+  // Under the trigger, then shifted left only if it would leave the window.
+  // Measured after the popup is shown: a long item label sets its width, and
+  // the Help menu sits far enough right for that to matter.
+  const left = Number(anchor.offsetLeft) || 0;
+  els.appMenuPopup.style.left = `${left}px`;
+  const width = Number(els.appMenuPopup.offsetWidth) || 0;
+  const overflow = left + width - (window.innerWidth - 8);
+  if (overflow > 0) {
+    els.appMenuPopup.style.left = `${Math.max(8, left - overflow)}px`;
+  }
+
+  if (focusFirst) { moveAppMenuFocus(1); }
+}
+
+function closeAppMenu({ restoreFocus = false, focusTarget = null } = {}) {
+  if (!appMenu.open) { return; }
+  const anchor = appMenu.anchor;
+  appMenu.open = '';
+  appMenu.anchor = null;
+  appMenu.items = [];
+  appMenu.returnFocus = null;
+  els.appMenuPopup?.classList.add('hidden');
+  anchor?.setAttribute('aria-expanded', 'false');
+  if (restoreFocus) {
+    // Two callers with different destinations. Dismissing the menu (Escape, a
+    // second click on the trigger) should leave focus on the trigger, exactly
+    // where the keyboard was. Running an item hands focus back to the field or
+    // terminal the menu was opened from, because leaving it on a title-bar
+    // button means the next keystroke never reaches the terminal.
+    const target = (focusTarget && focusTarget.isConnected !== false ? focusTarget : null)
+      || anchor;
+    if (target && typeof target.focus === 'function') { target.focus(); }
+  }
+}
+
+function switchAppMenu(delta) {
+  const index = APP_MENU_NAMES.indexOf(appMenu.open);
+  if (index < 0) { return; }
+  const next = (index + delta + APP_MENU_NAMES.length) % APP_MENU_NAMES.length;
+  openAppMenu(APP_MENU_NAMES[next], { focusFirst: true });
+}
+
+function activateAppMenuItem(index) {
+  const item = appMenu.items[index];
+  if (!item || item.separator || item.disabled) { return; }
+  // Restore before running the command: commands that focus their own target
+  // (find bar, palette, dialogs) then win, and a plain toggle hands the
+  // keyboard back to the terminal or editor the menu was opened from. Items
+  // that open a dialog which does not focus itself opt out (see restoreFocus in
+  // buildAppMenuModel), or a keystroke could reach the serial device through
+  // the terminal left focused behind the dialog.
+  const returnFocus = appMenu.returnFocus;
+  closeAppMenu({ restoreFocus: item.restoreFocus !== false, focusTarget: returnFocus });
+  if (typeof item.run === 'function') {
+    const result = item.run();
+    if (result && typeof result.catch === 'function') {
+      result.catch(() => { /* the command reports its own failures */ });
+    }
+  }
+}
+
+function renderShortcutReference() {
+  if (!els.shortcutsList) { return; }
+  els.shortcutsList.innerHTML = buildShortcutReference().map((group) => `
+    <section class="shortcut-group">
+      <div class="shortcut-group-title">${escapeHtml(group.title)}</div>
+      ${group.rows.map((row) => `
+        <div class="shortcut-row">
+          <span>${escapeHtml(row.label)}</span>
+          <span class="shortcut-keys">${row.keys.split(' / ').map((combo) => combo
+            .split('+')
+            .map((part) => `<kbd>${escapeHtml(part)}</kbd>`)
+            .join('+')).join(' / ')}</span>
+        </div>`).join('')}
+    </section>`).join('');
+}
+
+function openShortcutsModal() {
+  renderShortcutReference();
+  els.shortcutsModal?.classList.remove('hidden');
+  els.shortcutsModalClose?.focus?.();
+}
+
+function closeShortcutsModal() {
+  els.shortcutsModal?.classList.add('hidden');
+}
+
+function syncAboutModal() {
+  const bridge = window.probexDesktop || {};
+  const versions = bridge.versions || {};
+  const platform = bridge.platform || APP_PLATFORM;
+  const platformName = platform === 'win32' ? 'Windows' : platform === 'darwin' ? 'macOS' : 'Linux';
+  if (els.aboutVersion) { els.aboutVersion.textContent = bridge.appVersion || '—'; }
+  if (els.aboutPlatform) { els.aboutPlatform.textContent = platformName; }
+  if (els.aboutElectron) { els.aboutElectron.textContent = versions.electron || '—'; }
+  if (els.aboutChromium) { els.aboutChromium.textContent = versions.chrome || '—'; }
+}
+
+function openAboutModal() {
+  syncAboutModal();
+  els.aboutModal?.classList.remove('hidden');
+  els.aboutModalClose?.focus?.();
+}
+
+function closeAboutModal() {
+  els.aboutModal?.classList.add('hidden');
+}
+
+function handleAppMenuKeydown(event) {
+  if (!appMenu.open) {
+    if (event.key === 'Escape' && els.shortcutsModal && !els.shortcutsModal.classList.contains('hidden')) {
+      event.preventDefault();
+      closeShortcutsModal();
+      return;
+    }
+    if (event.key === 'Escape' && els.aboutModal && !els.aboutModal.classList.contains('hidden')) {
+      event.preventDefault();
+      closeAboutModal();
+    }
+    return;
+  }
+
+  const key = event.key;
+  const handled = ['Escape', 'ArrowLeft', 'ArrowRight', 'ArrowDown', 'ArrowUp', 'Home', 'End', 'Enter', ' '].includes(key);
+  if (!handled && key !== 'Tab') { return; }
+  event.stopPropagation();
+
+  if (key === 'Escape') {
+    event.preventDefault();
+    closeAppMenu({ restoreFocus: true });
+    return;
+  }
+  if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    event.preventDefault();
+    switchAppMenu(key === 'ArrowRight' ? 1 : -1);
+    return;
+  }
+  if (key === 'ArrowDown' || key === 'ArrowUp') {
+    event.preventDefault();
+    moveAppMenuFocus(key === 'ArrowDown' ? 1 : -1);
+    return;
+  }
+  if (key === 'Home' || key === 'End') {
+    event.preventDefault();
+    focusAppMenuEdge(key === 'End');
+    return;
+  }
+  if (key === 'Enter' || key === ' ') {
+    // Enter on a trigger is the browser's own click; only a focused menu item
+    // needs help here.
+    const target = document.activeElement;
+    if (target && els.appMenuPopup?.contains?.(target) && typeof target.click === 'function') {
+      event.preventDefault();
+      target.click();
+    }
+    return;
+  }
+  // Tab: let the focus move on, but take the menu with it -- a popup floating
+  // over whatever now has focus would describe the wrong target.
+  closeAppMenu();
+}
+
+function bindAppMenu() {
+  // The Edit menu describes the field the user was typing in, but opening the
+  // menu focuses its trigger and clicking an item focuses that item. Track the
+  // last editable element to hold focus and keep it while focus is inside the
+  // menu; any other focus change means the field is no longer the target.
+  document.addEventListener('focusin', (event) => {
+    const target = event.target;
+    const editable = editableElementFrom(target);
+    if (editable) {
+      appMenu.editTarget = editable;
+      return;
+    }
+    if (els.appMenuBar?.contains?.(target) || els.appMenuPopup?.contains?.(target)) {
+      return;
+    }
+    appMenu.editTarget = null;
+  });
+
+  document.querySelectorAll('[data-app-menu]').forEach((trigger) => {
+    const name = trigger.dataset.appMenu;
+    // mousedown precedes the browser's focus move, so this is the last moment
+    // the field is still document.activeElement. The focus listener covers
+    // opening the menu from the keyboard (Tab to the trigger, then Enter).
+    trigger.addEventListener('mousedown', () => {
+      if (!appMenu.open) {
+        // mousedown precedes the browser's focus move, so activeElement is
+        // still the field the user was typing in. Recording it here does not
+        // depend on focusin having fired.
+        appMenu.returnFocus = document.activeElement;
+        const editable = activeEditableElement();
+        if (editable) { appMenu.editTarget = editable; }
+      }
+    });
+    trigger.addEventListener('focus', (event) => {
+      if (!appMenu.returnFocus) {
+        appMenu.returnFocus = event.relatedTarget || trigger;
+      }
+    });
+    trigger.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (appMenu.open === name) {
+        closeAppMenu({ restoreFocus: true });
+      } else {
+        openAppMenu(name);
+      }
+    });
+    // Once one menu is open, sliding across the bar switches menus the way a
+    // native menu bar does; a closed bar stays click-only so a stray hover
+    // cannot open anything.
+    trigger.addEventListener('mouseenter', () => {
+      if (appMenu.open && appMenu.open !== name) {
+        openAppMenu(name);
+      }
+    });
+  });
+
+  els.appMenuPopup?.addEventListener('click', (event) => {
+    const item = event.target?.closest?.('[data-app-menu-index]');
+    if (!item) { return; }
+    activateAppMenuItem(Number(item.dataset.appMenuIndex));
+  });
+
+  // Capture phase: a menu key must not also reach the document's shortcut
+  // handler, and Escape must close the menu before anything else claims it.
+  document.addEventListener('keydown', handleAppMenuKeydown, true);
+
+  document.addEventListener('click', (event) => {
+    if (!appMenu.open) { return; }
+    if (els.appMenuBar?.contains?.(event.target) || els.appMenuPopup?.contains?.(event.target)) {
+      return;
+    }
+    closeAppMenu();
+  });
+
+  // The popup is anchored in window coordinates; a resize leaves it pointing at
+  // a trigger that has moved, so close rather than reposition mid-gesture.
+  window.addEventListener('resize', () => closeAppMenu());
+
+  const dismiss = (modal, close) => {
+    modal?.addEventListener('click', (event) => {
+      if (event.target === modal) { close(); }
+    });
+  };
+  els.shortcutsModalClose?.addEventListener('click', closeShortcutsModal);
+  els.aboutModalClose?.addEventListener('click', closeAboutModal);
+  dismiss(els.shortcutsModal, closeShortcutsModal);
+  dismiss(els.aboutModal, closeAboutModal);
+}
+
 function bindUi() {
   bindWindowControls();
+  bindAppMenu();
   document.getElementById('refresh-ports')?.addEventListener('click', refreshPorts);
   // Session control card actions delegated via els.sessionCtrlCards
   bindSessionCtrlCardDelegation();
@@ -913,9 +2429,12 @@ function bindUi() {
       els.configFileInput.value = '';
     }
   });
+  els.settingScrollback?.addEventListener('input', () => {
+    updateScrollbackControl(els.settingScrollback.value);
+  });
   els.settingScrollback?.addEventListener('change', () => {
     const value = clampScrollback(els.settingScrollback.value);
-    els.settingScrollback.value = String(value);
+    updateScrollbackControl(value);
     state.profile.settings.scrollback = value;
     applyScrollbackToTerminals(value);
     void saveProfile();
@@ -925,6 +2444,14 @@ function bindUi() {
     // as 32 in the box rather than staying on screen as a value nothing honours.
     setTerminalFontSize(els.settingTerminalFontSize.value);
   });
+  els.settingTerminalMarkersVisible?.addEventListener('change', () => {
+    setTerminalMarkersVisible(els.settingTerminalMarkersVisible.checked, { persist: true });
+  });
+  els.settingThemeChoices?.addEventListener('change', (event) => {
+    if (event.target?.name === 'app-theme' && event.target.checked) {
+      setAppTheme(event.target.value);
+    }
+  });
   els.terminalFontMinusBtn?.addEventListener('click', () => applyTerminalZoomAction('out'));
   els.terminalFontPlusBtn?.addEventListener('click', () => applyTerminalZoomAction('in'));
   els.settingTrackWindow?.addEventListener('change', () => {
@@ -932,6 +2459,16 @@ function bindUi() {
     els.settingTrackWindow.value = String(value);
     state.profile.settings.trackWindowSize = value;
     if (els.logMonitorContextWindow) { els.logMonitorContextWindow.value = String(value); }
+    void saveProfile();
+  });
+  els.settingExplorerDragStageMb?.addEventListener('change', () => {
+    const value = clampExplorerDragStageMb(els.settingExplorerDragStageMb.value);
+    els.settingExplorerDragStageMb.value = String(value);
+    state.profile.settings.explorerDragStageMb = value;
+    // The staged copies were fetched under the old cap; drop them so nothing
+    // stays behind that the new setting says should not be there.
+    state.explorer.dragStage.clear();
+    renderExplorerSelectionStatus();
     void saveProfile();
   });
   els.settingTrackReportDir?.addEventListener('change', () => {
@@ -955,6 +2492,7 @@ function bindUi() {
   els.exportTerminalLogBtn?.addEventListener('click', () => void exportTerminalLog());
   els.copyTerminalLogBtn?.addEventListener('click', () => void copyTerminalLog());
   els.openPaletteBtn?.addEventListener('click', openCommandPalette);
+  els.headerPaletteBtn?.addEventListener('click', openCommandPalette);
   els.toggleConsoleBtn?.addEventListener('click', toggleConsolePanel);
   els.settingAtPanelVisible?.addEventListener('change', () => {
     setAtPanelVisible(Boolean(els.settingAtPanelVisible?.checked));
@@ -985,7 +2523,10 @@ function bindUi() {
   bindActivityRail();
   bindLineNumberSelection();
   bindLineJump();
+  bindFind();
+  syncShortcutHints();
   bindSessionDrawerButtons();
+  bindToolsDrawerButtons();
   bindHeaderToolbar();
   bindDecodePopup();
 
@@ -1013,6 +2554,31 @@ function bindUi() {
     }
   });
   els.aiSendBtn?.addEventListener('click', () => void askAi());
+  els.aiToolSelect?.addEventListener('change', () => {
+    updateAiToolSelectState();
+    updateAgentDriveUi();
+  });
+
+  els.settingLocalModelEndpoint?.addEventListener('change', async () => {
+    await saveProfile();
+    await refreshLocalModelStatus();
+    await loadAiTools({ force: true, honorDefault: true });
+  });
+  els.settingLocalModelName?.addEventListener('change', async () => {
+    await saveProfile();
+    await loadAiTools({ force: true, honorDefault: true });
+    updateAgentDriveUi();
+  });
+  els.settingLocalModelDefault?.addEventListener('change', async () => {
+    await saveProfile();
+    await loadAiTools({ force: true, honorDefault: true });
+  });
+  els.localModelRefresh?.addEventListener('click', async () => {
+    await refreshLocalModelStatus();
+    await loadAiTools({ force: true, honorDefault: true });
+  });
+  els.localModelPull?.addEventListener('click', () => void pullLocalModel());
+  els.localModelDelete?.addEventListener('click', () => void deleteLocalModel());
 
   // AI drive mode: the switch, and the only way back out of a running task.
   els.aiDriveToggle?.addEventListener('change', () => {
@@ -1030,6 +2596,31 @@ function bindUi() {
   els.aiAgentStop?.addEventListener('click', () => void stopAgentTask());
   updateAgentDriveUi();
 
+  // External MCP attach: one scoped token per session, shown once.
+  els.mcpAttachOpen?.addEventListener('click', openMcpAttachModal);
+  els.mcpAttachClose?.addEventListener('click', closeMcpAttachModal);
+  els.mcpAttachModal?.addEventListener('click', (event) => {
+    if (event.target === els.mcpAttachModal) {
+      closeMcpAttachModal();
+    }
+  });
+  els.mcpAttachCreate?.addEventListener('click', () => void createMcpAttachment());
+  els.mcpAttachRefresh?.addEventListener('click', () => void loadMcpAttachments());
+  els.mcpAttachCopyCommand?.addEventListener('click', () => void copyMcpAttachCommand());
+  els.mcpAttachCopyJson?.addEventListener('click', () => void copyMcpAttachDraftJson());
+  els.mcpAttachList?.addEventListener('click', (event) => {
+    const button = event.target.closest?.('[data-mcp-attach-action]');
+    if (!button) {
+      return;
+    }
+    const attachId = String(button.dataset.attachId || '');
+    if (button.dataset.mcpAttachAction === 'detach') {
+      void detachMcpAttachment(attachId);
+    } else if (button.dataset.mcpAttachAction === 'copy') {
+      void copyMcpAttachmentConfig(attachId);
+    }
+  });
+
   // Load available AI tools
   loadAiTools();
 
@@ -1039,8 +2630,23 @@ function bindUi() {
   els.textMode?.addEventListener('click', () => setSendMode('text'));
   els.hexMode?.addEventListener('click', () => setSendMode('hex'));
 
-  els.consoleTabs.forEach((tab) => {
+  els.consoleTabs.forEach((tab, index) => {
     tab.addEventListener('click', () => setConsoleTab(tab.dataset.consoleTab || 'output'));
+    // The tablist is one stop in the tab order, not five: arrows move between
+    // the views and select as they go (ARIA's automatic activation), Home/End
+    // jump to the ends. Without this the roving tabindex would strand a
+    // keyboard user on the selected tab: Tab would leave the strip entirely.
+    tab.addEventListener('keydown', (event) => {
+      const last = els.consoleTabs.length - 1;
+      let next;
+      if (event.key === 'ArrowRight') { next = index === last ? 0 : index + 1; }
+      else if (event.key === 'ArrowLeft') { next = index === 0 ? last : index - 1; }
+      else if (event.key === 'Home') { next = 0; }
+      else if (event.key === 'End') { next = last; }
+      else { return; }
+      event.preventDefault();
+      setConsoleTab(els.consoleTabs[next].dataset.consoleTab || 'output', { focus: true });
+    });
   });
 
   els.paletteInput?.addEventListener('input', renderCommandPaletteList);
@@ -1054,6 +2660,33 @@ function bindUi() {
   els.settingsModal?.addEventListener('click', (event) => {
     if (event.target === els.settingsModal) {
       closeSettingsModal();
+    }
+  });
+  // Settings categories: the nav and the group headers are delegation targets
+  // so the section list can grow without new wiring per entry. The highlight
+  // rules header opts out — it owns its fold through toggleHighlightCard().
+  els.settingsNav?.addEventListener('click', (event) => {
+    const item = event.target.closest('.settings-nav-item');
+    if (item?.dataset.settingsSection) setSettingsSection(item.dataset.settingsSection);
+  });
+  els.settingsContent?.addEventListener('click', (event) => {
+    const head = event.target.closest('.settings-group-head');
+    if (!head || head.id === 'highlight-rules-head') return;
+    const group = head.closest('.settings-group');
+    if (!group) return;
+    const collapsed = group.classList.toggle('is-collapsed');
+    head.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  });
+  els.settingsSearchInput?.addEventListener('input', () => {
+    filterSettingsSections(els.settingsSearchInput.value);
+  });
+  els.settingsSearchInput?.addEventListener('keydown', (event) => {
+    // Esc inside a populated search only clears the query; an empty search
+    // lets it bubble so the modal's own Escape handler closes the dialog.
+    if (event.key === 'Escape' && els.settingsSearchInput.value) {
+      event.stopPropagation();
+      els.settingsSearchInput.value = '';
+      filterSettingsSections('');
     }
   });
   els.highlightAddRule?.addEventListener('click', addHighlightRule);
@@ -1083,6 +2716,27 @@ function bindUi() {
       els.observeFileInput.value = '';
     }
   });
+
+  // Auto Reply
+  els.autoReplyEnabled?.addEventListener('change', () => autoReplySetEnabled(Boolean(els.autoReplyEnabled.checked)));
+  els.settingAutoReplyEnabled?.addEventListener('change', () => autoReplySetEnabled(Boolean(els.settingAutoReplyEnabled.checked)));
+  els.autoReplyAddBtn?.addEventListener('click', autoReplyAddRule);
+  els.autoReplyManage?.addEventListener('click', autoReplyOpenSettings);
+  els.autoReplyCancelEdit?.addEventListener('click', autoReplyResetEditor);
+  els.autoReplyPatternInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      els.autoReplyResponseInput?.focus?.();
+    }
+  });
+  els.autoReplyResponseInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      autoReplyAddRule();
+    }
+  });
+  els.autoReplyClear?.addEventListener('click', autoReplyClearAll);
+  els.autoReplyDefaults?.addEventListener('click', autoReplyLoadDefaults);
 
   // SMS PDU
   els.smsEncodeBtn?.addEventListener('click', () => void encodeSmsPdu());
@@ -1126,6 +2780,7 @@ function bindUi() {
   els.fxUploadBtn?.addEventListener('click', () => void fxUpload());
   els.fxDownloadBtn?.addEventListener('click', () => void fxDownload());
   els.fxDeleteBtn?.addEventListener('click', () => void fxDelete());
+  bindIperfUi();
   els.explorerRefresh?.addEventListener('click', () => void explorerBrowse());
   els.explorerUp?.addEventListener('click', () => void explorerBrowseParent());
   els.explorerUseActiveSsh?.addEventListener('click', () => {
@@ -1136,23 +2791,9 @@ function bindUi() {
   els.explorerPath?.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') void explorerBrowse();
   });
-  els.explorerPassword?.addEventListener('input', syncExplorerCredentialsToFileTransfer);
-  els.explorerKeyFile?.addEventListener('input', syncExplorerCredentialsToFileTransfer);
-  els.explorerUpload?.addEventListener('click', () => {
-    setActiveTab('file-xfer');
-    void chooseUploadLocalFile();
-  });
-  els.explorerDownload?.addEventListener('click', () => {
-    setActiveTab('file-xfer');
-    if ((state.explorer.selectedPath || '') && els.fxDownloadRemote && !els.fxDownloadRemote.value.trim()) {
-      els.fxDownloadRemote.value = state.explorer.selectedPath;
-    }
-    if (els.fxDownloadRemote?.value.trim()) {
-      void chooseDownloadLocalFile();
-    } else {
-      els.fxDownloadRemote?.focus();
-    }
-  });
+  bindExplorerInputModal();
+  bindExplorerKeyboard();
+  bindExplorerDropZone();
 
   els.editorSaveBtn?.addEventListener('click', () => void saveEditorFile());
   els.editorReloadBtn?.addEventListener('click', () => void reloadEditorFile());
@@ -1171,64 +2812,21 @@ function bindUi() {
       applyTerminalZoomAction(zoomAction);
       return;
     }
-    if (isCtrlOrMeta && event.key.toLowerCase() === 'k') {
+    // One table decides everything below, against the same question the xterm
+    // key hook asked: does this key belong to the app, or to the device? See
+    // resolveAppShortcut. `return false` from a branch means "not ours after
+    // all" -- Ctrl+S with no editor open, say -- and the event falls through to
+    // the device as if no shortcut had matched.
+    const shortcut = resolveAppShortcut(event, { inTerminal: terminalHasFocus(event) });
+    if (shortcut && runAppShortcut(shortcut.id)) {
       event.preventDefault();
-      els.terminalInput?.focus();
-      els.terminalInput?.select();
       return;
     }
-    if (isCtrlOrMeta && event.key.toLowerCase() === 'l') {
+    const clipboardAction = resolveTerminalClipboardAction(event, {
+      hasSelection: activeTerminalHasSelection(),
+    });
+    if (clipboardAction && runTerminalClipboardAction(clipboardAction.id)) {
       event.preventDefault();
-      clearTerminals();
-      return;
-    }
-    if (isCtrlOrMeta && event.key.toLowerCase() === 'p') {
-      event.preventDefault();
-      openCommandPalette();
-      return;
-    }
-    if (isCtrlOrMeta && event.key === 'Enter') {
-      event.preventDefault();
-      void sendCommand();
-      return;
-    }
-    if (isCtrlOrMeta && event.key === '1') {
-      event.preventDefault();
-      setActiveTab('terminal');
-      return;
-    }
-    if (isCtrlOrMeta && event.key === '2') {
-      event.preventDefault();
-      setActiveTab('analysis');
-      return;
-    }
-    if (isCtrlOrMeta && event.key === '3') {
-      event.preventDefault();
-      openSettingsModal();
-      return;
-    }
-    if (isCtrlOrMeta && event.shiftKey && event.key.toLowerCase() === 'm') {
-      event.preventDefault();
-      logMonitorToggle();
-      return;
-    }
-    if (isCtrlOrMeta && event.shiftKey && event.key.toLowerCase() === 's') {
-      event.preventDefault();
-      void scanCurrentLog();
-      return;
-    }
-    if (isCtrlOrMeta && !event.shiftKey && event.key.toLowerCase() === 's') {
-      if (state.editor.open) {
-        event.preventDefault();
-        void saveEditorFile();
-        return;
-      }
-    }
-    if (isCtrlOrMeta && event.key.toLowerCase() === 'f') {
-      event.preventDefault();
-      if (state.activeTab === 'analysis') {
-        els.analysisConsole?.focus();
-      }
       return;
     }
     if (!isCtrlOrMeta && !event.altKey && (event.key === 'r' || event.key === 'R')) {
@@ -1267,57 +2865,6 @@ function bindUi() {
       clearLineSelection();
       syncLineSelectionControls();
     }
-
-    // Ctrl+Shift+C — copy terminal selection to clipboard
-    if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'c') {
-      event.preventDefault();
-      var text = '';
-      // The main panel's xterm is the only selection surface now.
-      if (xterm && typeof xterm.getSelection === 'function') {
-        text = xterm.getSelection();
-      }
-      if (!text) {
-        text = window.getSelection().toString();
-      }
-      if (text) {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).catch(function() {
-            try { document.execCommand('copy'); } catch (e) { /* ignore */ }
-          });
-        } else {
-          try { document.execCommand('copy'); } catch (e) { /* ignore */ }
-        }
-        appendTerminal('[app] copied selection to clipboard (' + text.length.toLocaleString() + ' chars).');
-      }
-      return;
-    }
-
-    // Ctrl+Shift+V — paste clipboard into terminal
-    if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'v') {
-      event.preventDefault();
-      if (navigator.clipboard && navigator.clipboard.readText) {
-        navigator.clipboard.readText().then(function(text) {
-          if (text) {
-            var activeSessionId = resolveActiveSessionId();
-            if (activeSessionId) {
-              void sendRawData(text);
-            } else {
-              // No active session — paste into terminal input field
-              var input = els.terminalInput;
-              if (input) {
-                input.focus();
-                var start = input.selectionStart;
-                var end = input.selectionEnd;
-                input.value = input.value.slice(0, start) + text + input.value.slice(end);
-                var newPos = start + text.length;
-                input.setSelectionRange(newPos, newPos);
-              }
-            }
-          }
-        }).catch(function() { /* clipboard read failed — silent no-op */ });
-      }
-      return;
-    }
   });
 
   [els.exportDirInput].forEach((element) => element?.addEventListener('change', () => void saveProfile()));
@@ -1346,6 +2893,7 @@ function bindUi() {
   // with it -- including the global keybindings and the initial setActiveTab
   // below. Keeping the youngest wiring at the end bounds the blast radius.
   bindUsbTree();
+  bindHomeView();
 
   setActiveTab(state.activeTab);
 }
@@ -1444,11 +2992,12 @@ function toggleSidebarBlockFromRail(blockId) {
 }
 
 /**
- * Whether the sidebar is showing the terminal's own panel: the four-block menu,
- * with no block expanded over it and the session drawer shut. The column itself
- * is the terminal's panel because the blocks it stacks -- Session Controls,
- * Quick Commands, Log Monitor, Explorer -- are all terminal work, which is why
- * the terminal button owns the column rather than a block inside it.
+ * Whether the sidebar is showing the terminal's own panel: the menu of block
+ * headers, with no block expanded over it and the session drawer shut. The
+ * column itself is the terminal's panel because the blocks it stacks -- Session
+ * Controls, Quick Commands, Log Monitor, Auto Reply, Explorer -- are all
+ * terminal work, which is why the terminal button owns the column rather than a
+ * block inside it.
  */
 function terminalPanelShowing(drawerWasOpen) {
   if (state.sidebarCollapsed) return false;
@@ -1460,8 +3009,8 @@ function terminalPanelShowing(drawerWasOpen) {
  * The terminal rail button's entry point: VS Code's activity-bar rule, where the
  * clicked item shows its panel and clicking it again folds the panel away. Since
  * the terminal's panel is the column rather than one block in it, that second
- * click collapses the whole sidebar -- the four-block menu is what the click
- * opened, so folding the column is how it goes away.
+ * click collapses the whole sidebar -- the menu of block headers is what the
+ * click opened, so folding the column is how it goes away.
  *
  * `drawerWasOpen` is the drawer's state *before* this click: the drawer is the
  * Sessions button's panel, so a click that displaces it is opening the terminal
@@ -1543,6 +3092,27 @@ function bindActivityRail() {
   highlightRailAction('terminal');
 }
 
+function isToolsDrawerOpen() {
+  return Boolean(els.toolsDrawer) && !els.toolsDrawer.classList.contains('hidden');
+}
+
+function setToolsDrawerVisible(visible) {
+  if (!els.toolsDrawer) return;
+  if (visible) {
+    // Same hand-back as the session drawer: the page replaces the block menu,
+    // and setBlockExpanded('') also brings a collapsed column back up.
+    setBlockExpanded('');
+  }
+  els.toolsDrawer.classList.toggle('hidden', !visible);
+}
+
+function bindToolsDrawerButtons() {
+  els.toolsDrawerCloseBtn?.addEventListener('click', () => {
+    setToolsDrawerVisible(false);
+    highlightRailAction(state.activeTab);
+  });
+}
+
 function bindSessionDrawerButtons() {
   els.drawerRefreshBtn?.addEventListener('click', () => {
     void refreshDrawerSessions();
@@ -1557,6 +3127,7 @@ function bindSessionDrawerButtons() {
   els.drawerNewSessionBtn?.addEventListener('click', () => {
     void openNewSessionModal();
   });
+  bindSessionDrawerLists();
 }
 
 function bindHeaderToolbar() {
@@ -1622,14 +3193,24 @@ async function runRailAction(action) {
   // Read before the preamble below closes it: the drawer is the Sessions
   // button's panel, so the terminal toggle has to judge what was on screen when
   // the user clicked, not what the preamble leaves behind.
+  // Either drawer counts: both stand in for the terminal's block menu.
   const drawerWasOpen = Boolean(els.sessionDrawer
-    && !els.sessionDrawer.classList.contains('hidden'));
+    && !els.sessionDrawer.classList.contains('hidden')) || isToolsDrawerOpen();
 
   if (action !== 'sessions') {
     // Hide session drawer when switching to another rail action
     setSessionDrawerVisible(false);
   }
+  // The Tools page stays open while its own cards switch the workspace.
+  if (action !== 'tools' && !TOOL_RAIL_ACTIONS.has(action)) {
+    setToolsDrawerVisible(false);
+  }
 
+  if (action === 'home') {
+    setActiveTab('home');
+    updateSummary('Home', 'Ready', 'Quick navigation');
+    return;
+  }
   if (action === 'terminal') {
     // The column is the terminal's panel (see toggleTerminalPanel), so the
     // button opens and closes it as well as claiming the mode light for the
@@ -1665,9 +3246,30 @@ async function runRailAction(action) {
     await refreshDrawerSessions();
     return;
   }
+  if (action === 'tools') {
+    if (isToolsDrawerOpen() && !state.sidebarCollapsed) {
+      setToolsDrawerVisible(false);
+      highlightRailAction(state.activeTab);
+      return;
+    }
+    setToolsDrawerVisible(true);
+    highlightRailAction('tools');
+    updateSummary('Tools', 'Ready', 'iPerf3, SMS PDU, File Transfer, USB Device Tree');
+    return;
+  }
   if (action === 'analysis') {
-    setActiveTab('analysis');
-    updateSummary('Analysis', 'Ready', 'Use Scan / Ask AI / Focus Analysis');
+    // Analysis is a dock, not a mode: the click opens or closes the panel and
+    // the workspace behind it keeps its current tab and light. `is-dock-active`
+    // (see applyAnalysisDockChrome) is the rail's answer to "is it open".
+    // Closing the drawer above took its light with it, and this branch owns no
+    // mode light, so hand that light back to the mode still on screen.
+    if (drawerWasOpen) { highlightRailAction(state.activeTab); }
+    toggleAnalysisDock();
+    return;
+  }
+  if (action === 'iperf') {
+    setActiveTab('iperf');
+    updateSummary('iPerf3', 'Ready', 'Run bandwidth tests and generate reports');
     return;
   }
   if (action === 'editor') {
@@ -1718,7 +3320,13 @@ function setSessionDrawerVisible(visible) {
 
 function highlightRailAction(action) {
   els.railButtons.forEach((button) => {
-    button.classList.toggle('is-active', button.getAttribute('data-rail-action') === action);
+    const own = button.getAttribute('data-rail-action');
+    // Tools-page cards follow the workspace mode, so they stay lit while the
+    // rail light moves to Tools and back.
+    const lit = button.classList.contains('tool-card')
+      ? own === state.activeTab
+      : own === action || (own === 'tools' && TOOL_RAIL_ACTIONS.has(action));
+    button.classList.toggle('is-active', lit);
   });
 }
 
@@ -1735,6 +3343,454 @@ function highlightRailSidebarBlock(blockId) {
   els.railButtons.forEach((button) => {
     button.classList.toggle('is-sidebar-active', Boolean(action) && button.getAttribute('data-rail-action') === action);
   });
+}
+
+// ── Analysis dock ─────────────────────────────────────────────────────
+//
+// The dock shares the workspace column with the active mode instead of being a
+// mode of its own. `open`, `maximized` and `height` live in state (see
+// state.analysisDock); these functions are the only writers, so the workspace
+// classes, the two hidden attributes and the rail's third light cannot drift
+// apart.
+
+function clampAnalysisDockHeight(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) { return DEFAULT_ANALYSIS_DOCK_HEIGHT; }
+  return Math.min(MAX_ANALYSIS_DOCK_HEIGHT, Math.max(MIN_ANALYSIS_DOCK_HEIGHT, Math.round(number)));
+}
+
+/** The tallest the dock may get in a workspace of `workspaceHeight` px. */
+function analysisDockCeiling(workspaceHeight) {
+  const height = Number(workspaceHeight);
+  if (!Number.isFinite(height) || height <= 0) { return MAX_ANALYSIS_DOCK_HEIGHT; }
+  return clampAnalysisDockHeight(height - ANALYSIS_DOCK_RESERVED_HEIGHT);
+}
+
+/**
+ * The workspace's grid content height -- what a track's percentage resolves
+ * against. Measured rather than computed from the window, because the workspace
+ * is a flex/grid child and its height is not `innerHeight` minus a constant.
+ * Returns 0 before the first layout (boot, a hidden window), which
+ * analysisDockCeiling reads as "no ceiling yet" rather than a zero one.
+ */
+function analysisDockWorkspaceHeight() {
+  const workspace = els.workspace;
+  const measure = workspace?.getBoundingClientRect?.();
+  if (!measure || !Number.isFinite(measure.height)) { return 0; }
+  // Track sizes resolve against the grid's content box, not the border box the
+  // rect reports: the workspace's own padding and border are not the dock's to
+  // spend, and counting them would let it eat into the 150px the mode panel is
+  // promised.
+  const style = getComputedStyle(workspace);
+  const vertical = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0)
+    + (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0);
+  return Math.max(0, measure.height - vertical);
+}
+
+/**
+ * The height the dock is actually laid out at: what it remembers, capped by
+ * what this window can spare. The two are deliberately kept apart -- the
+ * remembered height survives the window being made smaller, so restoring the
+ * window restores the panel -- but every measurement and every keyboard step
+ * has to use this one, or a tall saved height makes the separator feel dead
+ * (state moves, the panel does not).
+ */
+function analysisDockLaidOutHeight() {
+  return Math.min(
+    clampAnalysisDockHeight(state.analysisDock.height),
+    analysisDockCeiling(analysisDockWorkspaceHeight())
+  );
+}
+
+/**
+ * Pure: the height for a drag that started at `fromHeight` and moved `delta` px
+ * up (negative moves down). Split from the handler so the clamp has a test that
+ * does not need a pointer.
+ */
+function resolveAnalysisDockHeight(fromHeight, delta, workspaceHeight) {
+  const ceiling = analysisDockCeiling(workspaceHeight);
+  const wanted = clampAnalysisDockHeight(fromHeight) + (Number(delta) || 0);
+  return Math.max(MIN_ANALYSIS_DOCK_HEIGHT, Math.min(ceiling, Math.round(wanted)));
+}
+
+/**
+ * Resolves a downward resize separately from the visible minimum: the dock
+ * stays usable at its 140px floor, then closes if the drag continues past the
+ * snap threshold, like the sidebar.
+ */
+function resolveAnalysisDockResize(fromHeight, delta, workspaceHeight) {
+  const wanted = clampAnalysisDockHeight(fromHeight) + (Number(delta) || 0);
+  if (wanted <= ANALYSIS_DOCK_SNAP_CLOSE_HEIGHT) { return { closed: true }; }
+  return {
+    closed: false,
+    height: resolveAnalysisDockHeight(fromHeight, delta, workspaceHeight),
+  };
+}
+
+/**
+ * What the separator announces. A separator with no value is announced as
+ * "separator" and nothing else: a screen reader user has no way to know what it
+ * divides or where it stands. The values are the laid-out height and the range
+ * this workspace allows -- not the remembered height and 140..900, because
+ * those are not what the arrow keys can reach.
+ */
+function updateAnalysisDockAria() {
+  const handle = els.analysisDockResize;
+  if (!handle) { return; }
+  const ceiling = analysisDockCeiling(analysisDockWorkspaceHeight());
+  handle.setAttribute('aria-valuemin', String(MIN_ANALYSIS_DOCK_HEIGHT));
+  handle.setAttribute('aria-valuemax', String(Math.max(MIN_ANALYSIS_DOCK_HEIGHT, ceiling)));
+  handle.setAttribute('aria-valuenow', String(analysisDockLaidOutHeight()));
+  handle.setAttribute('aria-controls', 'analysis-dock');
+}
+
+function applyAnalysisDockChrome() {
+  const dock = state.analysisDock;
+  if (els.workspace) {
+    els.workspace.classList.toggle('is-dock-open', dock.open);
+    els.workspace.classList.toggle('is-dock-max', dock.open && dock.maximized);
+    els.workspace.style.setProperty('--analysis-dock-h', `${dock.height}px`);
+    // The two numbers the CSS track clamps with are the renderer's own, so the
+    // layout and the drag/keyboard arithmetic cannot drift apart.
+    els.workspace.style.setProperty('--analysis-dock-reserve', `${ANALYSIS_DOCK_RESERVED_HEIGHT}px`);
+    els.workspace.style.setProperty('--analysis-dock-min', `${MIN_ANALYSIS_DOCK_HEIGHT}px`);
+  }
+  if (els.analysisDock) {
+    els.analysisDock.hidden = !dock.open;
+  }
+  if (els.analysisDockResize) {
+    els.analysisDockResize.hidden = !dock.open || dock.maximized;
+    updateAnalysisDockAria();
+  }
+  if (els.analysisDockMaximizeBtn) {
+    setButtonIcon(els.analysisDockMaximizeBtn, dock.maximized ? 'restore' : 'square');
+    els.analysisDockMaximizeBtn.title = dock.maximized ? 'Restore panel height' : 'Maximize panel';
+    els.analysisDockMaximizeBtn.setAttribute('aria-pressed', dock.maximized ? 'true' : 'false');
+  }
+  els.railButtons.forEach((button) => {
+    button.classList.toggle(
+      'is-dock-active',
+      dock.open && button.getAttribute('data-rail-action') === 'analysis'
+    );
+  });
+  if (els.headerToggleAnalysisBtn) {
+    els.headerToggleAnalysisBtn.textContent = dock.open ? 'Hide Analysis Panel' : 'Show Analysis Panel';
+  }
+}
+
+function setAnalysisDockHeight(height, { persist = false } = {}) {
+  state.analysisDock.height = clampAnalysisDockHeight(height);
+  applyAnalysisDockChrome();
+  scheduleAnalysisDockRefit();
+  if (persist) { void saveProfile(); }
+}
+
+function setAnalysisDockOpen(open, { persist = false, focus = false } = {}) {
+  const next = Boolean(open);
+  const wasOpen = state.analysisDock.open;
+  // Where the caret was, read before the dock's controls become display:none --
+  // a hidden element cannot hold focus, so closing with the caret inside the
+  // panel drops it on <body> and a keyboard user has to tab in from the top of
+  // the page to reach anything. The same hazard setAnalysisDockMaximized
+  // already handles for the separator.
+  const focusWasInside = wasOpen && !next && analysisDockHasFocus();
+  state.analysisDock.open = next;
+  if (!next) {
+    state.analysisDock.maximized = false;
+    disposeAnalysisAnchors();
+  }
+  applyAnalysisDockChrome();
+  if (next) {
+    // The console was display:none (or clipped to nothing) while the dock was
+    // shut, so its scroll position and the xterm fit are both stale.
+    refreshAnalysisSnapshot();
+    scheduleConsoleRender();
+  }
+  scheduleAnalysisDockRefit();
+  if (next && !wasOpen && focus) {
+    els.analysisConsole?.focus();
+  }
+  if (focusWasInside) {
+    // The rail button is the dock's standing door and stays visible while the
+    // panel is shut, so it is the one place in this area that can take the caret.
+    const railToggle = els.railButtons.find(
+      (button) => button.getAttribute('data-rail-action') === 'analysis'
+    );
+    railToggle?.focus?.();
+  }
+  if (persist) { void saveProfile(); }
+}
+
+/**
+ * Opens the dock, optionally on a named view. Used by everything that has a
+ * reason to show the panel -- a scan, the VS Code bridge, "Focus Analysis" --
+ * without toggling it shut on a second call.
+ */
+function openAnalysisDock(tab = '') {
+  if (tab) { setConsoleTab(tab); }
+  setAnalysisDockOpen(true);
+}
+
+function closeAnalysisDock({ persist = true } = {}) {
+  setAnalysisDockOpen(false, { persist });
+}
+
+function toggleAnalysisDock() {
+  setAnalysisDockOpen(!state.analysisDock.open, { persist: true });
+}
+
+function setAnalysisDockMaximized(maximized) {
+  if (!state.analysisDock.open) { return; }
+  // The grab track leaves the layout when the dock is maximized, and a
+  // display:none element cannot hold focus: a keyboard user who pressed Enter on
+  // the separator would be dropped on <body> with no way back. The maximize
+  // button is the visible equivalent of that key, so focus follows the
+  // affordance.
+  const hadFocus = Boolean(els.analysisDockResize?.contains?.(document.activeElement));
+  state.analysisDock.maximized = Boolean(maximized);
+  applyAnalysisDockChrome();
+  if (hadFocus && state.analysisDock.maximized) {
+    els.analysisDockMaximizeBtn?.focus();
+  }
+  scheduleAnalysisDockRefit();
+}
+
+function analysisDockHasFocus() {
+  const active = document.activeElement;
+  return Boolean(active && els.analysisDock && typeof els.analysisDock.contains === 'function'
+    && els.analysisDock.contains(active));
+}
+
+let analysisDockFitFrame = 0;
+
+function scheduleAnalysisDockRefit() {
+  if (analysisDockFitFrame) { return; }
+  analysisDockFitFrame = requestAnimationFrame(() => {
+    analysisDockFitFrame = 0;
+    fitAllTerminals();
+  });
+}
+
+/** Hide empty badges so a quiet log stays quiet. */
+function setAnalysisBadge(element, count) {
+  if (!element) { return; }
+  const value = Math.max(0, Math.round(Number(count) || 0));
+  element.textContent = String(value);
+  element.classList.toggle('hidden', value === 0);
+}
+
+function updateAnalysisBadges() {
+  setAnalysisBadge(els.analysisBadgeMarkers, analysisMarkerEntries().length);
+  setAnalysisBadge(els.analysisBadgeProblems, state.analysis.problems.length);
+}
+
+function updateFooterMarkers() {
+  if (!els.footerMarkers) { return; }
+  const manualCount = activeLineMarkEntries().length;
+  const count = state.logMonitor.matches.length + manualCount;
+  const visible = state.logMonitor.markersVisible;
+  els.footerMarkers.textContent = `Markers ${count}`;
+  els.footerMarkers.classList.toggle('is-flagged', count > 0);
+  els.footerMarkers.classList.toggle('is-active', visible);
+  els.footerMarkers.setAttribute('aria-pressed', String(visible));
+  els.footerMarkers.title = `${visible ? 'Hide' : 'Show'} terminal markers (${state.logMonitor.matches.length} Log Monitor hits${manualCount ? `, ${manualCount} manual marks` : ''})`;
+}
+
+function setTerminalMarkersVisible(visible, { persist = false } = {}) {
+  state.logMonitor.markersVisible = Boolean(visible);
+  if (els.settingTerminalMarkersVisible) {
+    els.settingTerminalMarkersVisible.checked = state.logMonitor.markersVisible;
+  }
+  els.xtermHost?.classList.toggle('has-markers', state.logMonitor.markersVisible);
+  updateFooterMarkers();
+  scheduleTrackRailRender();
+  scheduleAnalysisDockRefit();
+  if (persist) { void saveProfile(); }
+}
+
+function initAnalysisDock() {
+  const handle = els.analysisDockResize;
+  const workspace = els.workspace;
+
+  for (const [element, key, event] of [
+    [els.eventsSearch, 'query', 'input'],
+    [els.eventsLevel, 'level', 'change'],
+    [els.eventsSession, 'session', 'change'],
+  ]) {
+    element?.addEventListener(event, () => {
+      state.events[key] = element.value;
+      scheduleConsoleRender();
+    });
+  }
+  els.eventsSearch?.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') { return; }
+    state.events.query = '';
+    els.eventsSearch.value = '';
+    scheduleConsoleRender();
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  els.eventsFollow?.addEventListener('click', () => {
+    state.events.follow = !state.events.follow;
+    scheduleConsoleRender();
+  });
+  els.eventsClear?.addEventListener('click', () => {
+    state.events.items = [];
+    state.events.dropped = 0;
+    scheduleConsoleRender();
+  });
+  els.eventsCopy?.addEventListener('click', () => {
+    writeClipboardText(formatAppEvents(filteredAppEvents()));
+  });
+  els.eventsExport?.addEventListener('click', () => { void exportVisibleConsole(); });
+  els.analysisSearchInput?.addEventListener('input', () => {
+    state.analysis.query = els.analysisSearchInput.value;
+    scheduleConsoleRender();
+  });
+  els.analysisSeverity?.addEventListener('change', () => {
+    state.analysis.severity = els.analysisSeverity.value;
+    scheduleConsoleRender();
+  });
+  els.analysisProblemSource?.addEventListener('change', () => {
+    setConsoleTab(els.analysisProblemSource.value);
+  });
+  els.analysisFilterInput?.addEventListener('input', () => {
+    state.analysis.filter.query = els.analysisFilterInput.value;
+    state.analysis.filter.enabled = Boolean(state.analysis.filter.query.trim());
+    scheduleConsoleRender();
+  });
+  for (const [element, key] of [
+    [els.analysisFilterCase, 'caseSensitive'],
+    [els.analysisFilterRegex, 'regex'],
+    [els.analysisFilterEnabled, 'enabled'],
+  ]) {
+    element?.addEventListener('click', () => {
+      state.analysis.filter[key] = !state.analysis.filter[key];
+      scheduleConsoleRender();
+    });
+  }
+  for (const input of [els.analysisSearchInput, els.analysisFilterInput]) {
+    input?.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') { return; }
+      input.value = '';
+      if (input === els.analysisFilterInput) {
+        state.analysis.filter.query = '';
+        state.analysis.filter.enabled = false;
+      } else {
+        state.analysis.query = '';
+      }
+      scheduleConsoleRender();
+      event.preventDefault();
+      event.stopPropagation();
+    });
+  }
+  els.analysisDockCloseBtn?.addEventListener('click', () => closeAnalysisDock());
+  els.analysisDockMaximizeBtn?.addEventListener('click', () => {
+    setAnalysisDockMaximized(!state.analysisDock.maximized);
+  });
+  els.footerMarkers?.addEventListener('click', () => {
+    setTerminalMarkersVisible(!state.logMonitor.markersVisible, { persist: true });
+  });
+  els.headerToggleAnalysisBtn?.addEventListener('click', () => {
+    toggleAnalysisDock();
+    els.headerOverflowMenu?.classList.add('hidden');
+  });
+
+  if (!handle || !workspace) {
+    applyAnalysisDockChrome();
+    return;
+  }
+
+  let dragging = false;
+  let startY = 0;
+  let startHeight = 0;
+  let startRememberedHeight = 0;
+  let snapClosed = false;
+
+  const workspaceHeight = () => analysisDockWorkspaceHeight();
+
+  handle.addEventListener('mousedown', (event) => {
+    if (event.button !== 0) { return; }
+    dragging = true;
+    startY = event.clientY;
+    // The displayed height, not the remembered one: they differ whenever the
+    // window shrank under a saved height. Starting from the remembered value
+    // would make the first mousemove -- even a zero-distance one -- snap the
+    // panel from what is on screen to the clamped number.
+    startHeight = analysisDockLaidOutHeight();
+    startRememberedHeight = state.analysisDock.height;
+    snapClosed = false;
+    handle.classList.add('is-dragging');
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    event.preventDefault();
+  });
+
+  document.addEventListener('mousemove', (event) => {
+    if (!dragging) { return; }
+    // Up is bigger: the handle is the dock's top edge.
+    const next = resolveAnalysisDockResize(
+      startHeight,
+      startY - event.clientY,
+      workspaceHeight()
+    );
+    if (next.closed) {
+      snapClosed = true;
+      return;
+    }
+    snapClosed = false;
+    setAnalysisDockHeight(next.height);
+  });
+
+  document.addEventListener('mouseup', () => {
+    if (!dragging) { return; }
+    dragging = false;
+    if (snapClosed) {
+      // Closing by dragging should not replace the remembered open height with
+      // the temporary minimum reached on the way down.
+      state.analysisDock.height = startRememberedHeight;
+      setAnalysisDockOpen(false);
+    }
+    snapClosed = false;
+    handle.classList.remove('is-dragging');
+    document.body.style.cursor = '';
+    document.body.style.userSelect = '';
+    void saveProfile();
+  });
+
+  handle.addEventListener('dblclick', () => {
+    setAnalysisDockMaximized(!state.analysisDock.maximized);
+  });
+
+  // role="separator" is a drag-only affordance without this: a keyboard user
+  // could never size or maximize the panel.
+  handle.setAttribute('tabindex', '0');
+  handle.addEventListener('keydown', (event) => {
+    const step = event.shiftKey ? 48 : 16;
+    // Step from what is on screen and let resolveAnalysisDockHeight cap it,
+    // exactly as a drag does. Stepping from the remembered height instead is
+    // what made the key dead after a window shrink: state went 900 -> 884 ->
+    // 868 while the panel stayed at the CSS ceiling, one profile write per
+    // press, and 19 presses before anything moved.
+    if (event.key === 'ArrowUp') {
+      setAnalysisDockHeight(
+        resolveAnalysisDockHeight(analysisDockLaidOutHeight(), step, workspaceHeight()),
+        { persist: true }
+      );
+    } else if (event.key === 'ArrowDown') {
+      setAnalysisDockHeight(
+        resolveAnalysisDockHeight(analysisDockLaidOutHeight(), -step, workspaceHeight()),
+        { persist: true }
+      );
+    } else if (event.key === 'Enter') {
+      setAnalysisDockMaximized(!state.analysisDock.maximized);
+    } else {
+      return;
+    }
+    event.preventDefault();
+  });
+
+  applyAnalysisDockChrome();
 }
 
 function setSidebarCollapsed(collapsed) {
@@ -1816,26 +3872,140 @@ function initSidebarResize() {
   });
 }
 
+// The panel's track is `var(--ai-panel-track, <responsive default>)`, so an
+// unset property means "the default". The 50vw cap keeps a width chosen on a
+// large window from swallowing the workspace after the window shrinks.
+function applyAiPanelWidth(width) {
+  if (!els.appShell) return;
+  if (width == null) {
+    els.appShell.style.removeProperty('--ai-panel-track');
+  } else {
+    els.appShell.style.setProperty('--ai-panel-track', `min(${width}px, 50vw)`);
+  }
+}
+
+function readStoredAiPanelWidth() {
+  try {
+    const stored = Number(window.localStorage?.getItem(AI_PANEL_WIDTH_STORAGE_KEY));
+    if (Number.isFinite(stored) && stored > 0) {
+      return Math.min(MAX_AI_PANEL_W, Math.max(MIN_AI_PANEL_W, Math.round(stored)));
+    }
+  } catch (_) { /* storage unavailable */ }
+  return null;
+}
+
+function storeAiPanelWidth(width) {
+  try {
+    if (width == null) window.localStorage?.removeItem(AI_PANEL_WIDTH_STORAGE_KEY);
+    else window.localStorage?.setItem(AI_PANEL_WIDTH_STORAGE_KEY, String(width));
+  } catch (_) { /* storage unavailable */ }
+}
+
+function initAiPanelResize() {
+  applyAiPanelWidth(readStoredAiPanelWidth());
+  const handle = document.getElementById('ai-panel-resize-handle');
+  if (!handle || !els.appShell || !els.aiPanel) return;
+  let dragging = false;
+  let startX = 0;
+  let startW = 0;
+  let maxW = MAX_AI_PANEL_W;
+  let lastW = null;
+  let trackAtStart = '';
+  let fitFrame = 0;
+
+  // Measured, not computed from the grid template: the workspace's current
+  // width is exactly what the panel can take from it.
+  function measureLimits() {
+    const panelW = els.aiPanel.getBoundingClientRect().width;
+    const workspaceW = els.workspace ? els.workspace.getBoundingClientRect().width : 0;
+    return { panelW, maxW: panelW + workspaceW - MIN_WORKSPACE_BESIDE_AI_PANEL };
+  }
+
+  function scheduleFit() {
+    if (fitFrame) return;
+    const raf = window.requestAnimationFrame || ((cb) => setTimeout(cb, 16));
+    fitFrame = raf(() => { fitFrame = 0; fitAllTerminals(); });
+  }
+
+  function setWidth(width) {
+    lastW = width;
+    applyAiPanelWidth(width);
+    scheduleFit();
+  }
+
+  handle.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    const limits = measureLimits();
+    dragging = true;
+    startX = e.clientX;
+    startW = limits.panelW;
+    maxW = limits.maxW;
+    lastW = null;
+    trackAtStart = els.appShell.style.getPropertyValue('--ai-panel-track');
+    handle.classList.add('is-dragging');
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    e.preventDefault();
+  });
+
+  document.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    const next = resolveAiPanelWidth({ delta: e.clientX - startX, fromWidth: startW, maxWidth: maxW });
+    if (next.collapsed) {
+      if (!state.aiPanelCollapsed) {
+        // Fold back to the width the drag started from, so reopening the
+        // panel brings back that width rather than the squeezed floor.
+        lastW = null;
+        if (trackAtStart) els.appShell.style.setProperty('--ai-panel-track', trackAtStart);
+        else els.appShell.style.removeProperty('--ai-panel-track');
+        toggleConsolePanel();
+      }
+      return;
+    }
+    // Dragging back left within the same gesture reopens the panel.
+    if (state.aiPanelCollapsed) toggleConsolePanel();
+    setWidth(next.width);
+  });
+
+  document.addEventListener('mouseup', () => {
+    if (!dragging) return;
+    dragging = false;
+    handle.classList.remove('is-dragging');
+    document.body.style.cursor = '';
+    document.body.style.userSelect = '';
+    if (lastW != null) storeAiPanelWidth(lastW);
+    fitAllTerminals();
+  });
+
+  handle.addEventListener('dblclick', () => {
+    applyAiPanelWidth(null);
+    storeAiPanelWidth(null);
+    fitAllTerminals();
+  });
+
+  handle.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const limits = measureLimits();
+    const next = resolveAiPanelWidth({
+      delta: e.key === 'ArrowLeft' ? -AI_PANEL_KEY_STEP : AI_PANEL_KEY_STEP,
+      fromWidth: limits.panelW,
+      maxWidth: limits.maxW,
+    });
+    // One key step from the floor never reaches the collapse threshold.
+    if (next.collapsed) return;
+    setWidth(next.width);
+    storeAiPanelWidth(next.width);
+  });
+}
+
 function snapTerminalHeight(term) {
   if (!term || !term.element) return;
   try {
-    var cellH = 0;
     var rows = term.rows || 0;
-    // Try the internal API first (same path FitAddon uses)
-    if (term._core && term._core._renderService && term._core._renderService.dimensions) {
-      var dims = term._core._renderService.dimensions;
-      if (dims.css && dims.css.cell && dims.css.cell.height > 0) {
-        cellH = dims.css.cell.height;
-      }
-    }
-    // Fallback: measure from the xterm-rows element
-    if ((!cellH || cellH <= 0) && rows > 0) {
-      var rowsEl = term.element.querySelector('.xterm-rows');
-      if (rowsEl) {
-        var h = rowsEl.getBoundingClientRect().height;
-        if (h > 0) cellH = h / rows;
-      }
-    }
+    // The same cell height the gutter lines up with: xterm's own renderer
+    // dimension (the path FitAddon uses), else the terminal's own row elements.
+    var cellH = measureTerminalCellHeight(term);
     if (!cellH || cellH <= 0 || rows <= 0) return;
     // The height is set on the border box, and the terminal's text is inset by
     // its own padding (see .xterm-host .xterm in styles.css), so that padding
@@ -1919,6 +4089,7 @@ function createTerminalInstance(opts) {
   host.appendChild(slot);
 
   const term = new TerminalClass({
+    allowProposedApi: true,
     cursorBlink: true,
     convertEol: true,
     scrollback,
@@ -1931,7 +4102,7 @@ function createTerminalInstance(opts) {
     ...(Number.isFinite(cols) ? { cols } : {}),
     ...(Number.isFinite(rows) ? { rows } : {}),
     // Spread, so no two terminals ever share one options object.
-    theme: { ...XTERM_THEME },
+    theme: appTerminalTheme(),
   });
 
   const FitAddonClass = (window.FitAddon && window.FitAddon.FitAddon) || window.FitAddon;
@@ -1940,6 +4111,21 @@ function createTerminalInstance(opts) {
     fit = new FitAddonClass();
     term.loadAddon(fit);
   }
+
+  term.onRender(() => {
+    scheduleLiveLineNumberRefresh();
+  });
+  term.onResize(() => {
+    scheduleLiveLineNumberRefresh();
+    if (term === activeTerminalForJump()) { scheduleAnalysisRefresh(); }
+  });
+  term.onScroll(() => {
+    scheduleLiveLineNumberRefresh();
+  });
+  term.onWriteParsed(() => {
+    scheduleLiveLineNumberRefresh();
+    if (term === activeTerminalForJump()) { scheduleAnalysisRefresh(); }
+  });
 
   term.open(slot);
   // The slot may start hidden; this fits once its session is activated and the
@@ -1955,14 +4141,18 @@ function createTerminalInstance(opts) {
 
   // xterm translates Ctrl+<key> into a control byte and hands it to onData, so a
   // Ctrl+= would reach the device as well as zoom if the shortcut only lived in
-  // the document keydown handler. This hook runs before that translation: return
-  // false and xterm drops the key entirely. It deliberately does not apply the
-  // zoom itself -- the event still bubbles to the document handler, which is the
-  // single place that changes the size, so the two paths cannot double-step.
+  // the document keydown handler -- and so would Ctrl+F (0x06), Ctrl+L (0x0c),
+  // Ctrl+P (0x10) and Ctrl+3 (0x1b). This hook runs before that translation:
+  // return false and xterm drops the key entirely. It deliberately does not run
+  // any of those actions itself -- the event still bubbles to the document
+  // handler, which is the single place they happen, so the two paths cannot
+  // double-step. keyBelongsToApp is the shared table, so what the document
+  // handler claims and what this hook drops are always the same set.
   if (typeof term.attachCustomKeyEventHandler === 'function') {
     term.attachCustomKeyEventHandler((event) => {
       if (event.type !== 'keydown') { return true; }
-      return resolveTerminalZoomAction(event) === null;
+      const selection = typeof term.hasSelection === 'function' && term.hasSelection();
+      return !keyBelongsToApp(event, { hasSelection: selection });
     });
   }
 
@@ -1982,6 +4172,11 @@ function initWindowResizeHandler() {
   const RESIZE_DEBOUNCE_MS = 120;
 
   window.addEventListener('resize', () => {
+    // The dock's ceiling is a function of the workspace's height, so a window
+    // resize moves both the layout clamp (CSS) and the range the separator
+    // announces to assistive tech. The layout takes care of itself; the
+    // announced value does not, and a stale aria-valuenow is worse than none.
+    applyAnalysisDockChrome();
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(fitAllTerminals, RESIZE_DEBOUNCE_MS);
   });
@@ -2028,9 +4223,17 @@ function initXterm() {
   const globalObject = typeof globalThis !== 'undefined' ? globalThis : window;
   const TerminalClass = globalObject.Terminal || window.Terminal;
   if (typeof TerminalClass !== 'function') {
+    if (!els.terminalFallback) {
+      els.terminalFallback = document.createElement('pre');
+      els.terminalFallback.className = 'terminal-viewport';
+      els.terminalFallback.setAttribute('aria-label', 'Read-only terminal fallback');
+      els.xtermHost.appendChild(els.terminalFallback);
+    }
     appendTerminal('[app] xterm.js is not available. Falling back to plain output.');
     return;
   }
+  els.terminalFallback?.remove();
+  els.terminalFallback = null;
 
   // Startup slot — shared for pre-connection messages
   const main = createTerminalInstance({
@@ -2061,14 +4264,6 @@ function initXterm() {
     });
   }
 
-  xterm.onRender(() => {
-    scheduleLiveLineNumberRefresh();
-  });
-
-  xterm.onResize(() => {
-    scheduleLiveLineNumberRefresh();
-  });
-
   // When the window/tab becomes hidden then visible again,
   // xterm.js may have skipped rendering frames. Force a full refresh.
   document.addEventListener('visibilitychange', () => {
@@ -2092,7 +4287,6 @@ function initXterm() {
   });
   state.activeTerminalKey = '';
   state.xtermReady = true;
-  writeToTerminals('\x1b[36mprobeX interactive terminal ready.\x1b[0m\r\n');
 }
 
 function createSessionTerminal(sessionId, port) {
@@ -2126,12 +4320,15 @@ function createSessionTerminal(sessionId, port) {
     text: '', port: port || '',
   };
   terminalMap.set(sessionId, entry);
-  entry.xterm.writeln(`\x1b[36m[session] ${port || sessionId}\x1b[0m`);
+  entry.xterm.writeln(appTerminalNotice(`[session] ${port || sessionId}`));
   return entry;
 }
 
 function activateSessionTerminal(sessionId) {
   const currentKey = state.activeTerminalKey;
+  if (currentKey !== sessionId) {
+    autoReplyResetStream(sessionId);
+  }
   const currentEntry = currentKey !== undefined ? terminalMap.get(currentKey) : null;
 
   if (currentEntry && currentKey !== sessionId) {
@@ -2179,6 +4376,7 @@ function activateSessionTerminal(sessionId) {
   // Restore this session's text state
   state.terminalText = entry.text;
 
+  scheduleAnalysisRefresh();
   scheduleLiveLineNumberRefresh();
   if (xterm && typeof xterm.focus === 'function') xterm.focus();
 }
@@ -2278,6 +4476,7 @@ async function refreshPorts() {
       appendTerminal(`[app] serial ports: ${ports.length}`);
     }
     renderRecentPorts();
+    renderHomeViewIfActive();
   }, { force: true });
 }
 
@@ -2310,8 +4509,7 @@ async function _refreshSessionsInternal() {
     renderDrawerSessions(sessions);
     renderSessionControls(sessions);
     renderSendFileSelection();
-    renderPortLeds();
-    updateExplorerCloseButton();
+    updateFooterStatus();
   } catch (error) {
     appendTerminal(`[app] refresh sessions failed: ${error.message}`);
   }
@@ -2320,6 +4518,9 @@ async function _refreshSessionsInternal() {
     const recentPayload = await requestJson('/api/recent-sessions');
     state.recentSessions = sanitizeRecentSessions(recentPayload.recentSessions || []);
     renderRecentDrawerSessions();
+    // After the recents, not the sessions: the home list is the recents minus
+    // the active set, so only this half moves it.
+    renderHomeViewIfActive();
   } catch (error) {
     console.error('[refreshSessions/recent]', error.message);
   }
@@ -2343,6 +4544,7 @@ async function loadRecentSessions() {
     const payload = await requestJson('/api/recent-sessions');
     state.recentSessions = sanitizeRecentSessions(payload.recentSessions || []);
     renderRecentDrawerSessions();
+    renderHomeViewIfActive();
   } catch (error) {
     console.error('[loadRecentSessions]', error.message);
   }
@@ -2402,7 +4604,6 @@ async function connectPort(options = {}) {
       (s) => s.sessionId !== payload.sessionId
     );
     state.sessionsCache.push(payload);
-    renderPortLeds();
     updateFooterStatus();
     createSessionTerminal(payload.sessionId, port);
     activateSessionTerminal(payload.sessionId);
@@ -2415,14 +4616,14 @@ async function connectPort(options = {}) {
       setActiveTab('terminal');
     }
     appendTerminal(`[app] opening ${port} @ ${payload.baudrate}`);
-    writeToTerminals(`\r\n\x1b[32m[connect] ${port} @ ${payload.baudrate}\x1b[0m\r\n`);
+    writeToTerminals(`\r\n${appTerminalNotice(`[connect] ${port} @ ${payload.baudrate}`, { connected: true })}\r\n`);
     addChatMessage({ role: 'system', meta: 'session', content: `Connected to ${port} @ ${payload.baudrate}` });
     rememberRecentPort(port);
     await saveProfile();
     await refreshSessions();
     autoOpenAtPanelForPort(port);
   } catch (error) {
-    renderPortLeds();
+    updateFooterStatus();
     appendTerminal(`[app] connect failed: ${error.message}`);
     if (options.fromReconnect === true) {
       scheduleReconnect(`connect failed: ${error.message}`);
@@ -2455,13 +4656,12 @@ async function disconnectPort() {
     appendTerminal(`[app] disconnected ${sessionId}`);
     state.sessionId = '';
     destroySessionTerminal(sessionId);
-    renderPortLeds();
     updateFooterStatus();
     writeToTerminals('\r\n\x1b[33m[disconnect] session disconnected\x1b[0m\r\n');
     addChatMessage({ role: 'system', meta: 'session', content: 'Session disconnected.' });
     await refreshSessions();
   } catch (error) {
-    renderPortLeds();
+    updateFooterStatus();
     appendTerminal(`[app] disconnect failed: ${error.message}`);
   }
 }
@@ -2581,35 +4781,274 @@ async function buildPrompt() {
 // AI Assistant — ask, stream, render, send commands
 // ═══════════════════════════════════════════════════════════════════════════
 
-async function loadAiTools() {
+function setLocalModelStatus(text, tone = '') {
+  if (!els.localModelStatus) return;
+  els.localModelStatus.textContent = text;
+  els.localModelStatus.classList.remove('ok', 'err');
+  if (tone === 'ok') els.localModelStatus.classList.add('ok');
+  if (tone === 'error') els.localModelStatus.classList.add('err');
+}
+
+function formatLocalModelSize(size) {
+  const bytes = Number(size) || 0;
+  if (bytes <= 0) return '';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / (1024 ** index)).toFixed(index > 1 ? 1 : 0)} ${units[index]}`;
+}
+
+async function refreshLocalModelStatus() {
+  if (els.localModelRefresh) els.localModelRefresh.disabled = true;
   try {
-    const status = await requestJson('/api/ai/status');
+    const status = await requestJson('/api/ai/local/status');
+    if (els.settingLocalModelEndpoint && status.endpoint) {
+      els.settingLocalModelEndpoint.value = status.endpoint;
+    }
+    const select = els.settingLocalModelName;
+    if (select) {
+      const selectedName = String(state.profile?.settings?.localModelName || select.value || '');
+      const previousName = selectedName;
+      select.innerHTML = '';
+      const models = Array.isArray(status.models) ? status.models : [];
+      if (!models.length) {
+        const option = document.createElement('option');
+        option.value = status.connected ? '' : selectedName;
+        option.textContent = status.connected
+          ? 'No models downloaded yet'
+          : (selectedName || 'No local models detected');
+        select.appendChild(option);
+        if (status.connected && state.profile?.settings) {
+          state.profile.settings.localModelName = '';
+          if (selectedName) await saveProfile();
+        }
+      } else {
+        for (const model of models) {
+          const option = document.createElement('option');
+          option.value = model.name;
+          const size = formatLocalModelSize(model.size);
+          option.textContent = size ? `${model.name} · ${size}` : model.name;
+          select.appendChild(option);
+        }
+        select.value = models.some((model) => model.name === selectedName)
+          ? selectedName
+          : models[0].name;
+        if (state.profile?.settings) {
+          state.profile.settings.localModelName = select.value;
+        }
+        if (previousName !== select.value) await saveProfile();
+      }
+      if (els.localModelDelete) els.localModelDelete.disabled = !models.length;
+    }
+    if (status.connected) {
+      const count = Array.isArray(status.models) ? status.models.length : 0;
+      setLocalModelStatus(`Ollama connected${status.version ? ` · v${status.version}` : ''} · ${count} model${count === 1 ? '' : 's'}`, 'ok');
+    } else {
+      setLocalModelStatus(status.availabilityError || 'Ollama is not available.', 'error');
+    }
+    return status;
+  } catch (error) {
+    setLocalModelStatus(`Ollama status check failed: ${error.message}`, 'error');
+    return null;
+  } finally {
+    if (els.localModelRefresh) els.localModelRefresh.disabled = false;
+  }
+}
+
+async function pullLocalModel() {
+  const name = String(els.localModelPullName?.value || '').trim();
+  if (!name) {
+    setLocalModelStatus('Enter a model name to download, for example qwen2.5:7b.', 'error');
+    return;
+  }
+  await saveProfile();
+  if (els.localModelPull) els.localModelPull.disabled = true;
+  if (els.localModelProgress) {
+    els.localModelProgress.hidden = false;
+    els.localModelProgress.removeAttribute('value');
+  }
+  if (els.localModelProgressLabel) els.localModelProgressLabel.textContent = `Starting download: ${name}`;
+
+  let currentEvent = '';
+  let buffer = '';
+  let pullSucceeded = false;
+  try {
+    const response = await fetch(`${apiBaseUrl}/api/ai/local/pull`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ name }),
+    });
+    if (!response.ok) {
+      let detail = `Server returned ${response.status}`;
+      try {
+        const payload = await response.json();
+        detail = payload.error?.message || payload.message || detail;
+      } catch { /* retain HTTP status */ }
+      throw new Error(detail);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const consumeLines = (lines) => {
+      for (const line of lines) {
+        if (line.startsWith('event: ')) {
+          currentEvent = line.slice(7).trim();
+        } else if (line.startsWith('data: ') && currentEvent) {
+          const payload = JSON.parse(line.slice(6));
+          if (currentEvent === 'progress') {
+            const total = Number(payload.total) || 0;
+            const completed = Number(payload.completed) || 0;
+            if (total > 0 && els.localModelProgress) {
+              els.localModelProgress.value = Math.min(100, Math.floor(completed * 100 / total));
+              els.localModelProgress.setAttribute('value', String(els.localModelProgress.value));
+            }
+            const percent = total > 0 ? ` · ${Math.floor(completed * 100 / total)}%` : '';
+            const size = total > 0 ? ` (${formatLocalModelSize(completed)} / ${formatLocalModelSize(total)})` : '';
+            if (els.localModelProgressLabel) {
+              els.localModelProgressLabel.textContent = `${payload.status || 'Downloading'}${percent}${size}`;
+            }
+          } else if (currentEvent === 'error') {
+            throw new Error(payload.message || 'Ollama model download failed.');
+          } else if (currentEvent === 'done') {
+            pullSucceeded = payload.ok === true;
+          }
+          currentEvent = '';
+        }
+      }
+    };
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      consumeLines(lines);
+    }
+    buffer += decoder.decode();
+    if (buffer) consumeLines(buffer.split('\n'));
+    if (!pullSucceeded) throw new Error('Model download did not complete.');
+
+    if (els.settingLocalModelName) {
+      if (!Array.from(els.settingLocalModelName.options || []).some((option) => option.value === name)) {
+        const option = document.createElement('option');
+        option.value = name;
+        option.textContent = name;
+        els.settingLocalModelName.appendChild(option);
+      }
+      els.settingLocalModelName.value = name;
+    }
+    if (state.profile?.settings) state.profile.settings.localModelName = name;
+    await saveProfile();
+    if (els.localModelProgress) els.localModelProgress.value = 100;
+    if (els.localModelProgressLabel) els.localModelProgressLabel.textContent = `${name} downloaded.`;
+    setLocalModelStatus(`${name} is ready to use.`, 'ok');
+  } catch (error) {
+    if (els.localModelProgressLabel) els.localModelProgressLabel.textContent = `Download failed: ${error.message}`;
+    setLocalModelStatus(`Model download failed: ${error.message}`, 'error');
+  } finally {
+    if (els.localModelPull) els.localModelPull.disabled = false;
+    await refreshLocalModelStatus();
+    await loadAiTools({ force: true, honorDefault: true });
+  }
+}
+
+async function deleteLocalModel() {
+  const name = String(els.settingLocalModelName?.value || '').trim();
+  if (!name || !confirm(`Delete local model “${name}” from Ollama? This cannot be undone.`)) return;
+  if (els.localModelDelete) els.localModelDelete.disabled = true;
+  try {
+    await requestJson('/api/ai/local/models', { method: 'DELETE', body: { name } });
+    if (state.profile?.settings?.localModelName === name) state.profile.settings.localModelName = '';
+    if (els.settingLocalModelName) els.settingLocalModelName.value = '';
+    await saveProfile();
+    setLocalModelStatus(`${name} deleted.`, 'ok');
+  } catch (error) {
+    setLocalModelStatus(`Could not delete ${name}: ${error.message}`, 'error');
+  } finally {
+    await refreshLocalModelStatus();
+    await loadAiTools({ force: true, honorDefault: true });
+  }
+}
+
+async function loadAiTools({ force = false, honorDefault = false } = {}) {
+  try {
+    const status = await requestJson(force ? '/api/ai/status?force=1' : '/api/ai/status');
     const sel = els.aiToolSelect;
     if (!sel) return;
+    state.aiTools = {
+      tools: Array.isArray(status.tools) ? status.tools : [],
+      available: Array.isArray(status.available) ? status.available : [],
+      default: status.default || 'claude',
+    };
+    const tools = state.aiTools.tools.length
+      ? state.aiTools.tools
+      : (state.aiTools.available.length
+        ? state.aiTools.available.map((name) => ({ name, ready: true }))
+        : [{ name: 'claude', ready: false, error: 'Claude Code not found or not logged in.' }]);
+    const previous = honorDefault
+      ? (state.aiTools.default || 'claude')
+      : (sel.value || state.aiTools.default || 'claude');
     sel.innerHTML = '';
-    for (const name of (status.available || [])) {
+    for (const tool of tools) {
+      const name = String(tool.name || '').trim() || 'claude';
       const opt = document.createElement('option');
       opt.value = name;
-      opt.textContent = name === 'claude' ? 'Claude' : name === 'codex' ? 'Codex' : name === 'copilot' ? 'Copilot' : name;
-      if (name === status.default) opt.selected = true;
+      opt.textContent = `${aiToolLabel(name)}${tool.ready === false ? ' (unavailable)' : ''}`;
+      opt.dataset.ready = tool.ready === false ? '0' : '1';
+      if (tool.version) { opt.dataset.version = String(tool.version); }
+      if (tool.error) { opt.dataset.error = String(tool.error); }
+      if (name === previous || (!previous && name === state.aiTools.default)) opt.selected = true;
       sel.appendChild(opt);
     }
-    if (!status.available || status.available.length === 0) {
-      const opt = document.createElement('option');
-      opt.value = 'claude';
-      opt.textContent = 'Claude (not found)';
-      sel.appendChild(opt);
+    const names = tools.map((tool) => String(tool.name || ''));
+    if (!names.includes(sel.value)) {
+      sel.value = names.includes(previous) ? previous : (names.includes(state.aiTools.default) ? state.aiTools.default : names[0] || 'claude');
     }
+    updateAiToolSelectState();
+    updateAgentDriveUi();
   } catch {
-    // keep defaults
+    state.aiTools = { tools: [{ name: 'claude', ready: false, error: 'AI status unavailable.' }], available: [], default: 'claude' };
+    updateAiToolSelectState();
+    updateAgentDriveUi();
   }
+}
+
+function textLooksLikeAiLoginRequired(text) {
+  return /not logged in|please run\s+\/login|Claude Code 未登录|还没有完成登录|login required/i.test(String(text || ''));
+}
+
+function aiToolLabel(name) {
+  if (name === 'claude') return 'Claude';
+  if (name === 'codex') return 'Codex';
+  if (name === 'copilot') return 'Copilot';
+  if (name === 'ollama') return 'Ollama · Local';
+  return name;
+}
+
+function selectedAiToolRecord() {
+  const name = els.aiToolSelect?.value || state.aiTools?.default || 'claude';
+  const tools = Array.isArray(state.aiTools?.tools) ? state.aiTools.tools : [];
+  return tools.find((tool) => tool && tool.name === name) || { name, ready: false, error: 'AI tool status unknown.' };
+}
+
+function updateAiToolSelectState() {
+  const sel = els.aiToolSelect;
+  if (!sel) return;
+  const tool = selectedAiToolRecord();
+  const ready = tool.ready === true;
+  sel.classList.remove('ai-tool-ready', 'ai-tool-unavailable', 'ai-tool-unknown');
+  sel.classList.add(ready ? 'ai-tool-ready' : (tool.ready === false ? 'ai-tool-unavailable' : 'ai-tool-unknown'));
+  const version = tool.version ? ` · ${tool.version}` : '';
+  const reason = tool.error ? ` · ${tool.error}` : '';
+  sel.title = ready
+    ? `${aiToolLabel(tool.name)} 可用${version}`
+    : `${aiToolLabel(tool.name)} 不可用${reason || ' · 请检查安装/登录状态'}`;
 }
 
 async function askAi() {
   const question = (els.aiQuestionInput?.value || '').trim();
   if (!question) return;
+  const tool = els.aiToolSelect?.value || 'claude';
 
-  if (!state.sessionId) {
+  if (!state.sessionId && tool !== 'ollama') {
     addChatMessage({ role: 'system', meta: 'warning', content: 'Connect a serial session before asking AI questions.' });
     return;
   }
@@ -2618,6 +5057,10 @@ async function askAi() {
   // actually drive the port -- the difference between "tell me what to type"
   // and "go find out". Everything else about the panel stays the same.
   if (state.aiAuthorized) {
+    if (els.aiToolSelect?.value === 'ollama') {
+      addChatMessage({ role: 'system', meta: 'local model', content: 'Ollama is currently available for local analysis only. Switch off AI 操作 or select a CLI agent to control the serial session.' });
+      return;
+    }
     if (els.aiQuestionInput) els.aiQuestionInput.value = '';
     await runAgentTask(question);
     return;
@@ -2635,7 +5078,6 @@ async function askAi() {
   const streamContent = streamEntry?.contentEl;
   if (streamBubble) streamBubble.classList.add('streaming');
 
-  const tool = els.aiToolSelect?.value || 'claude';
   setBusy(true, 'Asking AI…');
 
   try {
@@ -2710,6 +5152,9 @@ async function askAi() {
       streamBubble.querySelector('.bubble-content').innerHTML = renderAiResult(result);
       scrollChatToEnd();
       bindCommandCardButtons(streamBubble);
+      if (textLooksLikeAiLoginRequired(`${result.answer || ''}\n${result.notes || ''}`)) {
+        void loadAiTools({ force: true });
+      }
 
       // Save to conversation history
       if (!state.aiHistory) state.aiHistory = [];
@@ -2766,6 +5211,11 @@ function agentTaskRunning() {
 /** Reflects the switch and any running task in the controls that depend on them. */
 function updateAgentDriveUi() {
   const locked = agentTaskRunning();
+  const localChatOnly = els.aiToolSelect?.value === 'ollama';
+  if (localChatOnly && state.aiAuthorized && !locked) {
+    state.aiAuthorized = false;
+    if (els.aiDriveToggle) els.aiDriveToggle.checked = false;
+  }
 
   if (els.aiSendBtn) {
     els.aiSendBtn.textContent = state.aiAuthorized ? '执行' : 'Ask';
@@ -2795,7 +5245,13 @@ function updateAgentDriveUi() {
   // The switch is not a kill switch: flipping it off mid-run would leave a live
   // agent holding a grant the UI no longer shows. Stopping is the banner's job.
   if (els.aiDriveToggle) {
-    els.aiDriveToggle.disabled = locked;
+    els.aiDriveToggle.disabled = locked || localChatOnly;
+    els.aiDriveToggle.title = localChatOnly
+      ? 'Ollama currently supports local analysis only.'
+      : 'Allow a CLI agent to operate the current serial session.';
+  }
+  if (els.aiToolSelect) {
+    els.aiToolSelect.disabled = locked;
   }
 }
 
@@ -2928,6 +5384,325 @@ function describeToolInput(input) {
   return text.length > 200 ? `${text.slice(0, 197)}…` : text;
 }
 
+/** A tool name without the `mcp__server__` prefix the CLI adds. */
+function shortToolName(tool) {
+  return String(tool || '').replace(/^mcp__[^_]+__/, '');
+}
+
+// ── live agent text ─────────────────────────────────────────────────────
+//
+// The CLI streams an answer token by token. Painting each delta is what makes
+// the agent look alive while it works; re-parsing the whole partial answer as
+// markdown on every token is what makes it feel janky, and a half-received
+// code fence renders as scaffolding before turning into a block. So deltas are
+// painted as plain escaped text at most once a frame, and the markdown pass
+// runs exactly once, when the block is complete.
+
+/** Whether the chat is at (or near) its bottom, so following new text is wanted. */
+function chatPinnedToBottom() {
+  const thread = els.chatThread;
+  if (!thread) {
+    return true;
+  }
+  const top = Number(thread.scrollTop);
+  const height = Number(thread.scrollHeight);
+  const view = Number(thread.clientHeight);
+  if (!Number.isFinite(top) || !Number.isFinite(height) || !Number.isFinite(view)) {
+    // A node that does not report geometry (the boot harness) has no reading
+    // position to disturb, so following the text is the safe default.
+    return true;
+  }
+  return height - top - view <= 48;
+}
+
+/** The bubble a task's current text block is being typed into, if it is live. */
+function liveAgentStream(agentId) {
+  const stream = state.agentStreams.get(String(agentId || ''));
+  return stream && !stream.finalised ? stream : null;
+}
+
+/** Opens the bubble the task's next text block will be typed into. */
+function openAgentStream(agentId) {
+  if (!els.chatThread) {
+    return null;
+  }
+  // A new block starts a new paragraph. Anything still live belongs to the
+  // previous block and is settled first, so two blocks never share a bubble
+  // whose text keeps growing from the wrong place.
+  const previous = state.agentStreams.get(String(agentId || ''));
+  if (previous && !previous.finalised) {
+    finaliseAgentStream(previous.agentId);
+  }
+  const pinned = chatPinnedToBottom();
+  const bubble = document.createElement('article');
+  bubble.className = 'chat-bubble assistant streaming agent-streaming';
+  const metaEl = document.createElement('div');
+  metaEl.className = 'bubble-meta';
+  metaEl.textContent = 'ai';
+  const contentEl = document.createElement('div');
+  contentEl.className = 'bubble-content';
+  bubble.append(metaEl, contentEl);
+  els.chatThread.appendChild(bubble);
+  if (pinned) {
+    scrollChatToEnd();
+  }
+  const stream = {
+    agentId: String(agentId || ''),
+    bubble,
+    contentEl,
+    text: '',
+    finalised: false,
+    scheduled: false,
+  };
+  state.agentStreams.set(stream.agentId, stream);
+  return stream;
+}
+
+/**
+ * Paints the buffered text as plain text.
+ *
+ * Exported by name rather than left to a private timer callback because the
+ * renderer test harness never fires frames or timers: a test that asserts what
+ * the human sees mid-stream has to be able to drive the paint itself.
+ */
+function flushAgentDelta(agentId) {
+  const stream = state.agentStreams.get(String(agentId || ''));
+  if (!stream || stream.finalised) {
+    return;
+  }
+  stream.scheduled = false;
+  if (!stream.contentEl) {
+    return;
+  }
+  const pinned = chatPinnedToBottom();
+  stream.contentEl.textContent = stream.text;
+  if (pinned) {
+    scrollChatToEnd();
+  }
+}
+
+function scheduleAgentDeltaFlush(agentId) {
+  const stream = liveAgentStream(agentId);
+  if (!stream || stream.scheduled) {
+    return;
+  }
+  stream.scheduled = true;
+  const run = () => flushAgentDelta(stream.agentId);
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(run);
+  } else {
+    setTimeout(run, 60);
+  }
+}
+
+function appendAgentDelta(agentId, text) {
+  const chunk = String(text || '');
+  if (!chunk) {
+    return;
+  }
+  const stream = liveAgentStream(agentId) || openAgentStream(agentId);
+  if (!stream) {
+    return;
+  }
+  stream.text += chunk;
+  scheduleAgentDeltaFlush(stream.agentId);
+}
+
+/**
+ * Closes the live bubble and paints `finalText` as markdown.
+ *
+ * `finalText` comes from the CLI's own `assistant` event when there is one --
+ * at that point the deltas are known to concatenate to exactly that text, but
+ * the whole-message copy is the authoritative one. Without it (the block
+ * produced only whitespace, or the run was stopped mid-sentence) the buffered
+ * deltas are all there is.
+ *
+ * A block that produced nothing visible takes its bubble with it: an empty
+ * bubble is a message that never happened, left blinking in the transcript.
+ */
+function finaliseAgentStream(agentId, finalText) {
+  const key = String(agentId || '');
+  const stream = state.agentStreams.get(key);
+  if (!stream) {
+    return null;
+  }
+  const hasFinal = typeof finalText === 'string' && finalText.trim().length > 0;
+  if (stream.finalised) {
+    // Already settled by the block boundary. The CLI's whole-message copy is
+    // still the authoritative text, so a later `assistant` event replaces the
+    // typed text rather than being dropped as a duplicate.
+    if (hasFinal && finalText !== stream.text) {
+      stream.text = finalText;
+      stream.contentEl.innerHTML = renderRichMarkdown(finalText);
+    }
+    return { bubble: stream.bubble, contentEl: stream.contentEl, text: stream.text };
+  }
+  stream.finalised = true;
+  stream.scheduled = false;
+  const text = hasFinal ? finalText : stream.text;
+  stream.text = text;
+  if (!text.trim()) {
+    stream.bubble.remove();
+    state.agentStreams.delete(key);
+    return null;
+  }
+  const pinned = chatPinnedToBottom();
+  stream.bubble.classList.remove('streaming');
+  stream.bubble.classList.remove('agent-streaming');
+  stream.contentEl.innerHTML = renderRichMarkdown(text);
+  if (pinned) {
+    scrollChatToEnd();
+  }
+  return { bubble: stream.bubble, contentEl: stream.contentEl, text };
+}
+
+// ── tool results ────────────────────────────────────────────────────────
+//
+// The device's bytes are already in the terminal, so what the chat adds for a
+// capture or a log read is the shape of what the agent got: which window it
+// covers, whether it is trustworthy, and the first few lines. Dumping the raw
+// JSON would be a wall of braces that says less than the summary does.
+
+const AGENT_RESULT_PREVIEW_TOOLS = new Set([
+  'serial_capture', 'serial_read', 'log_digest', 'log_slice', 'log_grep', 'observe_run', 'session_info',
+]);
+
+const AGENT_RESULT_MAX_LINES = 10;
+const AGENT_RESULT_MAX_CHARS = 600;
+
+/** Keeps a preview readable; the full result is in the AI trace. */
+function clampPreviewText(text) {
+  const lines = String(text || '').split('\n');
+  let body = lines.slice(0, AGENT_RESULT_MAX_LINES).join('\n');
+  if (body.length > AGENT_RESULT_MAX_CHARS) {
+    body = `${body.slice(0, AGENT_RESULT_MAX_CHARS)}…`;
+  }
+  if (lines.length > AGENT_RESULT_MAX_LINES) {
+    body += `\n… 共 ${lines.length} 行，完整内容见 AI 日志`;
+  }
+  return body;
+}
+
+/** The provenance facts a human needs to judge a capture. */
+function describeCaptureProvenance(provenance) {
+  if (!provenance || typeof provenance !== 'object') {
+    return [];
+  }
+  const facts = [];
+  const source = provenance.source && typeof provenance.source === 'object' ? provenance.source : {};
+  if (source.kind === 'live') {
+    facts.push(`来源 ${source.port || '串口'}`);
+  } else if (source.kind) {
+    facts.push('来源 文件导入');
+  }
+  if (provenance.stopped_by) {
+    facts.push(`停止：${provenance.stopped_by}`);
+  }
+  if (Number.isFinite(Number(provenance.raw_bytes))) {
+    facts.push(`${Number(provenance.raw_bytes)} B`);
+  }
+  if (Number.isFinite(Number(provenance.lines_total))) {
+    facts.push(`${Number(provenance.lines_total)} 行`);
+  }
+  if (provenance.truncated === true) {
+    facts.push('窗口未跑完');
+  }
+  return facts;
+}
+
+/** Renders one tool result as a compact card, or nothing for tools not copied. */
+function renderAgentToolResult(tool, content) {
+  let data = null;
+  try {
+    data = JSON.parse(String(content || ''));
+  } catch {
+    data = null;
+  }
+  const facts = [];
+  const warnings = [];
+  let body = '';
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    if (data.capture_id) { facts.push(`capture ${data.capture_id}`); }
+    if (data.state) { facts.push(`会话 ${data.state}`); }
+    if (data.port) { facts.push(String(data.port)); }
+    if (Number.isFinite(Number(data.baudrate)) && data.baudrate) { facts.push(`${data.baudrate} baud`); }
+    if (Number.isFinite(Number(data.log_bytes))) { facts.push(`日志 ${data.log_bytes} B`); }
+    if (Number.isFinite(Number(data.tail_lines)) && data.tail_lines) { facts.push(`尾部 ${data.tail_lines} 行`); }
+    if (Number.isFinite(Number(data.response_bytes))) { facts.push(`${data.response_bytes} B`); }
+    if (Number.isFinite(Number(data.elapsed_ms)) && data.elapsed_ms) { facts.push(`${data.elapsed_ms} ms`); }
+    if (data.stopped_by) { facts.push(`停止：${data.stopped_by}`); }
+    if (data.truncated === true) { facts.push('已截断'); }
+    if (data.module_hint) { facts.push(String(data.module_hint)); }
+    const stats = data.stats && typeof data.stats === 'object' ? data.stats : null;
+    if (stats) {
+      if (Number.isFinite(Number(stats.hits_total))) {
+        facts.push(`命中 ${stats.hits_total}${stats.truncated ? '+' : ''}`);
+      }
+      if (Number.isFinite(Number(stats.lines_total)) && stats.lines_total) {
+        facts.push(`${stats.lines_total} 行`);
+      }
+      if (Number.isFinite(Number(stats.body_lines)) && stats.body_lines) {
+        facts.push(`正文 ${stats.body_lines} 行`);
+      }
+    }
+    if (Array.isArray(data.events) && data.events.length) {
+      facts.push(`${data.events.length} 个事件`);
+    }
+    facts.push(...describeCaptureProvenance(data.provenance));
+    const provenanceWarnings = data.provenance && Array.isArray(data.provenance.trust_warnings)
+      ? data.provenance.trust_warnings
+      : [];
+    warnings.push(...provenanceWarnings.map((warning) => String(warning)));
+    if (typeof data.body === 'string') {
+      body = data.body;
+    } else if (typeof data.tail === 'string') {
+      body = data.tail;
+    } else if (Array.isArray(data.hits)) {
+      body = data.hits.map((hit) => `${hit && hit.line !== undefined ? hit.line : '?'}: ${hit && hit.text ? hit.text : ''}`).join('\n');
+    } else if (Array.isArray(data.events)) {
+      body = data.events
+        .map((event) => `[${event && event.severity ? event.severity : '?'}] ${event && event.name ? event.name : ''}: ${event && event.text ? event.text : ''}`)
+        .join('\n');
+    } else if (typeof data.response === 'string') {
+      body = data.response;
+    }
+  } else if (typeof content === 'string') {
+    body = content;
+  }
+
+  const preview = clampPreviewText(body);
+  if (!facts.length && !preview && !warnings.length) {
+    return;
+  }
+  const card = addAgentCard(`ai 读取 · ${tool}`, 'agent-result');
+  if (!card) {
+    return;
+  }
+  card.contentEl.innerHTML = [
+    facts.length ? `<p class="agent-result-facts">${escapeHtml(facts.join(' · '))}</p>` : '',
+    ...warnings.slice(0, 4).map((warning) => `<p class="agent-result-warn">⚠ ${escapeHtml(warning)}</p>`),
+    preview ? `<pre class="agent-result-body">${escapeHtml(preview)}</pre>` : '',
+  ].join('');
+  scrollChatToEnd();
+}
+
+/** How a refused or abandoned approval reads on the card that carried it. */
+const AGENT_CONFIRM_REASONS = {
+  allowed: '命令已发出。',
+  user_denied: '你拒绝了这条命令，它没有发到设备。',
+  timeout: '等待确认超时，这条命令没有发到设备。',
+  stopped_by_user: '任务已停止，这条命令没有发到设备。',
+  agent_stopped: '任务已结束，这条命令没有发到设备。',
+  agent_ended: '任务已结束，这条命令没有发到设备。',
+  budget: '任务已到预算上限，这条命令没有发到设备。',
+  wall_clock: '任务已到时间预算，这条命令没有发到设备。',
+  tool_calls: '任务已到工具调用预算，这条命令没有发到设备。',
+  attachment_detached: '外部接入已断开，这条命令没有发到设备。',
+  attachment_expired: '外部接入已过期，这条命令没有发到设备。',
+  server_stopped: 'probeX 服务已关闭，这条命令没有发到设备。',
+  spawn_failed: 'AI 任务没能启动，这条命令没有发到设备。',
+};
+
 function renderAgentConfirmCard(payload) {
   const card = addAgentCard('ai 需要你确认', 'agent-confirm');
   if (!card) {
@@ -2954,26 +5729,75 @@ function renderAgentConfirmCard(payload) {
   const actions = card.contentEl.querySelector('.agent-confirm-actions');
   const note = card.contentEl.querySelector('.agent-confirm-note');
 
+  /**
+   * Why the server would not take an answer, in the human's terms.
+   *
+   * The three refusals are not the same event and must not read as one: a
+   * prompt that timed out while the human was reading is their miss, a card
+   * answered after the task ended is nobody's, and a request id from another
+   * task is a bug. The blanket "timed out or already answered" told the human
+   * to check a clock when the run had actually ended.
+   */
+  const refusalText = (reason) => {
+    switch (reason) {
+      case 'agent_mismatch':
+        return '这张确认不属于当前任务，没有生效。命令不会发到设备。';
+      case 'unknown_or_expired_request':
+      default:
+        return '这个确认已经结束（任务停止、超时或已被回答），这条命令没有发到设备。';
+    }
+  };
+
+  /** The server said no: report why, and leave the card dead. */
+  const closeCard = (verdict) => {
+    for (const button of [allowBtn, denyBtn]) {
+      if (button) { button.disabled = true; }
+    }
+    actions.remove();
+    note.textContent = verdict;
+    state.agentConfirms.delete(payload.requestId);
+  };
+
+  const allowBtn = actions.querySelector('.agent-confirm-allow');
+  const denyBtn = actions.querySelector('.agent-confirm-deny');
+
   const answer = async (allow) => {
-    actions.querySelectorAll('button').forEach((button) => { button.disabled = true; });
+    for (const button of [allowBtn, denyBtn]) {
+      if (button) { button.disabled = true; }
+    }
     let verdict;
     try {
       const response = await requestJson(
         `/api/agent/${encodeURIComponent(payload.agentId)}/confirm`,
         { method: 'POST', body: { requestId: payload.requestId, allow } },
       );
-      verdict = response.ok
-        ? (allow ? '已允许，命令已发出。' : '已拒绝，命令没有发到设备。')
-        : '这次确认已经失效（超时或已被回答），按拒绝处理。';
+      if (!response.ok) {
+        // The verdict may have been settled by a teardown between the click and
+        // the request, so `ok` is what the server says happened, not what the
+        // click asked for.
+        verdict = refusalText(response.reason);
+      } else if (response.allowed === true) {
+        verdict = '已允许，命令已发出。';
+      } else {
+        // An answer that let the write through is not the only "allowed"
+        // outcome: the task can end in the same tick, and then the truthful
+        // sentence names what stopped it rather than blaming the human.
+        const because = AGENT_CONFIRM_REASONS[response.reason] || '命令没有发到设备。';
+        verdict = allow
+          ? `已确认，但${because}`
+          : (response.reason === 'user_denied' ? '已拒绝，命令没有发到设备。' : because);
+      }
     } catch (error) {
       verdict = `确认没有送达：${error.message}。按拒绝处理。`;
     }
-    actions.remove();
-    note.textContent = verdict;
+    closeCard(verdict);
   };
 
-  actions.querySelector('.agent-confirm-allow')?.addEventListener('click', () => void answer(true));
-  actions.querySelector('.agent-confirm-deny')?.addEventListener('click', () => void answer(false));
+  allowBtn?.addEventListener('click', () => void answer(true));
+  denyBtn?.addEventListener('click', () => void answer(false));
+  // Registered so a card whose prompt dies on the server side can be retired
+  // without the human clicking a button that would then do nothing.
+  state.agentConfirms.set(payload.requestId, { closeCard, agentId: payload.agentId });
   focusAiInput();
 }
 
@@ -3035,30 +5859,102 @@ function handleAgentEvent(payload) {
     }
 
     case 'agent.ready': {
-      // A misconfigured MCP server is skipped without failing the run, which
-      // presents as an agent that simply refuses to touch the port.
+      // The CLI skips a broken MCP entry without failing the run. Measured
+      // shape: a server that never came up is reported as
+      // `mcp_servers: [{status: 'failed'}]` with `mcp_server_errors: null`, so
+      // the error list alone never catches the case that matters -- the agent
+      // runs, answers politely, and refuses to touch the port.
+      const broken = (Array.isArray(payload.mcpServers) ? payload.mcpServers : [])
+        .filter((server) => server && (server.status === 'failed' || server.status === 'needs-auth'));
+      // One line per distinct problem set per task. The CLI re-sends `init` on
+      // later turns, and a second identical warning reads as a second failure.
+      const key = `${payload.agentId}|${broken.map((server) => `${server.name}:${server.status}`).sort().join(',')}`;
+      if (state.agentReadyAnnounced.has(key)) {
+        return;
+      }
+      state.agentReadyAnnounced.add(key);
+      if (broken.length) {
+        for (const server of broken) {
+          const why = server.status === 'needs-auth'
+            ? '需要重新登录'
+            : '没能启动';
+          addChatMessage({
+            role: 'system',
+            meta: 'ai error',
+            content: `MCP 服务「${server.name}」${why}（${server.status}），AI 无法操作串口。本地 AI agent 仍在运行，但它看不到设备。`,
+          });
+        }
+        appendAiTrace(`[agent] mcp servers not ready: ${JSON.stringify(broken)}`);
+        if (payload.mcpServerErrors) {
+          appendAiTrace(`[agent] mcp errors: ${JSON.stringify(payload.mcpServerErrors)}`);
+        }
+        return;
+      }
       if (payload.mcpServerErrors) {
         addChatMessage({
           role: 'system',
           meta: 'ai error',
-          content: `MCP 服务没能启动，AI 无法操作串口：${JSON.stringify(payload.mcpServerErrors)}`,
+          content: `MCP 服务报告了错误，AI 可能无法操作串口：${JSON.stringify(payload.mcpServerErrors)}`,
         });
+        return;
       }
+      const model = payload.model ? String(payload.model) : '';
+      const toolCount = Number(payload.toolCount);
+      const detail = [model, Number.isFinite(toolCount) && toolCount > 0 ? `${toolCount} 个工具` : '']
+        .filter(Boolean).join(' · ');
+      addChatMessage({
+        role: 'system',
+        meta: 'ai ready',
+        content: detail ? `AI 已连接：${detail}。` : 'AI 已连接。',
+      });
+      return;
+    }
+
+    case 'agent.delta_start': {
+      // A text block is opening. Whatever the previous block left is settled
+      // first: a block that ends without an `assistant` event (whitespace only,
+      // or a run stopped mid-sentence) never gets a chance to close itself.
+      finaliseAgentStream(payload.agentId);
+      openAgentStream(payload.agentId);
+      return;
+    }
+
+    case 'agent.delta': {
+      // Token-by-token text. Painted as it arrives so the agent looks alive
+      // while it works; the markdown pass waits for the settled message.
+      appendAgentDelta(payload.agentId, payload.text);
+      return;
+    }
+
+    case 'agent.delta_end': {
+      // The block is complete as a stream, even if the CLI never sent an
+      // `assistant` text event for it (a whitespace-only answer is filtered
+      // server-side). Whatever was typed stays; nothing is left blinking.
+      finaliseAgentStream(payload.agentId);
       return;
     }
 
     case 'agent.message': {
       const text = String(payload.text || '');
+      // A live bubble is the same paragraph the deltas were typed into. Filling
+      // it in place is what keeps the text from appearing twice, and the
+      // message copy is authoritative: it is the complete block.
+      const finished = finaliseAgentStream(payload.agentId, text);
+      // Consumed: the next block opens a fresh bubble rather than replacing
+      // this one's text with its own.
+      state.agentStreams.delete(String(payload.agentId || ''));
       if (!text.trim()) {
         return;
       }
       state.agentLastMessage = text.trim();
-      addChatMessage({ role: 'assistant', meta: 'ai', content: text, markdown: true });
+      if (!finished) {
+        addChatMessage({ role: 'assistant', meta: 'ai', content: text, markdown: true });
+      }
       return;
     }
 
     case 'agent.tool_call': {
-      const tool = String(payload.tool || '').replace(/^mcp__[^_]+__/, '');
+      const tool = shortToolName(payload.tool);
       // serial_send is already announced twice over -- as the `[ai]` line in the
       // terminal and as the command bubble below. A third line would be noise.
       if (tool === 'serial_send') {
@@ -3074,16 +5970,27 @@ function handleAgentEvent(payload) {
     }
 
     case 'agent.tool_result': {
-      // Results are the device's own bytes, which the terminal already shows.
-      // Only a failure needs saying out loud, because it changes what the
-      // previous line meant.
+      const tool = shortToolName(payload.tool);
       if (payload.isError) {
+        // A failure changes what the previous line meant, so it is said in
+        // full. The tool's name is included: with a dozen tools the agent can
+        // call, "failed" alone does not say what failed.
         addChatMessage({
           role: 'system',
           meta: 'ai 操作失败',
-          content: String(payload.content || '工具调用失败'),
+          content: tool
+            ? `${tool}：${String(payload.content || '工具调用失败')}`
+            : String(payload.content || '工具调用失败'),
         });
+        return;
       }
+      // Device bytes are already in the terminal. What the chat adds for a read
+      // is the shape of what the agent received -- window, provenance, trust
+      // warnings -- not a wall of JSON.
+      if (!AGENT_RESULT_PREVIEW_TOOLS.has(tool)) {
+        return;
+      }
+      renderAgentToolResult(tool, payload.content);
       return;
     }
 
@@ -3115,11 +6022,37 @@ function handleAgentEvent(payload) {
 
     case 'agent.command_denied': {
       appendTerminal(`[app] AI 命令被拒绝：${payload.command || ''}`);
+      // The terminal line is the record; the chat has to say who refused and
+      // why. "The human said no" and "the task ended before anyone could
+      // answer" look identical from the wire but mean different things to the
+      // person reading, and only one of them is their decision.
+      const because = AGENT_CONFIRM_REASONS[payload.reason] || '这条命令没有发到设备。';
+      addChatMessage({
+        role: 'system',
+        meta: 'ai 未执行',
+        content: `${payload.command ? `「${String(payload.command)}」没有执行：` : ''}${because}`,
+      });
       return;
     }
 
     case 'agent.confirm_request': {
       renderAgentConfirmCard(payload);
+      return;
+    }
+
+    case 'agent.confirm_closed': {
+      // The server settled this prompt without the human answering -- the task
+      // stopped, the budget ran out, the server is going away. The card has to
+      // say so: leaving live buttons on a request the server has forgotten
+      // means the human clicks "allow" and nothing happens, with no way to
+      // tell that from a failure.
+      const card = state.agentConfirms.get(payload.requestId);
+      if (!card) {
+        return;
+      }
+      state.agentConfirms.delete(payload.requestId);
+      const because = AGENT_CONFIRM_REASONS[payload.reason] || '这条命令没有发到设备。';
+      card.closeCard(`确认已关闭：${because}`);
       return;
     }
 
@@ -3145,9 +6078,54 @@ function handleAgentEvent(payload) {
         return;
       }
       state.agentHandovers.add(agentId);
+      // A run that was stopped mid-sentence still has a live bubble. Settling
+      // it here keeps the text the human watched being typed instead of
+      // deleting it, and stops the caret blinking over a run that is over.
+      finaliseAgentStream(agentId);
+      state.agentStreams.delete(agentId);
+      // Any prompt this task still had open died with it; the server broadcasts
+      // `agent.confirm_closed` for those, but a client that reconnects later
+      // only sees this event, so the cards are retired here too.
+      for (const [requestId, card] of [...state.agentConfirms.entries()]) {
+        if (card.agentId === agentId) {
+          state.agentConfirms.delete(requestId);
+          card.closeCard('确认已关闭：任务已经结束，这条命令没有发到设备。');
+        }
+      }
       renderAgentHandoverCard(payload);
+      if (textLooksLikeAiLoginRequired(`${payload.message || ''}\n${payload.summary || ''}`)) {
+        void loadAiTools({ force: true });
+      }
       releaseAgentTask();
       setBusy(false);
+      return;
+    }
+
+    case 'agent.attached': {
+      // External attachment created. The in-app composer is not locked: the
+      // attachment is read-only by default, and even a write attachment is
+      // visible in the terminal as `[ai]` lines plus the approval card. The
+      // modal is offered the fresh list so a token that just went live is not
+      // missing until the next manual refresh.
+      appendAiTrace(`[ai] external MCP attach ${payload.attachId} (${payload.mode || 'read'}) on ${payload.sessionId}`);
+      if (payload.sessionId === state.sessionId) {
+        addChatMessage({
+          role: 'system',
+          meta: 'mcp attach',
+          content: `外部 MCP agent 已接入（${payload.mode === 'write' ? '可读写' : '只读'}，${payload.label || payload.attachId}）。`,
+        });
+      }
+      if (isMcpAttachModalOpen()) {
+        void loadMcpAttachments();
+      }
+      return;
+    }
+
+    case 'agent.detached': {
+      appendAiTrace(`[ai] external MCP attach ${payload.attachId} detached (${payload.reason || 'detached'})`);
+      if (isMcpAttachModalOpen()) {
+        void loadMcpAttachments();
+      }
       return;
     }
 
@@ -3400,6 +6378,265 @@ async function writeMcpConfig() {
   }
 }
 
+// ── External MCP attach ────────────────────────────────────────────────
+//
+// The in-app agent and an outside agent share one write primitive, but not one
+// credential: an attachment gets a token bound to a single session and to the
+// access level the user picked here. Everything in this section is about
+// keeping that distinction visible -- what exists, what it may do, and how to
+// revoke it -- rather than about the protocol itself.
+
+function setMcpAttachStatus(text, tone) {
+  if (!els.mcpAttachStatus) return;
+  els.mcpAttachStatus.textContent = text || '';
+  els.mcpAttachStatus.classList.toggle('err', tone === 'error');
+  els.mcpAttachStatus.classList.toggle('ok', tone === 'ok');
+}
+
+function isMcpAttachModalOpen() {
+  return Boolean(els.mcpAttachModal && !els.mcpAttachModal.classList.contains('hidden'));
+}
+
+function currentMcpAttachSession() {
+  const session = (state.sessionsCache || []).find((item) => item.sessionId === state.sessionId);
+  if (!session || session.type !== 'serial') {
+    return null;
+  }
+  return session;
+}
+
+function renderMcpAttachSession() {
+  if (!els.mcpAttachSession) return;
+  const session = currentMcpAttachSession();
+  if (!state.sessionId) {
+    els.mcpAttachSession.textContent = 'No session connected. Open a serial session first — an attachment is bound to that session, not to the app.';
+  } else if (!session) {
+    els.mcpAttachSession.textContent = `Session ${state.sessionId} is not a serial session. Phase 1 attaches serial sessions only.`;
+  } else {
+    const port = session.port || '(port unknown)';
+    const baud = session.baudrate ? `${session.baudrate} baud` : 'baud unknown';
+    els.mcpAttachSession.textContent = `${port} · ${baud} · ${session.state}`;
+  }
+  const usable = Boolean(session && session.state === 'connected');
+  if (els.mcpAttachCreate) {
+    els.mcpAttachCreate.disabled = !usable;
+  }
+}
+
+function openMcpAttachModal() {
+  if (!els.mcpAttachModal) {
+    return;
+  }
+  els.mcpAttachModal.classList.remove('hidden');
+  renderMcpAttachSession();
+  setMcpAttachStatus('', '');
+  void loadMcpAttachments();
+}
+
+function closeMcpAttachModal() {
+  els.mcpAttachModal?.classList.add('hidden');
+}
+
+async function loadMcpAttachments() {
+  try {
+    const result = await requestJson('/api/mcp/attachments');
+    state.mcpAttachments = Array.isArray(result.attachments) ? result.attachments : [];
+    renderMcpAttachments();
+  } catch (error) {
+    state.mcpAttachments = [];
+    renderMcpAttachments();
+    setMcpAttachStatus(`Could not list attachments: ${error.message}`, 'error');
+  }
+}
+
+function renderMcpAttachments() {
+  const list = els.mcpAttachList;
+  if (!list) {
+    return;
+  }
+  list.innerHTML = '';
+  const attachments = Array.isArray(state.mcpAttachments) ? state.mcpAttachments : [];
+  if (!attachments.length) {
+    const empty = document.createElement('div');
+    empty.className = 'mcp-attach-empty';
+    empty.textContent = 'No active attachments.';
+    list.appendChild(empty);
+    return;
+  }
+  for (const attachment of attachments) {
+    const item = document.createElement('div');
+    item.className = 'mcp-attach-item';
+
+    const main = document.createElement('div');
+    main.className = 'mcp-attach-item-main';
+
+    const title = document.createElement('div');
+    title.className = 'mcp-attach-item-title';
+    const name = document.createElement('span');
+    name.textContent = attachment.label || attachment.attachId;
+    const badge = document.createElement('span');
+    badge.className = `mcp-attach-badge${attachment.mode === 'write' ? ' is-write' : ''}`;
+    badge.textContent = attachment.mode === 'write' ? 'read + write' : 'read-only';
+    title.append(name, badge);
+
+    const meta = document.createElement('div');
+    meta.className = 'mcp-attach-item-meta';
+    const calls = Number(attachment.toolCalls || 0);
+    const expires = attachment.expiresAt
+      ? new Date(attachment.expiresAt).toLocaleString()
+      : '—';
+    meta.textContent = `${attachment.sessionId} · ${attachment.sessionState || 'unknown'} · ${calls} calls · expires ${expires}`;
+
+    main.append(title, meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'mcp-attach-item-actions';
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'action-btn action-small';
+    copy.dataset.mcpAttachAction = 'copy';
+    copy.dataset.attachId = attachment.attachId;
+    copy.textContent = 'Copy JSON';
+    const detach = document.createElement('button');
+    detach.type = 'button';
+    detach.className = 'action-btn action-small danger';
+    detach.dataset.mcpAttachAction = 'detach';
+    detach.dataset.attachId = attachment.attachId;
+    detach.textContent = 'Detach';
+    actions.append(copy, detach);
+
+    item.append(main, actions);
+    list.appendChild(item);
+  }
+}
+
+function showMcpAttachDraft(draft) {
+  state.mcpAttachDraft = draft;
+  if (els.mcpAttachCommand) {
+    els.mcpAttachCommand.value = draft?.command || '';
+  }
+  if (els.mcpAttachConfig) {
+    els.mcpAttachConfig.value = draft?.config ? JSON.stringify(draft.config, null, 2) : '';
+  }
+}
+
+async function createMcpAttachment() {
+  const session = currentMcpAttachSession();
+  if (!session || session.state !== 'connected') {
+    setMcpAttachStatus('Attach needs a connected serial session.', 'error');
+    return;
+  }
+  const mode = els.mcpAttachMode?.value === 'write' ? 'write' : 'read';
+  if (mode === 'write' && !confirm('Read + write lets the external agent send bytes to the device. Dangerous commands still come back here for approval. Continue?')) {
+    return;
+  }
+  const label = String(els.mcpAttachLabel?.value || '').trim();
+  const ttlMinutes = Number(els.mcpAttachTtl?.value || 120);
+  if (els.mcpAttachCreate) {
+    els.mcpAttachCreate.disabled = true;
+  }
+  setMcpAttachStatus('Generating config…', '');
+  try {
+    const result = await requestJson('/api/mcp/attach', {
+      method: 'POST',
+      body: {
+        sessionId: state.sessionId,
+        mode,
+        label,
+        ttlMinutes,
+      },
+    });
+    showMcpAttachDraft({
+      attachId: result.attachment?.attachId || '',
+      config: result.config,
+      command: result.command || '',
+    });
+    const expires = result.attachment?.expiresAt
+      ? new Date(result.attachment.expiresAt).toLocaleString()
+      : '—';
+    setMcpAttachStatus(`Attachment ${result.attachment?.attachId || ''} created; expires ${expires}. Copy the command into the external agent.`, 'ok');
+    appendAiTrace(`[ai] external MCP attach ${result.attachment?.attachId || ''} (${mode})`);
+    await loadMcpAttachments();
+  } catch (error) {
+    setMcpAttachStatus(`Attach failed: ${error.message}`, 'error');
+    appendAiTrace(`[ai] external MCP attach failed: ${error.message}`);
+  } finally {
+    renderMcpAttachSession();
+  }
+}
+
+async function detachMcpAttachment(attachId) {
+  if (!attachId) {
+    return;
+  }
+  try {
+    await requestJson(`/api/mcp/attach/${encodeURIComponent(attachId)}`, { method: 'DELETE' });
+    if (state.mcpAttachDraft?.attachId === attachId) {
+      showMcpAttachDraft(null);
+    }
+    setMcpAttachStatus(`Detached ${attachId}. Its token no longer authorizes anything.`, 'ok');
+    appendAiTrace(`[ai] external MCP attach ${attachId} detached`);
+    await loadMcpAttachments();
+  } catch (error) {
+    setMcpAttachStatus(`Detach failed: ${error.message}`, 'error');
+  }
+}
+
+async function fetchMcpAttachmentConfig(attachId) {
+  const result = await requestJson(`/api/mcp/attach/${encodeURIComponent(attachId)}/config`);
+  showMcpAttachDraft({
+    attachId,
+    config: result.config,
+    command: result.command || '',
+  });
+  return result;
+}
+
+async function copyMcpAttachDraftJson() {
+  if (!state.mcpAttachDraft?.config) {
+    const first = (state.mcpAttachments || [])[0];
+    if (!first) {
+      setMcpAttachStatus('Generate a config first.', 'error');
+      return;
+    }
+    try {
+      await fetchMcpAttachmentConfig(first.attachId);
+    } catch (error) {
+      setMcpAttachStatus(`Could not read config: ${error.message}`, 'error');
+      return;
+    }
+  }
+  writeClipboardText(JSON.stringify(state.mcpAttachDraft.config, null, 2));
+  setMcpAttachStatus('Config JSON copied.', 'ok');
+}
+
+function copyMcpAttachCommand() {
+  let command = state.mcpAttachDraft?.command || '';
+  if (!command) {
+    const first = (state.mcpAttachments || [])[0];
+    command = first?.command || '';
+  }
+  if (!command) {
+    setMcpAttachStatus('Generate a config first.', 'error');
+    return;
+  }
+  if (els.mcpAttachCommand && !els.mcpAttachCommand.value) {
+    els.mcpAttachCommand.value = command;
+  }
+  writeClipboardText(command);
+  setMcpAttachStatus('Command copied.', 'ok');
+}
+
+async function copyMcpAttachmentConfig(attachId) {
+  try {
+    await fetchMcpAttachmentConfig(attachId);
+    writeClipboardText(JSON.stringify(state.mcpAttachDraft.config, null, 2));
+    setMcpAttachStatus(`Config for ${attachId} copied.`, 'ok');
+  } catch (error) {
+    setMcpAttachStatus(`Could not read config: ${error.message}`, 'error');
+  }
+}
+
 // ── App directories ───────────────────────────────────────────────────
 
 async function openAppPath(kind) {
@@ -3420,6 +6657,20 @@ function clampScrollback(value) {
   const number = Number(value);
   if (!Number.isFinite(number) || number <= 0) { return DEFAULT_SCROLLBACK; }
   return Math.min(MAX_SCROLLBACK, Math.max(MIN_SCROLLBACK, Math.floor(number)));
+}
+
+function updateScrollbackControl(value) {
+  const scrollback = clampScrollback(value);
+  if (els.settingScrollback) {
+    els.settingScrollback.value = String(scrollback);
+    els.settingScrollback.setAttribute('aria-valuetext', `${scrollback.toLocaleString('en-US')} lines`);
+  }
+  if (els.settingScrollbackLines) {
+    els.settingScrollbackLines.textContent = `${scrollback.toLocaleString('en-US')} lines`;
+  }
+  if (els.settingScrollbackMemory) {
+    els.settingScrollbackMemory.textContent = String(Math.round(scrollback * SCROLLBACK_MB_PER_LINE));
+  }
 }
 
 // xterm exposes scrollback as a mutable option, so live terminals can be
@@ -3793,7 +7044,7 @@ async function closeSession() {
     // No active session means no stream to monitor. This path leaves the
     // terminal buffer in place, so the hits stay jumpable — only tracking stops.
     logMonitorStopForSession('session closed');
-    renderPortLeds();
+    autoReplyStopForSession('session closed');
     updateFooterStatus();
     addChatMessage({ role: 'system', meta: 'session', content: 'Session closed.' });
     await refreshSessions();
@@ -3814,6 +7065,10 @@ async function scanCurrentLog() {
     });
     state.latestScan = payload;
     renderScanResult(payload);
+    // A scan is a question the user asked about the log; the answer belongs in
+    // the panel that can hold it, not only in the one-line summary.
+    openAnalysisDock('scan');
+    updateAnalysisBadges();
     if (Array.isArray(payload.events) && payload.events.length) {
       const preview = payload.events.slice(0, 3).map((event) => `- ${event.name} @ line ${event.lineNumber}`).join('\n');
       addChatMessage({ role: 'assistant', meta: 'scan', markdown: true, content: `Detected **${payload.events.length}** known patterns:\n\n\`\`\`text\n${preview}\n\`\`\`` });
@@ -3844,14 +7099,14 @@ function renderScanResult(payload) {
   if (!events.length) {
     setScanResultText(`Scanned ${payload.scannedLines || 0} lines: no known failure.`);
     updateSummary('Scan', 'No failure', `${payload.scannedLines || 0} lines`);
-    updateFooterStatus(0);
+    updateFooterMarkers();
     return;
   }
   const head = events.slice(0, 3).map((event) => `${event.name}@L${event.lineNumber}`).join(' | ');
   setScanResultText(`Matched ${events.length}: ${head}`);
   updateSummary('Scan', `${events.length} events`, head);
   appendAiTrace(`[ai] scan matched ${events.length} events`);
-  updateFooterStatus(events.length);
+  updateFooterMarkers();
 }
 
 // External context intake, cached with no UI of its own. The sidebar block that
@@ -3881,6 +7136,9 @@ async function openInAnalysis() {
     });
     updateSummary('Analysis', payload.analysisId, `${payload.contextIds.length} contexts`);
     appendTerminal(`[app] analysis focus: ${payload.analysisId}`);
+    // "Focus Analysis" means show me the analysis, so the panel opens on the
+    // view that carries the trace rather than changing the workspace behind it.
+    openAnalysisDock('ai');
     addChatMessage({ role: 'assistant', meta: 'analysis', content: `Analysis ${payload.analysisId} focused with ${payload.contextIds.length} contexts.` });
   } catch (error) {
     appendTerminal(`[app] open analysis failed: ${error.message}`);
@@ -3910,10 +7168,13 @@ function logMonitorAddKeyword() {
   const isRegex = els.logMonitorIsRegex?.checked || false;
   const caseSensitive = els.logMonitorCaseSensitive?.checked || false;
 
-  // Regex mode tracks the whole expression as one keyword; plain mode splits
-  // on commas so several keywords can be added at once.
-  const texts = isRegex ? [raw] : parseTrackKeywords(raw);
+  // Each addition is one literal string, or one complete regex expression.
+  const texts = [raw];
   if (!texts.length) return;
+  if (state.logMonitor.keywords.length >= 100 || texts.length > 100) {
+    appendTerminal('[monitor] Use at most 100 monitored strings.');
+    return;
+  }
 
   for (const text of texts) {
     if (isRegex) {
@@ -3921,18 +7182,21 @@ function logMonitorAddKeyword() {
         new RegExp(text, caseSensitive ? '' : 'i');
       } catch (e) {
         appendTerminal(`[monitor] Invalid regex: ${e.message}`);
-        continue;
+        return;
       }
     }
-    state.logMonitor.keywords.push({
-      id: `kw_${++logMonitorKeywordIdCounter}`,
-      text,
-      isRegex,
-      caseSensitive,
-      hits: 0,
-      lastMatch: null,
-    });
   }
+  if (state.logMonitor.keywords.some((keyword) => keyword.text === raw
+      && keyword.isRegex === isRegex && keyword.caseSensitive === caseSensitive)) {
+    appendTerminal('[monitor] This string is already being monitored.');
+    return;
+  }
+  const [group] = ProbexTracker.normalizeGroups([{
+    id: `kw_${Date.now()}_${++logMonitorKeywordIdCounter}`,
+    name: raw,
+    patterns: texts, color: logMonitorNextGroupColor(), isRegex, caseSensitive,
+  }]);
+  state.logMonitor.keywords.push({ ...group, hits: 0, lastMatch: null });
 
   input.value = '';
   logMonitorRenderKeywords();
@@ -3942,6 +7206,7 @@ function logMonitorAddKeyword() {
   if (!state.logMonitor.enabled && state.logMonitor.keywords.length > 0) {
     logMonitorStart();
   }
+  void saveProfile();
 }
 
 function logMonitorRemoveKeyword(id) {
@@ -3952,17 +7217,24 @@ function logMonitorRemoveKeyword(id) {
   if (removed) {
     const tracker = logMonitorTracker();
     tracker.matches = tracker.matches
-      .map((match) => ({
-        ...match,
-        matchedKeywords: (match.matchedKeywords || []).filter((text) => text !== removed.text),
-      }))
+      .map((match) => {
+        const matchedKeywords = (match.matchedGroupIds?.length
+          ? state.logMonitor.keywords.filter((group) => match.matchedGroupIds.includes(group.id)).map((group) => group.text)
+          : (match.matchedKeywords || []).filter((text) => text !== removed.text));
+        match.matchedGroupIds = (match.matchedGroupIds || []).filter((groupId) => groupId !== id);
+        match.matchedKeywords = matchedKeywords;
+        return match;
+      })
       .filter((match) => match.matchedKeywords.length > 0);
     state.logMonitor.matches = tracker.matches;
+    if (tracker.preview && !tracker.matches.includes(tracker.preview)) { tracker.preview = null; }
   }
   logMonitorRenderKeywords();
   logMonitorRenderStats();
   renderTrackHits();
   scheduleTrackRailRender();
+  logMonitorSyncHighlights();
+  void saveProfile();
 
   if (!state.logMonitor.keywords.length) {
     logMonitorStop();
@@ -3971,12 +7243,15 @@ function logMonitorRemoveKeyword(id) {
 
 function logMonitorStart() {
   if (state.logMonitor.enabled) return;
+  state.logMonitor.generation = (state.logMonitor.generation || 0) + 1;
   state.logMonitor.enabled = true;
   // Nothing is seeded from the screen: line numbers come from the buffer rows
   // each write lands on, so content that was already there needs no handling.
   // Only the half-assembled line is dropped, so tracking starts on a boundary.
   state.logMonitor.pendingLine = '';
   state.logMonitor.pendingPosition = null;
+  state.logMonitor.endedWithCR = false;
+  if (state.logMonitor.tracker) { state.logMonitor.tracker.preview = null; }
   logMonitorRenderStats();
   if (els.logMonitorToggle) {
     setButtonIcon(els.logMonitorToggle, 'pause');
@@ -3987,6 +7262,7 @@ function logMonitorStart() {
 
 function logMonitorStop({ silent = false } = {}) {
   if (!state.logMonitor.enabled) { return; }
+  state.logMonitor.generation = (state.logMonitor.generation || 0) + 1;
   state.logMonitor.enabled = false;
   logMonitorRenderStats();
   if (els.logMonitorToggle) {
@@ -4007,6 +7283,8 @@ function logMonitorToggle() {
 }
 
 function logMonitorReset() {
+  state.logMonitor.generation = (state.logMonitor.generation || 0) + 1;
+  logMonitorClearHighlights();
   logMonitorDisposeMarkers();
   if (state.logMonitor.tracker) { state.logMonitor.tracker.reset(); }
   // Keep `matches` aliased to the model's array so both stay in sync.
@@ -4018,6 +7296,7 @@ function logMonitorReset() {
   state.logMonitor.limitWarned = false;
   state.logMonitor.pendingLine = '';
   state.logMonitor.pendingPosition = null;
+  state.logMonitor.endedWithCR = false;
   state.logMonitor.keywords.forEach(k => { k.hits = 0; k.lastMatch = null; });
   logMonitorRenderKeywords();
   logMonitorRenderStats();
@@ -4051,6 +7330,9 @@ function logMonitorStopForSession(reason) {
 // Their rows resolve to -1 from here on; see logMonitorResolvePosition.
 function logMonitorReleaseTerminal(term) {
   if (!term) { return; }
+  logMonitorClearHighlights(term);
+  const queue = logMonitorWriteQueues.get(term);
+  if (queue) { queue.pending = ''; queue.closed = true; }
   for (const chunk of state.logMonitor.chunks) {
     if (chunk.term === term) { logMonitorDisposeChunk(chunk); }
   }
@@ -4147,6 +7429,10 @@ function logMonitorBeginChunk(term) {
 // terminal: after a drop or reconnect the active terminal is a different one,
 // and rows from the old buffer mean nothing there.
 function logMonitorResolvePosition(position) {
+  if (position?.marker) {
+    const row = Number(position.marker.line);
+    return { row: Number.isFinite(row) && row >= 0 ? row : -1, term: position.term };
+  }
   if (!position || !position.chunk) { return { row: -1, term: null }; }
   const chunk = position.chunk;
   const term = chunk.term || null;
@@ -4188,6 +7474,7 @@ function hitLineLabel(match) {
 }
 
 function logMonitorDisposeMarkers() {
+  logMonitorClearHighlights();
   for (const chunk of state.logMonitor.chunks) {
     logMonitorDisposeChunk(chunk);
   }
@@ -4211,6 +7498,149 @@ function logMonitorWantsFeed() {
   return state.logMonitor.enabled && state.logMonitor.keywords.length > 0;
 }
 
+function writeMonitoredTerminal(term, text) {
+  if (!term || typeof term.write !== 'function') { return; }
+  let queue = logMonitorWriteQueues.get(term);
+  if (!queue) {
+    queue = { pending: '', writing: false, closed: false };
+    logMonitorWriteQueues.set(term, queue);
+  }
+  queue.pending += text;
+  const drain = () => {
+    if (queue.closed || queue.writing || !queue.pending) { return; }
+    const data = queue.pending;
+    queue.pending = '';
+    queue.writing = true;
+    const generation = state.logMonitor.generation || 0;
+    const chunk = logMonitorWantsFeed() ? logMonitorBeginChunk(term) : null;
+    term.write(data, () => {
+      if (chunk && !queue.closed && term === logMonitorActiveTerminal()
+          && generation === (state.logMonitor.generation || 0)) { logMonitorFeedRaw(data, chunk); }
+      queue.writing = false;
+      scheduleLiveLineNumberRefresh();
+      drain();
+    });
+  };
+  drain();
+}
+
+function logMonitorPlainText(text) {
+  return String(text || '').replace(ANSI_ANY_PATTERN, '').replace(/\x08/g, '');
+}
+
+function logMonitorNextGroupColor() {
+  const used = new Set(state.logMonitor.keywords.map((group) => group.color?.toLowerCase()));
+  let index = 0;
+  while (used.has(ProbexTracker.groupColor(index))) { index += 1; }
+  return ProbexTracker.groupColor(index);
+}
+
+function logMonitorVisibleLine(position, fallback) {
+  const { term, row } = logMonitorResolvePosition(position);
+  if (!term || row < 0) { return logMonitorPlainText(fallback); }
+  const buffer = term.buffer.active;
+  const first = buffer.getLine(row);
+  if (typeof first?.translateToString !== 'function') { return logMonitorPlainText(fallback); }
+  let text = '';
+  let current = row;
+  do {
+    const wraps = buffer.getLine(current + 1)?.isWrapped;
+    text += buffer.getLine(current).translateToString(!wraps);
+    current += 1;
+    if (!wraps) { break; }
+  } while (current < buffer.length);
+  return text;
+}
+
+function logMonitorGroupsForMatch(match) {
+  return state.logMonitor.keywords.filter((group) => match.matchedGroupIds
+    ? match.matchedGroupIds.includes(group.id)
+    : (match.matchedKeywords || []).includes(group.text));
+}
+
+function logMonitorUpdateEvent(event, groups) {
+  const previous = event.matchedGroupIds || [];
+  event.matchedGroupIds = groups.map((group) => group.id);
+  for (const group of state.logMonitor.keywords) {
+    if (previous.includes(group.id) && !event.matchedGroupIds.includes(group.id)) {
+      group.hits = Math.max(0, (group.hits || 0) - 1);
+    }
+  }
+  for (const group of groups) {
+    if (!previous.includes(group.id)) { group.hits = (group.hits || 0) + 1; }
+    group.lastMatch = event.lineNumber;
+  }
+  if (event.position?.marker) {
+    for (const entry of event.contextLines) {
+      if (entry.n === event.lineNumber) { entry.position = event.position; }
+    }
+    return;
+  }
+  const { term, row } = logMonitorResolvePosition(event.position);
+  if (!term || row < 0 || typeof term.registerMarker !== 'function') { return; }
+  const buffer = term.buffer.active;
+  const cursorRow = buffer.baseY + buffer.cursorY;
+  const marker = term.registerMarker(row - cursorRow);
+  if (marker) {
+    event.position = { term, marker };
+    for (const entry of event.contextLines) {
+      if (entry.n === event.lineNumber) { entry.position = event.position; }
+    }
+  }
+}
+
+function logMonitorClearHighlights(term) {
+  for (const [event, record] of logMonitorHighlights) {
+    if (term && event.position?.term !== term) { continue; }
+    record.decoration?.dispose();
+    event.position?.marker?.dispose();
+    logMonitorHighlights.delete(event);
+  }
+}
+
+function logMonitorSyncHighlights() {
+  const events = new Set(state.logMonitor.matches);
+  if (state.logMonitor.activeEvent && !events.has(state.logMonitor.activeEvent)) {
+    state.logMonitor.activeEvent = null;
+  }
+  for (const [event, record] of logMonitorHighlights) {
+    if (events.has(event) && logMonitorRowForPosition(event.position) >= 0) { continue; }
+    record.decoration?.dispose();
+    event.position?.marker?.dispose();
+    logMonitorHighlights.delete(event);
+  }
+  for (const event of events) {
+    const { term, row } = logMonitorResolvePosition(event.position);
+    if (!term || row < 0 || !event.position?.marker) { continue; }
+    const groups = logMonitorGroupsForMatch(event);
+    if (!groups.length) { continue; }
+    const color = groups[0].color || ProbexTracker.GROUP_COLORS[0];
+    let height = 1;
+    while (term.buffer.active.getLine(row + height)?.isWrapped) { height += 1; }
+    const active = event === state.logMonitor.activeEvent;
+    const existing = logMonitorHighlights.get(event);
+    if (existing && existing.color === color && existing.cols === term.cols
+        && existing.height === height && existing.active === active) { continue; }
+    existing?.decoration?.dispose();
+    const record = { color, cols: term.cols, height, active, decoration: null };
+    logMonitorHighlights.set(event, record);
+    if (typeof term.registerDecoration !== 'function') { continue; }
+    const decoration = term.registerDecoration({
+      marker: event.position.marker, x: 0, width: term.cols, height, layer: 'bottom',
+    });
+    if (!decoration) {
+      appendTerminal(`[monitor] Could not highlight ${logMonitorLineLabel(event.position)}.`);
+      continue;
+    }
+    record.decoration = decoration;
+    decoration.onRender((element) => {
+      element.classList.add('log-monitor-line-highlight');
+      element.style.backgroundColor = `${color}${active ? '60' : '28'}`;
+      element.style.boxShadow = active ? `inset 3px 0 ${color}` : '';
+    });
+  }
+}
+
 function logMonitorFeedRaw(rawText, chunk) {
   if (!state.logMonitor.enabled || !state.logMonitor.keywords.length) return;
 
@@ -4229,7 +7659,9 @@ function logMonitorFeedRaw(rawText, chunk) {
   // line both missed keywords spanning the boundary and inflated the count.
   const pendingLine = state.logMonitor.pendingLine || '';
   const pendingBeganEarlier = pendingLine.length > 0;
-  const parts = (pendingLine + rawText).split(/\r\n|\r|\n/);
+  const splitCRLF = state.logMonitor.endedWithCR && rawText.startsWith('\n');
+  state.logMonitor.endedWithCR = rawText.endsWith('\r');
+  const parts = (pendingLine + (splitCRLF ? rawText.slice(1) : rawText)).split(/\r\n|\r|\n/);
   // The last piece is either the line still unfinished, or the empty string a
   // trailing break leaves behind. Popping settles both cases the same way.
   const tail = parts.pop() ?? '';
@@ -4247,10 +7679,27 @@ function logMonitorFeedRaw(rawText, chunk) {
     lastRow = (Number(buffer.cursorX || 0) === 0 && cursorRow > fromRow) ? cursorRow - 1 : cursorRow;
   }
 
-  const starts = logMonitorLineStartRows(buffer, fromRow, lastRow, pendingBeganEarlier);
+  let starts;
+  let missingStarts = 0;
+  if (fromRow < 0 && buffer && chunk && typeof term.registerMarker === 'function') {
+    // A single burst can trim its own starting row. Anchor the surviving span
+    // at its end instead of losing every hit in that burst.
+    const cursorRow = Number(buffer.baseY || 0) + Number(buffer.cursorY || 0);
+    lastRow = Number(buffer.cursorX || 0) === 0 ? cursorRow - 1 : cursorRow;
+    const count = parts.length - (pendingBeganEarlier ? 1 : 0)
+      + (tail && !(pendingBeganEarlier && parts.length === 0) ? 1 : 0);
+    const retained = logMonitorLineStartRows(buffer, 0, lastRow, false);
+    starts = count > 0 ? retained.slice(-count) : [];
+    missingStarts = Math.max(0, count - starts.length);
+    chunk.marker = term.registerMarker(0);
+    fromRow = chunk.marker ? Number(chunk.marker.line) : -1;
+  } else {
+    starts = logMonitorLineStartRows(buffer, fromRow, lastRow, pendingBeganEarlier || splitCRLF);
+  }
   const positionFor = (index) => {
     if (!chunk) { return null; }
-    const row = starts[index];
+    if (index < missingStarts) { return null; }
+    const row = starts[index - missingStarts];
     const offset = (typeof row === 'number' && fromRow >= 0) ? row - fromRow : 0;
     return { chunk, offset };
   };
@@ -4260,22 +7709,21 @@ function logMonitorFeedRaw(rawText, chunk) {
   let beginsHere = 0;
 
   parts.forEach((line, index) => {
-    const matchedKeywords = ProbexTracker.matchKeywords(line, state.logMonitor.keywords);
     // The first piece completes the line carried in from the previous write, so
     // it keeps that line's original position rather than starting a new row.
     const completesCarried = pendingBeganEarlier && index === 0;
     const position = completesCarried ? state.logMonitor.pendingPosition : positionFor(beginsHere);
     if (!completesCarried) { beginsHere += 1; }
 
-    const event = tracker.feedLine(line, matchedKeywords, position);
+    const visibleLine = logMonitorVisibleLine(position, line);
+    const groups = ProbexTracker.matchGroups(visibleLine, state.logMonitor.keywords);
+    const matchedKeywords = groups.map((group) => group.text);
+    const preview = tracker.preview;
+    if (preview && !groups.length) { logMonitorUpdateEvent(preview, []); }
+    const event = tracker.feedLine(visibleLine, matchedKeywords, position);
     if (event) {
+      logMonitorUpdateEvent(event, groups);
       state.logMonitor.lastMatchLine = event.lineNumber;
-    }
-    // Per-keyword counters drive the existing keyword chip badges.
-    for (const kw of state.logMonitor.keywords) {
-      if (!matchedKeywords.includes(kw.text)) { continue; }
-      kw.hits++;
-      if (event) { kw.lastMatch = event.lineNumber; }
     }
   });
 
@@ -4283,16 +7731,37 @@ function logMonitorFeedRaw(rawText, chunk) {
   // write; otherwise it is still the line carried in from before. A write with
   // no break at all cannot have started it.
   const tailIsNew = tail !== '' && !(pendingBeganEarlier && parts.length === 0);
+  let tailPosition = tailIsNew ? positionFor(beginsHere) : null;
+  // The highlight wrapper can hold the unfinished tail back and write it after
+  // this callback; the cursor then rests at column 0 of the row the tail will
+  // land on, which the scan above deliberately skips.
+  if (tailIsNew && chunk && fromRow >= 0 && buffer
+      && typeof starts[beginsHere - missingStarts] !== 'number'
+      && Number(buffer.cursorX || 0) === 0) {
+    const cursorRow = Number(buffer.baseY || 0) + Number(buffer.cursorY || 0);
+    if (cursorRow >= fromRow) { tailPosition = { chunk, offset: cursorRow - fromRow }; }
+  }
   state.logMonitor.pendingPosition = tail === ''
     ? null
-    : (tailIsNew ? positionFor(beginsHere) : state.logMonitor.pendingPosition);
+    : (tailIsNew ? tailPosition : state.logMonitor.pendingPosition);
   state.logMonitor.pendingLine = tail;
+  if (tail) {
+    const visibleLine = logMonitorVisibleLine(state.logMonitor.pendingPosition, tail);
+    const groups = ProbexTracker.matchGroups(visibleLine, state.logMonitor.keywords);
+    if (tracker.preview && !groups.length) { logMonitorUpdateEvent(tracker.preview, []); }
+    const event = tracker.previewLine(visibleLine, groups.map((group) => group.text), state.logMonitor.pendingPosition);
+    if (event) {
+      logMonitorUpdateEvent(event, groups);
+      state.logMonitor.lastMatchLine = event.lineNumber;
+    }
+  }
 
   // Mirror the model back onto the render state the UI reads.
   state.logMonitor.totalLines = tracker.lineCount;
   state.logMonitor.matches = tracker.matches;
   state.logMonitor.discarded = tracker.discarded;
   state.logMonitor.limitWarned = tracker.limitWarned;
+  logMonitorSyncHighlights();
 
   // Throttled UI update
   logMonitorScheduleRender();
@@ -4313,9 +7782,7 @@ function logMonitorScheduleRender() {
 
 // ── Track rail ────────────────────────────────────────────────────────
 //
-// Mirrors the extension's rail: nearby hits collapse into brackets spanning
-// their context window, each with a clickable dot that jumps the terminal to
-// the hit.
+// Markers use the terminal's rendered row geometry, not a whole-buffer scale.
 
 let trackRailRenderPending = false;
 
@@ -4331,18 +7798,21 @@ function scheduleTrackRailRender() {
 function renderTrackRail() {
   const railEl = els.trackRail;
   if (!railEl) { return; }
+  updateFooterMarkers();
   railEl.textContent = '';
-  const hide = () => { railEl.classList.add('hidden'); };
+  const hide = () => {
+    railEl.classList.add('hidden');
+    railEl.setAttribute('aria-hidden', 'true');
+  };
   const matches = state.logMonitor.matches;
-  if (!state.logMonitor.enabled || matches.length === 0) {
+  if (!state.logMonitor.markersVisible) {
     hide();
     return;
   }
 
-  const term = logMonitorActiveTerminal();
+  const term = activeTerminalForJump();
   const buffer = term?.buffer?.active;
-  const rowsEl = term?.element?.querySelector('.xterm-rows');
-  if (!buffer || !rowsEl) {
+  if (!buffer) {
     hide();
     return;
   }
@@ -4351,103 +7821,68 @@ function renderTrackRail() {
   // the box, so a hidden rail would always measure 0×0 and re-hide itself
   // forever. Every early return past this point hides it again.
   railEl.classList.remove('hidden');
+  railEl.setAttribute('aria-hidden', 'false');
 
   const railRect = railEl.getBoundingClientRect();
-  const rowsRect = rowsEl.getBoundingClientRect();
-  if (railRect.height <= 0 || rowsRect.height <= 0) {
+  if (railRect.height <= 0) {
     hide();
     return;
   }
-  const rowHeight = rowsRect.height / Math.max(1, term.rows || 1);
-  // The rail spans the host box while the rows are inset by the slot padding,
-  // so screen rows must be offset to stay aligned with the text.
-  const topOffset = rowsRect.top - railRect.top;
+  const rowsRect = term.element?.querySelector('.xterm-rows')?.getBoundingClientRect();
+  if (!rowsRect || rowsRect.height <= 0) { hide(); return; }
   const viewportY = Math.max(0, Number(buffer.viewportY || 0));
-  const viewportEnd = viewportY + Math.max(1, term.rows || 1) - 1;
-  const rowToY = (row) => topOffset + (row - viewportY + 0.5) * rowHeight;
+  const rowHeight = rowsRect.height / Math.max(1, term.rows);
+  const topOffset = rowsRect.top - railRect.top;
 
-  // Group visible hits whose context windows touch or overlap.
-  const groups = [];
-  const maxRendered = 200;
-  const startIndex = Math.max(0, matches.length - maxRendered);
-  for (let i = startIndex; i < matches.length; i += 1) {
-    const match = matches[i];
+  const appendMarker = (row, title, color, className, jump) => {
+    if (row < viewportY || row >= viewportY + term.rows) { return null; }
+    const block = document.createElement('button');
+    block.type = 'button';
+    block.className = className;
+    block.style.top = `${topOffset + (row - viewportY) * rowHeight}px`;
+    block.style.height = `${rowHeight}px`;
+    block.style.backgroundColor = color;
+    block.title = title;
+    block.setAttribute('aria-label', title);
+    block.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      jump();
+      scheduleTrackRailRender();
+    });
+    railEl.appendChild(block);
+    return block;
+  };
+
+  for (const match of matches) {
     const resolved = logMonitorResolvePosition(match.position);
     // Only hits living in the terminal being drawn can be placed on its rail;
     // rows from another buffer would land on unrelated text.
     if (resolved.term && resolved.term !== term) { continue; }
     const row = resolved.row;
-    if (row < 0) { continue; }
-    const windowStart = Math.max(0, row - state.logMonitor.contextWindow);
-    const windowEnd = row + state.logMonitor.contextWindow;
-    if (windowEnd < viewportY || windowStart > viewportEnd) { continue; }
-
-    const last = groups.length > 0 ? groups[groups.length - 1] : null;
-    if (last && windowStart <= last.end + 1) {
-      last.end = Math.max(last.end, windowEnd);
-      last.matches.push({ match, row });
-      if (match === state.logMonitor.activeEvent) { last.active = true; }
-    } else {
-      groups.push({
-        start: windowStart,
-        end: windowEnd,
-        matches: [{ match, row }],
-        active: match === state.logMonitor.activeEvent,
+    if (row < 0 || row >= viewportY + term.rows) { continue; }
+    let endRow = row;
+    while (buffer.getLine(endRow + 1)?.isWrapped) { endRow += 1; }
+    if (endRow < viewportY) { continue; }
+    const groups = logMonitorGroupsForMatch(match);
+    for (let visibleRow = Math.max(row, viewportY); visibleRow <= Math.min(endRow, viewportY + term.rows - 1); visibleRow += 1) {
+      groups.forEach((group, index) => {
+        const block = appendMarker(visibleRow, `L${row + 1} · ${group.name || group.text}\n${logMonitorPlainText(match.line)}`,
+          group.color || ProbexTracker.GROUP_COLORS[0],
+          'track-marker' + (match === state.logMonitor.activeEvent ? ' active' : ''), () => {
+            state.logMonitor.activeEvent = match;
+            jumpToTrackMatch(match);
+          });
+        if (block && groups.length > 1) {
+          block.style.width = `${100 / groups.length}%`;
+          block.style.right = `${index * 100 / groups.length}%`;
+        }
       });
     }
   }
-
-  if (groups.length === 0) {
-    hide();
-    return;
-  }
-
-  for (const group of groups) {
-    const bandStart = Math.max(group.start, viewportY);
-    const bandEnd = Math.min(group.end, viewportEnd);
-    const top = Math.max(0, rowToY(bandStart) - rowHeight / 2);
-    const bottom = Math.min(railEl.clientHeight, rowToY(bandEnd) + rowHeight / 2);
-    const target = group.active && state.logMonitor.activeEvent
-      ? group.matches.find((item) => item.match === state.logMonitor.activeEvent) || group.matches[0]
-      : group.matches[0];
-    const keywords = Array.from(new Set(group.matches.flatMap((item) => item.match.matchedKeywords || [])));
-    const title = `Jump to ${keywords.join(', ')} lines ${group.start + 1}-${group.end + 1}`
-      + ` (${group.matches.length} hit${group.matches.length === 1 ? '' : 's'}, +/-${state.logMonitor.contextWindow} context)`;
-
-    const bracket = document.createElement('div');
-    bracket.className = 'track-bracket' + (group.active ? ' active' : '');
-    bracket.style.top = `${top}px`;
-    bracket.style.height = `${Math.max(18, bottom - top)}px`;
-
-    // Curved right edge that joins the top/bottom arms into a bracket. Appended
-    // first so the hit lines and the dot layer on top of it.
-    const spine = document.createElement('span');
-    spine.className = 'track-bracket-line';
-    bracket.appendChild(spine);
-
-    const hitLines = group.matches.map((item) => {
-      const span = document.createElement('span');
-      span.className = 'track-hit-line';
-      span.style.top = `${Math.max(0, Math.min(bottom - top, rowToY(item.row) - top))}px`;
-      return span;
-    });
-    hitLines.forEach((span) => bracket.appendChild(span));
-
-    const dot = document.createElement('button');
-    dot.type = 'button';
-    dot.className = 'track-bracket-dot' + (group.active ? ' active' : '');
-    dot.style.top = `${Math.max(0, Math.min(bottom - top, rowToY(target.row) - top))}px`;
-    dot.title = title;
-    dot.setAttribute('aria-label', title);
-    dot.addEventListener('click', (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      state.logMonitor.activeEvent = target.match;
-      jumpToTrackMatch(target.match);
-      scheduleTrackRailRender();
-    });
-    bracket.appendChild(dot);
-    railEl.appendChild(bracket);
+  for (const { mark, row } of activeLineMarkEntries()) {
+    appendMarker(row, `L${row + 1} · Manual mark\n${mark.snippet}`, '#ffb020',
+      'track-marker is-manual', () => jumpToLineMark(mark));
   }
 }
 
@@ -4482,8 +7917,8 @@ function renderTrackHits() {
     const stale = row < 0 ? ' is-stale' : '';
     return `<div class="track-hit${stale}" data-hit-index="${matches.length - 1 - index}" title="${escapeHtml(context)}">
       <span class="track-hit-meta">${logMonitorLineLabel(match.position)} · ${escapeHtml(trackHitTime(match.timestamp))}</span>
-      <span class="track-hit-kw">${escapeHtml((match.matchedKeywords || []).join(', '))}</span>
-      <span class="track-hit-text">${escapeHtml(match.line.trim().slice(0, 120))}</span>
+      <span class="track-hit-kw">${logMonitorGroupLabels(match)}</span>
+      <span class="track-hit-text">${escapeHtml(logMonitorPlainText(match.line).trim())}</span>
     </div>`;
   }).join('');
 
@@ -4498,6 +7933,12 @@ function renderTrackHits() {
   });
 }
 
+function logMonitorGroupLabels(match) {
+  return logMonitorGroupsForMatch(match).map((group) => (
+    `<span class="log-monitor-group-label" style="--group-color:${/^#[0-9a-f]{6}$/i.test(group.color || '') ? group.color : '#ff4d4f'}">${escapeHtml(group.name || group.text)}</span>`
+  )).join(' ');
+}
+
 function jumpToTrackMatch(match) {
   // Scrolls the terminal that OWNS the hit, not whichever one is active now: a
   // hit captured before a drop or reconnect belongs to a different buffer, where
@@ -4507,9 +7948,17 @@ function jumpToTrackMatch(match) {
     appendTerminal(`[monitor] ${logMonitorLineLabel(match.position)} is no longer in the terminal buffer.`);
     return;
   }
-  try {
-    term.scrollToLine(row);
-  } catch (_) { /* ignore */ }
+  if (term !== activeTerminalForJump()) {
+    appendTerminal('[monitor] This match belongs to another terminal. Select its session first.');
+    return;
+  }
+  if (!scrollTerminalToRow(term, row)) {
+    appendTerminal('[monitor] Could not scroll to the matching line.');
+    return;
+  }
+  state.logMonitor.activeEvent = match;
+  flashLineJumpTarget(row + 1);
+  logMonitorSyncHighlights();
 }
 
 
@@ -4517,17 +7966,34 @@ function logMonitorRenderKeywords() {
   if (!els.logMonitorKeywordList) return;
   const keywords = state.logMonitor.keywords;
   if (!keywords.length) {
-    els.logMonitorKeywordList.innerHTML = '<div class="empty-note">No keywords. Add keywords above to start tracking.</div>';
+    els.logMonitorKeywordList.innerHTML = '<div class="empty-note">Add strings to start tracking. Each string gets its own color.</div>';
     return;
   }
   els.logMonitorKeywordList.innerHTML = keywords.map(kw => `
     <div class="log-monitor-kw-chip" title="${escapeHtml(kw.isRegex ? 'regex' : 'plain')}: ${escapeHtml(kw.text)}${kw.caseSensitive ? ' (case-sensitive)' : ''}">
+      <input class="log-monitor-group-color" type="color" value="${escapeHtml(kw.color || '#ff4d4f')}" data-group-id="${escapeHtml(kw.id)}" aria-label="Color for ${escapeHtml(kw.name || kw.text)}">
       <span class="log-monitor-kw-type">${kw.isRegex ? '.*' : 'ab'}</span>
-      <span class="log-monitor-kw-text">${escapeHtml(kw.text.length > 28 ? kw.text.slice(0, 28) + '…' : kw.text)}</span>
+      <span class="log-monitor-kw-text">${escapeHtml(kw.text)}</span>
       <span class="log-monitor-kw-hits">${kw.hits}</span>
       <button class="log-monitor-kw-remove" data-kw-id="${kw.id}" title="Remove keyword">${iconMarkup('trash')}</button>
     </div>
   `).join('');
+  els.logMonitorKeywordList.querySelectorAll('.log-monitor-group-color').forEach((input) => {
+    input.addEventListener('change', () => {
+      const group = state.logMonitor.keywords.find((item) => item.id === input.dataset.groupId);
+      if (!group || !/^#[0-9a-f]{6}$/i.test(input.value)) { return; }
+      if (state.logMonitor.keywords.some((other) => other !== group
+          && other.color?.toLowerCase() === input.value.toLowerCase())) {
+        input.value = group.color;
+        appendTerminal('[monitor] Each string needs a distinct color. Please choose another color.');
+        return;
+      }
+      group.color = input.value;
+      logMonitorSyncHighlights();
+      scheduleTrackRailRender();
+      void saveProfile();
+    });
+  });
 
   // Bind remove buttons
   els.logMonitorKeywordList.querySelectorAll('.log-monitor-kw-remove').forEach(btn => {
@@ -4536,6 +8002,12 @@ function logMonitorRenderKeywords() {
 }
 
 function logMonitorRenderStats() {
+  // Marker counts include retained monitor hits even if the sidebar is hidden.
+  updateAnalysisBadges();
+  updateFooterMarkers();
+  if (state.analysisDock.open && ['markers', 'monitor'].includes(state.activeConsoleTab)) {
+    scheduleConsoleRender();
+  }
   if (!els.logMonitorStats) return;
   const totalHits = state.logMonitor.keywords.reduce((sum, kw) => sum + kw.hits, 0);
 
@@ -4566,7 +8038,7 @@ function logMonitorRenderStats() {
 
 function logMonitorRenderLastMatch() {
   if (!els.logMonitorLastMatch) return;
-  if (state.logMonitor.lastMatchLine === null) {
+  if (!state.logMonitor.matches.length) {
     els.logMonitorLastMatch.classList.add('hidden');
     return;
   }
@@ -4575,7 +8047,7 @@ function logMonitorRenderLastMatch() {
   if (lastMatch) {
     els.logMonitorLastMatch.innerHTML = `
       <span class="log-monitor-last-label">Last:</span>
-      <span class="log-monitor-last-kw">${escapeHtml((lastMatch.matchedKeywords || []).join(', '))}</span>
+      <span class="log-monitor-last-kw">${logMonitorGroupLabels(lastMatch)}</span>
       <span class="log-monitor-last-ln">@${logMonitorLineLabel(lastMatch.position)}</span>
       <span class="log-monitor-last-text">${escapeHtml(lastMatch.line.length > 60 ? lastMatch.line.slice(0, 60) + '…' : lastMatch.line)}</span>
     `;
@@ -4714,6 +8186,7 @@ async function logMonitorHandleObserveFile(file) {
 
     if (payload.watchItems && payload.watchItems.length) {
       // Clear existing keywords and add from observe config
+      logMonitorReset();
       state.logMonitor.keywords = [];
       for (const item of payload.watchItems) {
         const id = `kw_${++logMonitorKeywordIdCounter}`;
@@ -4726,6 +8199,9 @@ async function logMonitorHandleObserveFile(file) {
           lastMatch: null,
         });
       }
+      state.logMonitor.keywords = ProbexTracker.normalizeGroups(state.logMonitor.keywords)
+        .map((group) => ({ ...group, hits: 0, lastMatch: null }));
+      void saveProfile();
       logMonitorRenderKeywords();
       logMonitorRenderStats();
       appendTerminal(`[monitor] Loaded ${payload.watchItems.length} watch patterns from observe config.`);
@@ -4740,6 +8216,437 @@ async function logMonitorHandleObserveFile(file) {
   }
 }
 
+// ══════════════════════════════════════════════════════════════════════
+// Auto Reply — answer a matched prompt on the active stream
+// ══════════════════════════════════════════════════════════════════════
+//
+// Two things shape this code. A prompt such as `login:` or `Password:` is
+// written with no trailing newline, so matching cannot wait for a complete
+// line: the unfinished tail is matched too, with `fired` keeping a rule from
+// firing again as that line grows. And a response is routinely a password, so
+// it is never written to the terminal transcript (which can be exported and
+// shared) -- only the rule that sent it and its byte count are logged.
+
+// Decodes the field's escapes. `\n` is the documented spelling of Enter, and a
+// terminal line discipline wants CR, so both `\n` and `\r` become one CR.
+function autoReplyDecodeResponse(value) {
+  const text = String(value == null ? '' : value);
+  return text.replace(/\\([nrt\\])/g, (match, ch) => {
+    if (ch === 'n' || ch === 'r') { return '\r'; }
+    if (ch === 't') { return '\t'; }
+    return '\\';
+  });
+}
+
+function autoReplyHasUsableRules() {
+  return state.autoReply.rules.some((rule) => (
+    rule.enabled !== false
+    && String(rule.pattern || '').trim().length > 0
+    && autoReplyDecodeResponse(rule.response).length > 0
+  ));
+}
+
+function autoReplyWantsFeed() {
+  return state.autoReply.enabled && autoReplyHasUsableRules();
+}
+
+function autoReplyRuleMatches(rule, line) {
+  const pattern = String(rule.pattern || '');
+  if (!pattern || !line) { return false; }
+  if (rule.isRegex) {
+    try {
+      return new RegExp(pattern, rule.caseSensitive ? '' : 'i').test(line);
+    } catch (_) {
+      // A malformed expression is a broken rule, not a substring: sending on a
+      // pattern nobody meant is worse than not sending.
+      return false;
+    }
+  }
+  return rule.caseSensitive
+    ? line.indexOf(pattern) !== -1
+    : line.toLowerCase().indexOf(pattern.toLowerCase()) !== -1;
+}
+
+// The device echoes what is typed to it. Without this, a rule whose pattern
+// also occurs in its own response ("root" -> "root\n") would answer its echo,
+// which answers the next echo, and so on. Only recent responses count, and
+// only a line that contains the response text.
+function autoReplyIsEcho(line) {
+  const now = Date.now();
+  const text = String(line || '');
+  let echo = false;
+  for (const [sent, at] of state.autoReply.echoes) {
+    if (now - at > AUTO_REPLY_ECHO_WINDOW_MS) {
+      state.autoReply.echoes.delete(sent);
+      continue;
+    }
+    if (sent && text.indexOf(sent) !== -1) { echo = true; }
+  }
+  return echo;
+}
+
+function autoReplyRememberEcho(response) {
+  const key = response.replace(/[\r\n]+/g, ' ').trim();
+  if (!key) { return; }
+  state.autoReply.echoes.set(key, Date.now());
+}
+
+function autoReplyCancelTimers() {
+  for (const timer of state.autoReply.timers) {
+    clearTimeout(timer);
+  }
+  state.autoReply.timers.clear();
+}
+
+function autoReplyResetLine() {
+  state.autoReply.line = '';
+  state.autoReply.fired = new Set();
+}
+
+function autoReplyResetStream(sessionId = '') {
+  autoReplyCancelTimers();
+  autoReplyResetLine();
+  state.autoReply.echoes.clear();
+  state.autoReply.feedSession = sessionId;
+}
+
+// Feeds raw device text through the line assembler, then matches rules against
+// each complete line and against the unfinished tail. The tail is what a
+// prompt looks like: the device prints `Password: ` and waits.
+function autoReplyFeedRaw(rawText) {
+  if (!autoReplyWantsFeed()) { return; }
+  const sessionId = state.sessionId || '';
+  if (state.autoReply.feedSession !== sessionId) {
+    // A new stream: a half-line carried from the previous session would be
+    // matched against text that never continued it.
+    autoReplyResetStream(sessionId);
+  }
+  if (!sessionId) { return; }
+  const text = String(rawText || '');
+  if (!text) { return; }
+
+  const parts = (state.autoReply.line + text).split(/\r\n|\r|\n/);
+  const tail = parts.pop() ?? '';
+  // `fired` belongs to the logical line currently being assembled. The first
+  // completed piece finishes that line and keeps the set; each later piece
+  // starts a fresh one.
+  let fired = state.autoReply.fired;
+  for (const line of parts) {
+    autoReplyConsiderLine(line, fired);
+    fired = new Set();
+  }
+  state.autoReply.fired = fired;
+  state.autoReply.line = tail;
+  if (tail !== '') { autoReplyConsiderLine(tail, fired); }
+}
+
+// Scans one line, top rule first. One response per line: two rules answering
+// the same prompt would interleave their keystrokes at the device.
+function autoReplyConsiderLine(line, fired) {
+  if (!line) { return; }
+  if (autoReplyIsEcho(line)) { return; }
+  for (const rule of state.autoReply.rules) {
+    if (rule.enabled === false) { continue; }
+    if (!String(rule.pattern || '').trim()) { continue; }
+    if (fired.has(rule.id)) { continue; }
+    if (!autoReplyRuleMatches(rule, line)) { continue; }
+    const response = autoReplyDecodeResponse(rule.response);
+    if (!response) { continue; }
+    fired.add(rule.id);
+    autoReplyDispatch(rule, response);
+    return;
+  }
+}
+
+function autoReplyDispatch(rule, response) {
+  const sessionId = state.sessionId || '';
+  const delay = autoReplyClampDelay(rule.delayMs);
+  if (delay <= 0) {
+    void autoReplySend(rule, response, sessionId);
+    return;
+  }
+  const timer = setTimeout(() => {
+    if (!state.autoReply.timers.has(timer)) { return; }
+    state.autoReply.timers.delete(timer);
+    // The switch may have been turned off, or the user moved to another
+    // session, while this rule was waiting: either way the reply no longer
+    // belongs to the stream that matched it.
+    if (!state.autoReply.enabled) { return; }
+    if ((state.sessionId || '') !== sessionId) { return; }
+    void autoReplySend(rule, response, sessionId);
+  }, delay);
+  state.autoReply.timers.add(timer);
+}
+
+async function autoReplySend(rule, response, sessionId) {
+  if (!response) { return; }
+  rule.sends = (rule.sends || 0) + 1;
+  state.autoReply.sent += 1;
+  state.autoReply.lastFire = {
+    pattern: rule.pattern,
+    at: Date.now(),
+    bytes: response.length,
+  };
+  autoReplyRememberEcho(response);
+  autoReplyRenderRules();
+  autoReplyRenderStats();
+  autoReplyRenderLast();
+  // The response itself is deliberately absent from this line.
+  appendTerminal(`[auto-reply] Matched "${rule.pattern}" — sent ${response.length} byte(s).`);
+  await sendRawData(response, sessionId);
+}
+
+function autoReplySetEnabled(enabled, { persist = true } = {}) {
+  const next = Boolean(enabled);
+  if (state.autoReply.enabled === next) {
+    autoReplyRenderStats();
+    return;
+  }
+  state.autoReply.enabled = next;
+  autoReplyResetStream(state.sessionId || '');
+  autoReplyRenderStats();
+  appendTerminal(next ? '[auto-reply] Enabled globally.' : '[auto-reply] Disabled.');
+  if (persist) { void saveProfile(); }
+}
+
+function autoReplyToggle() {
+  autoReplySetEnabled(!state.autoReply.enabled);
+}
+
+function autoReplyStopForSession(reason) {
+  autoReplyResetStream();
+  autoReplyRenderStats();
+  if (state.autoReply.enabled) {
+    appendTerminal(`[auto-reply] Stream stopped: ${reason}. Global setting remains enabled.`);
+  }
+}
+
+function autoReplyOpenSettings() {
+  openSettingsModal();
+  if (els.settingsSearchInput) { els.settingsSearchInput.value = ''; }
+  filterSettingsSections('');
+  setSettingsSection('terminal');
+  const body = document.getElementById('settings-group-auto-reply');
+  const group = body?.closest('.settings-group');
+  group?.classList.remove('is-collapsed');
+  group?.querySelector('.settings-group-head')?.setAttribute('aria-expanded', 'true');
+  body?.scrollIntoView?.({ block: 'nearest' });
+  els.autoReplyPatternInput?.focus?.();
+}
+
+function autoReplyResetEditor() {
+  state.autoReply.editingRuleId = '';
+  if (els.autoReplyPatternInput) { els.autoReplyPatternInput.value = ''; }
+  if (els.autoReplyResponseInput) { els.autoReplyResponseInput.value = ''; }
+  if (els.autoReplyPressEnter) { els.autoReplyPressEnter.checked = true; }
+  if (els.autoReplyIsRegex) { els.autoReplyIsRegex.checked = false; }
+  if (els.autoReplyCaseSensitive) { els.autoReplyCaseSensitive.checked = false; }
+  if (els.autoReplyDelayInput) { els.autoReplyDelayInput.value = '0'; }
+  if (els.autoReplyAddBtn) { els.autoReplyAddBtn.textContent = '+ Add Rule'; }
+  els.autoReplyCancelEdit?.classList.add('hidden');
+  els.autoReplyEditorError?.classList.add('hidden');
+}
+
+function autoReplyEditRule(id) {
+  const rule = state.autoReply.rules.find((item) => item.id === id);
+  if (!rule) { return; }
+  autoReplyOpenSettings();
+  autoReplyResetEditor();
+  state.autoReply.editingRuleId = id;
+  let response = rule.response;
+  const pressEnter = autoReplyDecodeResponse(response).endsWith('\r');
+  if (pressEnter) {
+    response = /\\[nr]$/.test(response) ? response.slice(0, -2) : response.slice(0, -1);
+  }
+  if (els.autoReplyPatternInput) { els.autoReplyPatternInput.value = rule.pattern; }
+  if (els.autoReplyResponseInput) { els.autoReplyResponseInput.value = response; }
+  if (els.autoReplyPressEnter) { els.autoReplyPressEnter.checked = pressEnter; }
+  if (els.autoReplyIsRegex) { els.autoReplyIsRegex.checked = rule.isRegex; }
+  if (els.autoReplyCaseSensitive) { els.autoReplyCaseSensitive.checked = rule.caseSensitive; }
+  if (els.autoReplyDelayInput) { els.autoReplyDelayInput.value = String(rule.delayMs); }
+  if (els.autoReplyAddBtn) { els.autoReplyAddBtn.textContent = 'Save Rule'; }
+  els.autoReplyCancelEdit?.classList.remove('hidden');
+}
+
+function autoReplyEditorError(message) {
+  if (els.autoReplyEditorError) {
+    els.autoReplyEditorError.textContent = message;
+    els.autoReplyEditorError.classList.remove('hidden');
+  }
+  appendTerminal(`[auto-reply] ${message}`);
+}
+
+function autoReplyAddRule() {
+  const pattern = String(els.autoReplyPatternInput?.value || '').trim();
+  let response = String(els.autoReplyResponseInput?.value || '');
+  if (els.autoReplyPressEnter?.checked === true && !autoReplyDecodeResponse(response).endsWith('\r')) {
+    response += '\\n';
+  }
+  if (!pattern) {
+    autoReplyEditorError('A rule needs a pattern.');
+    return;
+  }
+  if (!autoReplyDecodeResponse(response)) {
+    autoReplyEditorError('An empty response needs Press Enter enabled, or text to send.');
+    return;
+  }
+  const isRegex = els.autoReplyIsRegex?.checked === true;
+  if (isRegex) {
+    try {
+      new RegExp(pattern);
+    } catch (error) {
+      autoReplyEditorError(`Invalid regex: ${error.message}`);
+      return;
+    }
+  }
+  const existing = state.autoReply.rules.find((rule) => rule.id === state.autoReply.editingRuleId);
+  if (!existing && state.autoReply.rules.length >= AUTO_REPLY_MAX_RULES) {
+    autoReplyEditorError(`Rule limit reached (${AUTO_REPLY_MAX_RULES}).`);
+    return;
+  }
+  const definition = {
+    pattern,
+    response,
+    isRegex,
+    caseSensitive: els.autoReplyCaseSensitive?.checked === true,
+    delayMs: autoReplyClampDelay(els.autoReplyDelayInput?.value),
+  };
+  if (existing) {
+    Object.assign(existing, definition);
+  } else {
+    state.autoReply.rules.push(autoReplySeedRule(definition));
+  }
+  autoReplyResetStream(state.sessionId || '');
+  autoReplyResetEditor();
+  autoReplyRenderRules();
+  autoReplyRenderStats();
+  void saveProfile();
+}
+
+function autoReplyRemoveRule(id) {
+  const before = state.autoReply.rules.length;
+  state.autoReply.rules = state.autoReply.rules.filter((rule) => rule.id !== id);
+  if (state.autoReply.rules.length === before) { return; }
+  autoReplyResetStream(state.sessionId || '');
+  if (state.autoReply.editingRuleId === id) { autoReplyResetEditor(); }
+  autoReplyRenderRules();
+  autoReplyRenderStats();
+  void saveProfile();
+}
+
+function autoReplySetRuleEnabled(id, enabled) {
+  const rule = state.autoReply.rules.find((item) => item.id === id);
+  if (!rule) { return; }
+  rule.enabled = Boolean(enabled);
+  autoReplyResetStream(state.sessionId || '');
+  autoReplyRenderRules();
+  autoReplyRenderStats();
+  void saveProfile();
+}
+
+function autoReplyClearAll() {
+  if (!state.autoReply.rules.length) { return; }
+  autoReplyResetStream(state.sessionId || '');
+  autoReplyResetEditor();
+  state.autoReply.rules = [];
+  state.autoReply.sent = 0;
+  state.autoReply.lastFire = null;
+  state.autoReply.echoes.clear();
+  autoReplyRenderRules();
+  autoReplyRenderStats();
+  autoReplyRenderLast();
+  void saveProfile();
+}
+
+function autoReplyLoadDefaults() {
+  autoReplyResetStream(state.sessionId || '');
+  autoReplyResetEditor();
+  state.autoReply.rules = AUTO_REPLY_DEFAULT_RULES.map(autoReplySeedRule);
+  autoReplyRenderRules();
+  autoReplyRenderStats();
+  void saveProfile();
+  appendTerminal(`[auto-reply] Loaded ${state.autoReply.rules.length} default rules.`);
+}
+
+function autoReplyEscapedResponse(rule) {
+  const response = autoReplyDecodeResponse(rule.response);
+  if (!response) { return '(not set)'; }
+  return response
+    .replace(/\r/g, '\\n')
+    .replace(/\t/g, '\\t');
+}
+
+function autoReplyRenderRules() {
+  const rules = state.autoReply.rules;
+  const markup = rules.length ? rules.map((rule) => {
+    const response = autoReplyEscapedResponse(rule);
+    const meta = [rule.delayMs > 0 ? `${rule.delayMs}ms` : '', `${rule.sends || 0}`]
+      .filter(Boolean).join(' · ');
+    return `<div class="auto-reply-rule${rule.enabled === false ? ' is-off' : ''}" data-rule-id="${escapeHtml(rule.id)}">
+      <input type="checkbox" class="auto-reply-rule-toggle" data-rule-id="${escapeHtml(rule.id)}"${rule.enabled === false ? '' : ' checked'} title="Enable this rule">
+      <span class="auto-reply-rule-type" title="${rule.isRegex ? 'regex' : 'plain'}${rule.caseSensitive ? ', case-sensitive' : ''}">${rule.isRegex ? '.*' : 'ab'}</span>
+      <span class="auto-reply-rule-pattern" title="${escapeHtml(rule.pattern)}">${escapeHtml(rule.pattern)}</span>
+      <span class="auto-reply-rule-arrow">→</span>
+      <span class="auto-reply-rule-response" title="Response: ${escapeHtml(response)}">${escapeHtml(response)}</span>
+      <span class="auto-reply-rule-meta">${escapeHtml(meta)}</span>
+      <button class="auto-reply-rule-edit action-btn action-small" data-rule-id="${escapeHtml(rule.id)}" type="button" title="Edit rule">Edit</button>
+      <button class="auto-reply-rule-remove" data-rule-id="${escapeHtml(rule.id)}" title="Remove rule">${iconMarkup('trash')}</button>
+    </div>`;
+  }).join('') : '<div class="empty-note">No rules. Configure prompt responses in Settings.</div>';
+
+  for (const list of [els.autoReplyRuleList, els.autoReplySidebarRules]) {
+    if (!list) { continue; }
+    list.innerHTML = markup;
+    list.querySelectorAll('.auto-reply-rule-toggle').forEach((input) => {
+      input.addEventListener('change', () => autoReplySetRuleEnabled(input.dataset.ruleId, input.checked));
+    });
+    list.querySelectorAll('.auto-reply-rule-edit').forEach((button) => {
+      button.addEventListener('click', () => autoReplyEditRule(button.dataset.ruleId));
+    });
+    list.querySelectorAll('.auto-reply-rule-remove').forEach((button) => {
+      button.addEventListener('click', () => autoReplyRemoveRule(button.dataset.ruleId));
+    });
+  }
+}
+
+function autoReplyRenderStats() {
+  const waiting = state.autoReply.enabled && !autoReplyHasUsableRules();
+  const status = state.autoReply.enabled ? (waiting ? 'On - waiting for rules' : 'On') : 'Off';
+  if (els.autoReplyStatus) {
+    els.autoReplyStatus.textContent = status;
+    els.autoReplyStatus.classList.toggle('auto-reply-status-active', state.autoReply.enabled);
+    els.autoReplyStatus.classList.toggle('auto-reply-status-idle', !state.autoReply.enabled);
+  }
+  if (els.autoReplySentCount) {
+    els.autoReplySentCount.textContent = String(state.autoReply.sent);
+  }
+  if (els.autoReplyEnabled) {
+    els.autoReplyEnabled.checked = state.autoReply.enabled;
+  }
+  if (els.settingAutoReplyEnabled) {
+    els.settingAutoReplyEnabled.checked = state.autoReply.enabled;
+  }
+  if (els.settingAutoReplyStatus) {
+    els.settingAutoReplyStatus.textContent = status;
+  }
+}
+
+function autoReplyRenderLast() {
+  if (!els.autoReplyLast) { return; }
+  const last = state.autoReply.lastFire;
+  if (!last) {
+    els.autoReplyLast.classList.add('hidden');
+    return;
+  }
+  els.autoReplyLast.classList.remove('hidden');
+  const time = new Date(last.at).toLocaleTimeString([], { hour12: false });
+  els.autoReplyLast.innerHTML = `
+    <span class="auto-reply-last-label">Last:</span>
+    <span class="auto-reply-last-pattern">${escapeHtml(last.pattern)}</span>
+    <span class="auto-reply-last-time">${escapeHtml(time)} · ${last.bytes} B</span>
+  `;
+}
+
 async function loadProfile() {
   try {
     state.profile = await requestJson('/api/profile');
@@ -4749,17 +8656,18 @@ async function loadProfile() {
     applyExportProfile(state.profile.exports || {});
     applyAppSettings(state.profile.settings || {});
     applyEditorPrefs(state.profile.editor || {});
+    void (async () => {
+      await refreshLocalModelStatus();
+      await loadAiTools({ force: true, honorDefault: true });
+    })();
     qcMigrateProfile();
     renderQuickCommands();
-    setSettingsSaveStatus('success', `Profile loaded at ${formatTimeLabel(new Date())}`);
   } catch (error) {
     appendTerminal(`[app] load profile failed: ${error.message}`);
-    setSettingsSaveStatus('danger', `Profile load failed: ${error.message}`);
   }
 }
 
 async function saveProfile() {
-  setSettingsSaveStatus('warning', 'Saving profile…');
   state.profile = {
     serial: readSerialProfile(),
     exports: readExportProfile(),
@@ -4769,35 +8677,8 @@ async function saveProfile() {
   };
   try {
     state.profile = await requestJson('/api/profile', { method: 'POST', body: state.profile });
-    
-    setSettingsSaveStatus('success', `Saved at ${formatTimeLabel(new Date())}`);
   } catch (error) {
     appendTerminal(`[app] save profile failed: ${error.message}`);
-    setSettingsSaveStatus('danger', `Save failed: ${error.message}`);
-  }
-}
-
-function setSettingsSaveStatus(tone, text) {
-  if (!els.settingsSaveStatus) {
-    return;
-  }
-  els.settingsSaveStatus.textContent = `${text} · ${UI_BUILD_ID}`;
-  els.settingsSaveStatus.classList.remove('success', 'warning', 'danger');
-  if (tone === 'success' || tone === 'warning' || tone === 'danger') {
-    els.settingsSaveStatus.classList.add(tone);
-  }
-}
-
-function formatTimeLabel(value) {
-  try {
-    return value.toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    });
-  } catch {
-    return value.toISOString();
   }
 }
 
@@ -4815,7 +8696,7 @@ function applySerialProfile(serial) {
   state.serialConfig.autoReconnect = serial.autoReconnect !== false;
   state.serialConfig.reconnectDelayMs = serial.reconnectDelayMs || 2200;
   state.serialConfig.reconnectMaxAttempts = serial.reconnectMaxAttempts || 5;
-  
+
   renderRecentPorts();
 }
 
@@ -4823,7 +8704,43 @@ function applyExportProfile(exportsProfile) {
   setValue(els.exportDirInput, String(exportsProfile?.logDir || ''));
 }
 
+function normalizeAppTheme(value) {
+  return window.probexTheme.normalize(value);
+}
+
+function appTerminalNotice(text, { connected = false } = {}) {
+  const theme = normalizeAppTheme(state.profile?.settings?.theme);
+  // Use truecolor only for app prose; remapping ANSI green/cyan would also
+  // recolor device output and custom highlights.
+  const sgr = theme === 'default'
+    ? (connected ? '32' : '36')
+    : `38;2;${APP_THEME_COLORS[theme].split(', ').join(';')}`;
+  return `\x1b[${sgr}m${text}\x1b[0m`;
+}
+
+function appTerminalTheme() {
+  const theme = normalizeAppTheme(state.profile?.settings?.theme);
+  if (theme === 'default') return { ...XTERM_THEME };
+  const rgb = APP_THEME_COLORS[theme];
+  // ANSI colours retain their diagnostic meaning; only UI chrome follows the theme.
+  return { ...XTERM_THEME, cursor: `rgb(${rgb})`, selectionBackground: `rgba(${rgb}, 0.25)` };
+}
+
+function setAppTheme(value, { persist = true } = {}) {
+  const theme = window.probexTheme.apply(value);
+  state.profile.settings.theme = theme;
+  els.settingThemeChoices?.querySelectorAll('input[name="app-theme"]').forEach((input) => {
+    input.checked = input.value === theme;
+  });
+  if (xterm) xterm.options.theme = appTerminalTheme();
+  for (const entry of terminalMap.values()) {
+    if (entry?.xterm) entry.xterm.options.theme = appTerminalTheme();
+  }
+  if (persist) void saveProfile();
+}
+
 function applyAppSettings(settingsProfile) {
+  setAppTheme(settingsProfile?.theme, { persist: false });
   const autoOpenAt = settingsProfile?.autoOpenAtPanel !== false;
   const atPanelVisible = settingsProfile?.atPanelVisible === true;
   setAtPanelVisible(atPanelVisible);
@@ -4831,17 +8748,42 @@ function applyAppSettings(settingsProfile) {
     els.settingAutoOpenAtPanel.checked = autoOpenAt;
   }
   const scrollback = clampScrollback(settingsProfile?.scrollback);
-  if (els.settingScrollback) { els.settingScrollback.value = String(scrollback); }
+  updateScrollbackControl(scrollback);
   applyScrollbackToTerminals(scrollback);
   // Font size owns its own applier: it has to refit every terminal, which the
   // scrollback path deliberately does not. `persist: false` because this profile
   // came from the server and echoing it back would be a write per boot.
   setTerminalFontSize(settingsProfile?.fontSize, { persist: false });
+  // The dock's own two settings. Height first so the open/close below lays out
+  // at the remembered size, and `persist: false` for the same reason as the
+  // font: this profile is the server's copy, not a change of the user's.
+  setAnalysisDockHeight(clampAnalysisDockHeight(settingsProfile?.analysisPanelHeight), { persist: false });
+  setAnalysisDockOpen(settingsProfile?.analysisPanelOpen === true, { persist: false });
+  setTerminalMarkersVisible(settingsProfile?.terminalMarkersVisible !== false);
   const trackWindow = clampTrackWindowSize(settingsProfile?.trackWindowSize);
   if (els.settingTrackWindow) { els.settingTrackWindow.value = String(trackWindow); }
   if (els.logMonitorContextWindow) { els.logMonitorContextWindow.value = String(trackWindow); }
   state.logMonitor.contextWindow = trackWindow;
   if (els.settingTrackReportDir) { els.settingTrackReportDir.value = String(settingsProfile?.trackReportDir || ''); }
+  const dragStageMb = clampExplorerDragStageMb(settingsProfile?.explorerDragStageMb);
+  if (els.settingExplorerDragStageMb) { els.settingExplorerDragStageMb.value = String(dragStageMb); }
+  if (els.settingLocalModelEndpoint) {
+    els.settingLocalModelEndpoint.value = String(settingsProfile?.localModelBaseUrl || 'http://127.0.0.1:11434');
+  }
+  if (els.settingLocalModelName) {
+    const modelName = String(settingsProfile?.localModelName || '');
+    els.settingLocalModelName.innerHTML = '<option value="">No local models detected</option>';
+    if (modelName) {
+      const option = document.createElement('option');
+      option.value = modelName;
+      option.textContent = modelName;
+      els.settingLocalModelName.appendChild(option);
+      els.settingLocalModelName.value = modelName;
+    }
+  }
+  if (els.settingLocalModelDefault) {
+    els.settingLocalModelDefault.checked = settingsProfile?.useOllamaByDefault === true;
+  }
   // The sidebar is a menu of headers on every load, including a config import
   // that reaches applyAppSettings a second time. updateMasterCollapseButton()
   // used to ride along inside applySidebarCollapseState, so it has to be called
@@ -4849,25 +8791,35 @@ function applyAppSettings(settingsProfile) {
   setBlockExpanded('');
   updateMasterCollapseButton();
   setHighlightCardCollapsed(settingsProfile?.highlightRulesCollapsed !== false);
-  // Load highlight rules from profile (override embedded defaults)
-  if (Array.isArray(settingsProfile?.highlightRules) && settingsProfile.highlightRules.length > 0) {
-    state.rawHighlightRules = settingsProfile.highlightRules;
-    loadHighlightRules(settingsProfile.highlightRules);
-  }
-  // If no profile rules, keep the DEFAULT_HIGHLIGHT_RULES already loaded in boot()
+  state.sessionOrder = Array.isArray(settingsProfile?.sessionOrder)
+    ? settingsProfile.sessionOrder.map(String).filter(Boolean) : [];
+  // Missing rules use defaults; an explicit empty list disables custom highlights.
+  state.rawHighlightRules = (Array.isArray(settingsProfile?.highlightRules)
+    ? settingsProfile.highlightRules : DEFAULT_HIGHLIGHT_RULES).map(rule => ({ ...rule }));
+  loadHighlightRules(state.rawHighlightRules);
   // Restore log monitor keywords from profile
-  if (Array.isArray(settingsProfile?.logMonitorKeywords) && settingsProfile.logMonitorKeywords.length > 0) {
-    state.logMonitor.keywords = settingsProfile.logMonitorKeywords.map(kw => ({
-      id: `kw_${++logMonitorKeywordIdCounter}`,
-      text: String(kw.text || ''),
-      isRegex: Boolean(kw.isRegex),
-      caseSensitive: Boolean(kw.caseSensitive),
-      hits: 0,
-      lastMatch: null,
-    }));
+  if (Array.isArray(settingsProfile?.logMonitorKeywords)) {
+    const groups = ProbexTracker.normalizeStrings(settingsProfile.logMonitorKeywords);
+    if (JSON.stringify(groups) !== JSON.stringify(ProbexTracker.normalizeGroups(state.logMonitor.keywords))) {
+      logMonitorReset();
+    }
+    state.logMonitor.keywords = groups.map((group) => {
+      const previous = state.logMonitor.keywords.find((item) => item.id === group.id);
+      return { ...group, hits: previous?.hits || 0, lastMatch: previous?.lastMatch ?? null };
+    });
+    if (!groups.length) { logMonitorStop({ silent: true }); }
     logMonitorRenderKeywords();
     logMonitorRenderStats();
+    logMonitorSyncHighlights();
   }
+  autoReplyResetStream(state.sessionId || '');
+  autoReplyResetEditor();
+  if (Array.isArray(settingsProfile?.autoReplyRules)) {
+    state.autoReply.rules = settingsProfile.autoReplyRules.map(autoReplySeedRule);
+  }
+  autoReplySetEnabled(settingsProfile?.autoReplyEnabled === true, { persist: false });
+  autoReplyRenderRules();
+  autoReplyRenderStats();
 }
 
 function readSerialProfile() {
@@ -4888,6 +8840,7 @@ function readExportProfile() {
 
 function readAppSettings() {
   return {
+    theme: normalizeAppTheme(state.profile.settings?.theme),
     autoOpenAtPanel: Boolean(els.settingAutoOpenAtPanel?.checked ?? true),
     atPanelVisible: Boolean(state.atPanelVisible),
     scrollback: clampScrollback(els.settingScrollback?.value ?? state.profile.settings?.scrollback),
@@ -4900,17 +8853,48 @@ function readAppSettings() {
     trackReportDir: String(
       els.settingTrackReportDir?.value ?? state.profile.settings?.trackReportDir ?? ''
     ).trim(),
+    explorerDragStageMb: clampExplorerDragStageMb(
+      els.settingExplorerDragStageMb?.value ?? state.profile.settings?.explorerDragStageMb
+    ),
+    localModelBaseUrl: String(
+      els.settingLocalModelEndpoint?.value ?? state.profile.settings?.localModelBaseUrl ?? 'http://127.0.0.1:11434'
+    ).trim(),
+    localModelName: String(
+      els.settingLocalModelName?.value ?? state.profile.settings?.localModelName ?? ''
+    ).trim(),
+    useOllamaByDefault: Boolean(els.settingLocalModelDefault?.checked ?? state.profile.settings?.useOllamaByDefault),
+    // The Analysis dock remembers whether it was open and how tall. Both are
+    // read from state, not from the DOM: the height lives in a grid track and
+    // the open flag in the `hidden` attribute, and neither is an input value.
+    analysisPanelOpen: Boolean(state.analysisDock.open),
+    analysisPanelHeight: clampAnalysisDockHeight(state.analysisDock.height),
+    terminalMarkersVisible: state.logMonitor.markersVisible,
     // sidebarCollapsedBlocks is deliberately absent: the sidebar accordion does
     // not persist which block is open, so boot is always the menu. The server
     // still sanitizes a legacy key back to [] for profiles that carry one.
     // Load-bearing: saveProfile() replaces state.profile.settings wholesale with
     // this object, so a key missing here is erased from the profile on save.
     highlightRulesCollapsed: Boolean(state.highlightRulesCollapsed),
-    highlightRules: readHighlightRulesFromEditor(),
+    sessionOrder: Array.isArray(state.sessionOrder) ? state.sessionOrder.slice() : [],
+    // The editor is rendered lazily and can be empty or stale after an import.
+    highlightRules: state.rawHighlightRules.filter(rule => rule.text.trim()).map(rule => ({ ...rule })),
     logMonitorKeywords: state.logMonitor.keywords.map(kw => ({
+      id: kw.id,
+      name: kw.name || kw.text,
+      patterns: kw.patterns || [kw.text],
+      color: kw.color,
       text: kw.text,
       isRegex: kw.isRegex,
       caseSensitive: kw.caseSensitive,
+    })),
+    autoReplyEnabled: state.autoReply.enabled,
+    autoReplyRules: state.autoReply.rules.map(rule => ({
+      pattern: rule.pattern,
+      response: rule.response,
+      isRegex: rule.isRegex === true,
+      caseSensitive: rule.caseSensitive === true,
+      delayMs: autoReplyClampDelay(rule.delayMs),
+      enabled: rule.enabled !== false,
     })),
   };
 }
@@ -5180,8 +9164,8 @@ function readHighlightRulesFromEditor() {
       if (bg) { rule.background = bg; }
     }
     if (boldCb?.checked) { rule.bold = true; }
-    if (caseCb?.checked) { rule.caseSensitive = true; }
-    if (wordCb?.checked) { rule.wholeWord = true; }
+    rule.caseSensitive = Boolean(caseCb?.checked);
+    rule.wholeWord = Boolean(wordCb?.checked);
     rules.push(rule);
   });
   state.rawHighlightRules = rules;
@@ -6088,23 +10072,12 @@ async function copyTerminalLog() {
 }
 
 async function exportVisibleConsole() {
-  const context = getEffectiveTerminalContext();
-  const payload = state.activeConsoleTab === 'device'
-    ? state.deviceText
-    : state.activeConsoleTab === 'ai'
-      ? state.aiTraceText
-      : context.text;
-  const tab = state.activeConsoleTab || 'output';
-  const rangeList = tab === 'output' ? context.ranges : [];
-  const exportText = tab === 'output' && Array.isArray(rangeList) && rangeList.length > 0
-    ? buildLineNumberedRangeText(rangeList)
-    : String(payload || '');
-  const exportedContent = buildConsoleExportContent(exportText, {
-    tab,
-    ranges: rangeList,
-  });
+  const isEvents = state.activeConsoleTab === 'output';
+  const tab = isEvents ? 'events' : 'ai';
+  const exportText = isEvents ? formatAppEvents(filteredAppEvents()) : state.aiTraceText;
+  const exportedContent = buildConsoleExportContent(exportText, { tab });
   const serialName = resolveSerialNameForExport();
-  const fileName = `${sanitizeFileToken(serialName)}-${timeStampForFileCompact()}.log`;
+  const fileName = `probex-${tab}-${timeStampForFileCompact()}.log`;
   const outputDir = String(els.exportDirInput?.value || '').trim();
   try {
     const saved = await requestJson('/api/export/log', {
@@ -6116,16 +10089,11 @@ async function exportVisibleConsole() {
         serialPort: serialName,
       },
     });
-    if (tab === 'output' && Array.isArray(context.ranges) && context.ranges.length > 0) {
-      appendTerminal(`[app] exported ${tab} log (${context.ranges.length} range(s)) -> ${saved.outputPath}`);
-    } else {
-      appendTerminal(`[app] exported ${tab} log -> ${saved.outputPath}`);
-    }
+    appendTerminal(`[app] exported ${tab} log -> ${saved.outputPath}`);
     await saveProfile();
   } catch (error) {
     appendTerminal(`[app] export ${tab} log failed: ${error.message}`);
-    const rangeSuffix = buildRangeFileSuffix(tab, rangeList || []);
-    downloadTextFile(exportedContent, `${sanitizeFileToken(serialName)}${rangeSuffix}-${timeStampForFile()}.log`, 'text/plain;charset=utf-8');
+    downloadTextFile(exportedContent, `probex-${tab}-${timeStampForFile()}.log`, 'text/plain;charset=utf-8');
     appendTerminal(`[app] fallback export completed via browser download.`);
   }
 }
@@ -6231,8 +10199,8 @@ function scheduleReconnect(reason = 'unknown') {
   const delayMs = Math.max(250, Number(cfg.reconnectDelayMs || 2200));
   state.reconnectAttempt += 1;
   state.reconnectDueAt = Date.now() + delayMs;
-  
-  renderPortLeds();
+
+  updateFooterStatus();
 
   state.reconnectIntervalId = setInterval(() => {
     const remainingMs = Math.max(0, state.reconnectDueAt - Date.now());
@@ -6258,7 +10226,7 @@ function cancelReconnect(reason = 'canceled') {
   state.reconnectDueAt = 0;
   
   if (reason !== 'connecting' && !state.sessionId) {
-    renderPortLeds();
+    updateFooterStatus();
   }
 }
 
@@ -6961,6 +10929,7 @@ async function handleSocketMessage(payload) {
     return;
   }
   if (payload.type === 'session.state') {
+    recordAppEvent(`[app] Session ${String(payload.state || 'unknown')}.`, String(payload.sessionId || ''));
     // Immediately patch the matching session in cache so badge updates instantly.
     var sid = payload.sessionId;
     var cached = (state.sessionsCache || []).find(function(s) { return s.sessionId === sid; });
@@ -7012,13 +10981,20 @@ async function handleSocketMessage(payload) {
       // hits captured so far survive and stay jumpable: this path keeps the
       // terminal buffer, and the auto-reconnect below may bring the link back.
       logMonitorStopForSession(`session ${payload.state}`);
+      autoReplyStopForSession(`session ${payload.state}`);
       scheduleReconnect(`session ${payload.state}`);
     }
     // Debounce: WebSocket can fire multiple state messages rapidly during
     // connect/disconnect/delete. Coalesce them into a single refresh.
     refreshSessionsDebounced();
-    renderPortLeds();
     updateFooterStatus();
+    if (isMcpAttachModalOpen()) {
+      // An attachment is only valid while its session is connected; the server
+      // detaches it on close, and this keeps the modal from promising access
+      // to a port that just went away.
+      renderMcpAttachSession();
+      void loadMcpAttachments();
+    }
     return;
   }
   if (payload.type === 'context.received') {
@@ -7031,6 +11007,9 @@ async function handleSocketMessage(payload) {
   if (payload.type === 'analysis.focus' && payload.analysisId) {
     updateSummary('Analysis', payload.analysisId, `${payload.contextIds?.length || 0} contexts`);
     appendAiTrace(`[ai] focus ${payload.analysisId} (${payload.contextIds?.length || 0} contexts)`);
+    // The bridge asked the app to show this analysis; leaving the panel shut
+    // would acknowledge the push somewhere the user cannot see it.
+    openAnalysisDock('ai');
     return;
   }
   if (payload.type === 'session.stderr' && payload.message) {
@@ -7093,12 +11072,18 @@ function flushTerminalDataQueue() {
     const isActive = !sessionId || sessionId === state.sessionId;
     if (isActive) {
       appendTerminal(text, false);
-      appendDeviceLog(text, false);
+      // Auto Reply needs no buffer positions, so it reads the raw chunk here
+      // rather than from the applied-write callback below — that callback never
+      // runs when the terminal is not ready yet, and a prompt must still be
+      // answered.
+      autoReplyFeedRaw(text);
       // The chunk is opened BEFORE the write so its marker pins the row the
       // write starts on; the tracker is fed once xterm has applied it, at which
       // point the buffer says where each line landed.
-      const chunk = logMonitorWantsFeed() ? logMonitorBeginChunk(xterm) : null;
-      writeLiveTerminal(text, chunk ? () => logMonitorFeedRaw(text, chunk) : undefined);
+      writeMonitoredTerminal(xterm, text);
+      // New output moves every match below it, so a count taken before this
+      // chunk would name rows that no longer hold the term. Debounced inside.
+      scheduleFindRefresh();
       continue;
     }
     const entry = terminalMap.get(sessionId);
@@ -7118,9 +11103,16 @@ function setSendMode(mode) {
 }
 
 function setActiveTab(tab) {
-  const normalizedTab = tab === 'logs' ? 'analysis' : tab;
-  const validTabs = ['terminal', 'analysis', 'sms-pdu', 'file-xfer', 'editor', 'usb-tree'];
-  const nextTab = validTabs.includes(normalizedTab) ? normalizedTab : 'terminal';
+  // Analysis is a dock now, so the old mode name is an alias for "open the
+  // panel" and leaves the workspace tab alone. Keeping the alias means every
+  // caller from before the dock -- the VS Code bridge, the app menu, the
+  // palette -- keeps working without knowing the feature moved.
+  if (tab === 'analysis' || tab === 'logs') {
+    openAnalysisDock();
+    return;
+  }
+  const validTabs = ['home', 'terminal', 'iperf', 'sms-pdu', 'file-xfer', 'editor', 'usb-tree'];
+  const nextTab = validTabs.includes(tab) ? tab : 'terminal';
   state.activeTab = nextTab;
   els.panels.forEach((item) => {
     item.classList.toggle('is-active', item.dataset.panel === nextTab);
@@ -7136,17 +11128,24 @@ function setActiveTab(tab) {
   // The rail is the only way to switch modes now, so the current mode keeps
   // its rail button lit — editor included, since opening a file lands there
   // without the rail being touched.
-  if (nextTab === 'terminal' || nextTab === 'analysis' || nextTab === 'sms-pdu' || nextTab === 'file-xfer' || nextTab === 'editor' || nextTab === 'usb-tree') {
-    highlightRailAction(nextTab);
-  }
-  if (nextTab === 'analysis') {
-    scheduleConsoleRender();
+  highlightRailAction(nextTab);
+  // Every route into the mode — rail, app menu, command palette — lands here,
+  // so the availability probe lives here too rather than on one entry point.
+  if (nextTab === 'iperf' && !state.iperfStatusChecked) {
+    void refreshIperfStatus();
   }
   // First visit loads; later visits reuse what is already on screen, because the
   // backend caches for 15s and a rescan on every tab switch would be a bus read
   // the user did not ask for.
   if (nextTab === 'usb-tree' && !state.usbTree) {
     void loadUsbTree();
+  }
+  // The start view's lists are read from state, so arriving is also the moment
+  // to repaint them: recents and ports both move while other modes are on
+  // screen, and a stale "Scanning…" on the card nobody was looking at is the
+  // whole bug this prevents.
+  if (nextTab === 'home') {
+    renderHomeView();
   }
   updateSummary('Tab', nextTab, state.sessionId || 'No active session');
   updateFooterStatus();
@@ -7269,7 +11268,9 @@ function selectSessionForView(sessionId) {
   // Activating a session only swaps which terminal the main panel holds; it does
   // not put that panel on screen. Picking a session -- "Open View" or the row
   // itself -- therefore has to move the main area too, or the click from another
-  // mode (USB tree, analysis, editor) changes nothing the user can see.
+  // mode (USB tree, editor, iperf) changes nothing the user can see. The
+  // Analysis dock, being a dock, survives the move: it is open over the
+  // terminal just the same.
   if (state.activeTab !== 'terminal') {
     setActiveTab('terminal');
   }
@@ -7369,99 +11370,56 @@ async function refreshDrawerSessions() {
 
 function renderDrawerSessions(sessions) {
   if (!els.drawerSessionList) return;
-  const deduped = deduplicateSessions(sessions);
+  // A repaint mid-drag would pull the dragged row out from under the pointer;
+  // the drag repaints from state once it ends.
+  if (sessionRowDrag) { sessionRowDrag.repaint = true; return; }
+  const deduped = applySessionOrder(deduplicateSessions(sessions), liveSessionOrderKey);
   if (!deduped.length) {
     els.drawerSessionList.innerHTML = '<div class="empty-note">No active sessions.<br>Click + New Session to connect.</div>';
     return;
   }
+  const keyCounts = new Map();
+  deduped.forEach((session) => {
+    const key = liveSessionOrderKey(session);
+    keyCounts.set(key, (keyCounts.get(key) || 0) + 1);
+  });
   els.drawerSessionList.innerHTML = deduped.map((session) => {
     const stateLabel = String(session.state || '').toLowerCase();
     const isConnected = stateLabel === 'connected';
     const isFailed = stateLabel === 'failed' || stateLabel === 'closed';
-    const isSsh = session.type === 'ssh';
-    const displayName = isSsh
-      ? `ssh://${escapeHtml(session.host || session.port || session.sessionId)}`
+    const isRemote = session.type === 'ssh' || session.type === 'telnet';
+    const displayName = isRemote
+      ? `${escapeHtml(session.type)}://${escapeHtml(session.host || session.port || session.sessionId)}`
       : escapeHtml(session.port || session.sessionId);
-    const displayMeta = isSsh
-      ? `${escapeHtml(session.state || '')} · ${escapeHtml(session.command || '')}`
-      : `${escapeHtml(session.state || '')} · ${session.baudrate || ''} baud`;
+    // Duplicates share a name, so the meta line carries the session id tail.
+    const idTag = keyCounts.get(liveSessionOrderKey(session)) > 1
+      ? ` · #${escapeHtml(String(session.sessionId).slice(-6))}` : '';
+    const displayMeta = isRemote
+      ? `${escapeHtml(session.state || '')}${idTag} · ${escapeHtml(session.command || '')}`
+      : `${escapeHtml(session.state || '')}${idTag} · ${session.baudrate || ''} baud`;
     return `
-    <div class="session-item ${session.sessionId === state.sessionId ? 'is-active' : ''}" data-session-id="${escapeHtml(session.sessionId)}" role="button" tabindex="0">
-      <span class="session-status-dot ${isConnected ? 'on' : isFailed ? 'off' : 'mid'}"></span>
+    <div class="session-item ${session.sessionId === state.sessionId ? 'is-active' : ''}" data-session-id="${escapeHtml(session.sessionId)}" data-order-key="${escapeHtml(liveSessionOrderKey(session))}" role="button" tabindex="0" title="Double-click to open · right-click for actions">
+      ${sessionDragHandleMarkup(isConnected ? 'on' : isFailed ? 'off' : 'mid')}
       <span class="session-main">
         <span class="session-name">${displayName}</span>
         <span class="session-meta">${displayMeta}</span>
       </span>
-      <span class="session-actions">
-        <button class="icon-btn session-open-btn" data-open-session="${escapeHtml(session.sessionId)}" title="Open View">${iconMarkup('external-link')}</button>
-        ${!isConnected ? `<button class="icon-btn session-retry-btn" data-retry-session="${escapeHtml(session.sessionId)}" title="Retry (R)">${iconMarkup('refresh')}</button>` : ''}
-        ${!isConnected ? `<button class="icon-btn session-delete-btn" data-delete-session="${escapeHtml(session.sessionId)}" title="Remove">${iconMarkup('trash')}</button>` : ''}
-      </span>
     </div>
   `;
   }).join('');
-  // Bind session selection
-  els.drawerSessionList.querySelectorAll('[data-session-id]').forEach((button) => {
-    button.addEventListener('click', () => {
-      const sid = button.getAttribute('data-session-id') || '';
-      if (!sid) return;
-      selectSessionForView(sid);
-    });
-    button.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        const sid = button.getAttribute('data-session-id') || '';
-        if (!sid) return;
-        selectSessionForView(sid);
-      }
-      if (event.key === 'r' || event.key === 'R') {
-        const sid = button.getAttribute('data-session-id') || '';
-        if (sid) { event.preventDefault(); void retrySession(sid); }
-      }
-      if (event.key === 'Delete' || event.key === 'Backspace') {
-        const sid = button.getAttribute('data-session-id') || '';
-        event.preventDefault();
-        void deleteSession(sid, sessions);
-      }
-    });
-  });
-  els.drawerSessionList.querySelectorAll('[data-retry-session]').forEach((button) => {
-    button.addEventListener('click', (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const sid = button.getAttribute('data-retry-session') || '';
-      void retrySession(sid);
-    });
-  });
-  els.drawerSessionList.querySelectorAll('[data-open-session]').forEach((button) => {
-    button.addEventListener('click', (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const sid = button.getAttribute('data-open-session') || '';
-      selectSessionForView(sid);
-    });
-  });
-  els.drawerSessionList.querySelectorAll('[data-delete-session]').forEach((button) => {
-    button.addEventListener('click', (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const sid = button.getAttribute('data-delete-session') || '';
-      button.disabled = true;
-      void deleteSession(sid, sessions);
-    });
-  });
 }
 
 function renderRecentDrawerSessions() {
   if (!els.drawerRecentList || !els.drawerRecentLabel) return;
+  if (sessionRowDrag) { sessionRowDrag.repaint = true; return; }
 
   // Show recent sessions that are NOT currently active
   const activeSessionIds = new Set((state.sessionsCache || []).map(function (s) {
     return s.sessionId;
   }));
-  const inactiveRecents = (state.recentSessions || []).filter(function (entry) {
+  const inactiveRecents = applySessionOrder((state.recentSessions || []).filter(function (entry) {
     return !activeSessionIds.has(entry.lastSessionId || '');
-  });
+  }), recentSessionOrderKey);
 
   if (!inactiveRecents.length) {
     els.drawerRecentLabel.classList.add('hidden');
@@ -7471,22 +11429,9 @@ function renderRecentDrawerSessions() {
 
   els.drawerRecentLabel.classList.remove('hidden');
   els.drawerRecentList.innerHTML = inactiveRecents.map(function (entry) {
-    var typeLabel = String(entry.type || '').toLowerCase();
-    var displayName = '';
-    var displayMeta = '';
-    if (typeLabel === 'serial') {
-      displayName = escapeHtml(entry.port || '');
-      displayMeta = (entry.baudrate || '') + ' baud';
-    } else if (typeLabel === 'ssh') {
-      displayName = 'ssh://' + escapeHtml((entry.username ? entry.username + '@' : '') + (entry.host || '') + ':' + (entry.sshPort || 22));
-      displayMeta = escapeHtml(entry.command || '');
-    } else if (typeLabel === 'telnet') {
-      displayName = 'telnet://' + escapeHtml((entry.host || '') + ':' + (entry.telnetPort || 23));
-      displayMeta = escapeHtml(entry.command || '');
-    } else {
-      displayName = escapeHtml(entry.port || entry.host || '');
-      displayMeta = '';
-    }
+    var labels = recentEntryLabels(entry);
+    var displayName = escapeHtml(labels.name);
+    var displayMeta = escapeHtml(labels.meta);
 
     var lastTime = '';
     try {
@@ -7498,46 +11443,435 @@ function renderRecentDrawerSessions() {
     } catch (e) { /* ignore */ }
 
     var dedupKey = recentEntryDedupKey(entry);
-    return '<div class="session-item recent-session-item" data-recent-key="' + escapeHtml(dedupKey) + '" role="button" tabindex="0">'
-      + '<span class="session-status-dot recent"></span>'
+    return '<div class="session-item recent-session-item" data-recent-key="' + escapeHtml(dedupKey) + '" data-order-key="' + escapeHtml(recentSessionOrderKey(entry)) + '" role="button" tabindex="0" title="Double-click to reconnect · right-click for actions">'
+      + sessionDragHandleMarkup('recent')
       + '<span class="session-main">'
         + '<span class="session-name">' + displayName + '</span>'
         + '<span class="session-meta">' + escapeHtml(displayMeta) + (lastTime ? ' · ' + escapeHtml(lastTime) : '') + '</span>'
       + '</span>'
-      + '<span class="session-actions">'
-        + '<button class="icon-btn session-open-btn" data-reconnect-key="' + escapeHtml(dedupKey) + '" title="Reconnect">' + iconMarkup('refresh') + '</button>'
-        + '<button class="icon-btn session-delete-btn" data-remove-recent="' + escapeHtml(dedupKey) + '" title="Remove from history">' + iconMarkup('trash') + '</button>'
-      + '</span>'
     + '</div>';
   }).join('');
+}
 
-  // Bind reconnect clicks
-  els.drawerRecentList.querySelectorAll('[data-reconnect-key]').forEach(function (btn) {
-    btn.addEventListener('click', function (event) {
-      event.preventDefault();
+// ── Session drawer rows: double-click, context menu, drag to reorder ──
+//
+// Rows carry no buttons: double-click is the primary action (open the view,
+// or reconnect a recent entry), right-click lists the rest, and the status
+// dot is the drag handle for reordering. Everything is delegated from the two
+// list containers, which are repainted on every session refresh.
+
+let sessionRowDrag = null;
+
+function sessionDragHandleMarkup(dotClass) {
+  return `<span class="session-drag-handle" title="Drag to reorder"><span class="session-status-dot ${dotClass}"></span></span>`;
+}
+
+function liveSessionOrderKey(session) {
+  const type = String(session?.type || 'serial').toLowerCase();
+  if (type === 'ssh' || type === 'telnet') {
+    return `live:${type}:${session.host || session.port || session.sessionId}`;
+  }
+  return `live:serial:${session?.port || session?.sessionId || ''}`;
+}
+
+function recentSessionOrderKey(entry) {
+  return 'recent:' + recentEntryDedupKey(entry);
+}
+
+function applySessionOrder(items, keyOf) {
+  const order = Array.isArray(state.sessionOrder) ? state.sessionOrder : [];
+  if (!order.length) return items;
+  const rank = new Map(order.map((key, index) => [key, index]));
+  return items
+    .map((item, index) => ({ item, index, rank: rank.has(keyOf(item)) ? rank.get(keyOf(item)) : Number.MAX_SAFE_INTEGER }))
+    .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
+    .map((entry) => entry.item);
+}
+
+/** Records the DOM order of one list as the preferred order, keeping the
+    other list's keys untouched, and persists it. */
+function persistSessionListOrder(list) {
+  const keys = Array.from(list.querySelectorAll(':scope > .session-item[data-order-key]'))
+    .map((row) => row.getAttribute('data-order-key') || '')
+    .filter((key, index, all) => key && all.indexOf(key) === index);
+  if (!keys.length) return;
+  const prefix = keys[0].split(':')[0] + ':';
+  const others = (state.sessionOrder || []).filter((key) => !key.startsWith(prefix) || !keys.includes(key));
+  // Listed rows first, then remembered keys of rows not currently shown.
+  state.sessionOrder = keys.concat(others).slice(0, 200);
+  void saveProfile();
+}
+
+function hideSessionContextMenu() {
+  els.sessionContextMenu?.classList.add('hidden');
+}
+
+function showSessionContextMenu(x, y, specs) {
+  const menu = els.sessionContextMenu;
+  if (!menu) return;
+  hideFileContextMenu();
+  hideLineContextMenu();
+  menu.innerHTML = specs.map((spec, index) => {
+    if (spec.sep) return '<div class="file-context-menu-sep"></div>';
+    const hint = spec.hint ? `<span class="file-context-menu-hint">${escapeHtml(spec.hint)}</span>` : '';
+    return `<button class="file-context-menu-item${spec.danger ? ' is-danger' : ''}" data-menu-index="${index}" type="button" role="menuitem"${spec.disabled ? ' disabled' : ''}>${escapeHtml(spec.label)}${hint}</button>`;
+  }).join('');
+  menu.classList.remove('hidden');
+  const width = menu.offsetWidth || 190;
+  const height = menu.offsetHeight || 160;
+  menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - width - 8))}px`;
+  menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - height - 8))}px`;
+  menu.querySelectorAll('.file-context-menu-item').forEach((item) => {
+    item.addEventListener('click', (event) => {
       event.stopPropagation();
-      var key = btn.getAttribute('data-reconnect-key') || '';
-      void reconnectFromRecent(key);
+      const spec = specs[Number(item.dataset.menuIndex)];
+      hideSessionContextMenu();
+      if (spec && !spec.disabled && typeof spec.run === 'function') spec.run();
     });
   });
+  menu.querySelector('.file-context-menu-item:not(:disabled)')?.focus();
+}
 
-  // Bind remove-from-history clicks
-  els.drawerRecentList.querySelectorAll('[data-remove-recent]').forEach(function (btn) {
-    btn.addEventListener('click', function (event) {
+function liveSessionMenuSpecs(sessionId) {
+  const session = (state.sessionsCache || []).find((item) => item.sessionId === sessionId);
+  if (!session) return [];
+  const isConnected = String(session.state || '').toLowerCase() === 'connected';
+  const name = session.type === 'ssh' || session.type === 'telnet'
+    ? `${session.type}://${session.host || session.port || sessionId}`
+    : String(session.port || sessionId);
+  const specs = [{ label: 'Open View', hint: 'Double-click', run: () => selectSessionForView(sessionId) }];
+  if (isConnected) {
+    specs.push({ label: 'Disconnect', run: () => void disconnectDeviceCard(sessionId) });
+  } else {
+    specs.push({ label: 'Reconnect', hint: 'R', run: () => void retrySession(sessionId) });
+  }
+  const isRemote = session.type === 'ssh' || session.type === 'telnet';
+  specs.push({
+    label: 'Duplicate',
+    // A serial port is opened exclusively, so a second session on it cannot exist.
+    hint: isRemote ? '' : 'SSH / Telnet only',
+    disabled: !isRemote,
+    run: () => void duplicateSession(sessionId),
+  });
+  specs.push({ sep: true });
+  specs.push({ label: 'Copy Name', run: () => void navigator.clipboard?.writeText(name).catch(() => {}) });
+  specs.push({ sep: true });
+  specs.push({
+    label: 'Remove',
+    hint: 'Del',
+    danger: true,
+    disabled: isConnected,
+    run: () => void deleteSession(sessionId, state.sessionsCache),
+  });
+  return specs;
+}
+
+/** Opens a second connection with the same target and options as an existing
+    SSH/Telnet session. Passwords are never kept client-side, so SSH asks for
+    one in the new terminal exactly like a reconnect from Recent does. */
+async function duplicateSession(sessionId) {
+  const session = (state.sessionsCache || []).find((item) => item.sessionId === sessionId);
+  if (!session) return;
+  const type = String(session.type || '').toLowerCase();
+  if (type !== 'ssh' && type !== 'telnet') return;
+  const portFromLabel = Number(String(session.port || '').split(':').pop()) || 0;
+  const body = type === 'ssh'
+    ? {
+      host: session.host,
+      port: session.sshPort || portFromLabel || 22,
+      username: session.username || '',
+      command: session.command || 'exec "${SHELL:-/bin/sh}" -l',
+      strictHostKeyChecking: false,
+      getPty: true,
+    }
+    : {
+      host: session.host,
+      port: session.telnetPort || session.sshPort || portFromLabel || 23,
+      username: session.username || '',
+      command: session.command || '',
+    };
+  try {
+    const result = await requestJson(`/api/${type}/connect`, { method: 'POST', body });
+    addChatMessage({ role: 'system', meta: type, content: `Duplicated ${type}://${session.host}. Session: ${result.sessionId}` });
+    await refreshSessions();
+    selectSessionForView(result.sessionId);
+  } catch (error) {
+    addChatMessage({ role: 'system', meta: `${type} error`, content: `Duplicate failed: ${error.message}` });
+  }
+}
+
+function recentSessionMenuSpecs(key) {
+  return [
+    { label: 'Reconnect', hint: 'Double-click', run: () => void reconnectFromRecent(key) },
+    { sep: true },
+    { label: 'Remove from History', hint: 'Del', danger: true, run: () => void removeRecentHistoryEntry(key) },
+  ];
+}
+
+function sessionRowMenuSpecs(row) {
+  const sid = row.getAttribute('data-session-id');
+  if (sid) return liveSessionMenuSpecs(sid);
+  const key = row.getAttribute('data-recent-key');
+  return key ? recentSessionMenuSpecs(key) : [];
+}
+
+function activateSessionRow(row) {
+  const sid = row.getAttribute('data-session-id');
+  if (sid) { selectSessionForView(sid); return; }
+  const key = row.getAttribute('data-recent-key');
+  if (key) void reconnectFromRecent(key);
+}
+
+function moveSessionRowBy(row, delta) {
+  const list = row.parentElement;
+  if (!list) return;
+  const sibling = delta < 0 ? row.previousElementSibling : row.nextElementSibling;
+  if (!sibling || !sibling.classList.contains('session-item')) return;
+  if (delta < 0) list.insertBefore(row, sibling);
+  else list.insertBefore(sibling, row);
+  row.focus();
+  persistSessionListOrder(list);
+}
+
+function endSessionRowDrag(commit) {
+  const drag = sessionRowDrag;
+  if (!drag) return;
+  sessionRowDrag = null;
+  const rows = Array.from(drag.list.querySelectorAll(':scope > .session-item'));
+  rows.forEach((row) => row.classList.remove('is-dragging', 'drag-before', 'drag-after'));
+  drag.list.classList.remove('is-reordering');
+  if (commit && drag.moved && drag.target && drag.target !== drag.row) {
+    drag.list.insertBefore(drag.row, drag.after ? drag.target.nextSibling : drag.target);
+    persistSessionListOrder(drag.list);
+  }
+  if (drag.repaint) {
+    renderDrawerSessions(state.sessionsCache || []);
+    renderRecentDrawerSessions();
+  }
+}
+
+function bindSessionRowList(list) {
+  if (!list) return;
+  const rowOf = (event) => (event.target.closest ? event.target.closest('.session-item') : null);
+
+  list.addEventListener('dblclick', (event) => {
+    const row = rowOf(event);
+    if (!row || event.target.closest('.session-drag-handle')) return;
+    event.preventDefault();
+    activateSessionRow(row);
+  });
+
+  list.addEventListener('contextmenu', (event) => {
+    const row = rowOf(event);
+    if (!row) return;
+    event.preventDefault();
+    event.stopPropagation();
+    row.focus();
+    const specs = sessionRowMenuSpecs(row);
+    if (specs.length) showSessionContextMenu(event.clientX, event.clientY, specs);
+  });
+
+  list.addEventListener('keydown', (event) => {
+    const row = rowOf(event);
+    if (!row || event.target !== row) return;
+    if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
-      event.stopPropagation();
-      var key = btn.getAttribute('data-remove-recent') || '';
-      void removeRecentHistoryEntry(key);
-    });
+      activateSessionRow(row);
+    } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+      event.preventDefault();
+      const rect = row.getBoundingClientRect();
+      const specs = sessionRowMenuSpecs(row);
+      if (specs.length) showSessionContextMenu(rect.left + 12, rect.bottom - 4, specs);
+    } else if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+      event.preventDefault();
+      moveSessionRowBy(row, event.key === 'ArrowUp' ? -1 : 1);
+    } else if ((event.key === 'r' || event.key === 'R') && row.hasAttribute('data-session-id')) {
+      event.preventDefault();
+      void retrySession(row.getAttribute('data-session-id') || '');
+    } else if (event.key === 'Delete' || event.key === 'Backspace') {
+      event.preventDefault();
+      const sid = row.getAttribute('data-session-id');
+      if (sid) void deleteSession(sid, state.sessionsCache);
+      else void removeRecentHistoryEntry(row.getAttribute('data-recent-key') || '');
+    }
   });
 
-  // Also bind selection on the entire item row
-  els.drawerRecentList.querySelectorAll('[data-recent-key]').forEach(function (row) {
-    row.addEventListener('click', function () {
-      var key = row.getAttribute('data-recent-key') || '';
-      void reconnectFromRecent(key);
-    });
+  list.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    const handle = event.target.closest ? event.target.closest('.session-drag-handle') : null;
+    const row = handle ? handle.closest('.session-item') : null;
+    if (!row || row.parentElement !== list) return;
+    event.preventDefault();
+    hideSessionContextMenu();
+    try { handle.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+    sessionRowDrag = { list, row, startY: event.clientY, moved: false, target: null, after: false, repaint: false };
   });
+
+  list.addEventListener('pointermove', (event) => {
+    const drag = sessionRowDrag;
+    if (!drag || drag.list !== list) return;
+    if (!drag.moved) {
+      if (Math.abs(event.clientY - drag.startY) < 4) return;
+      drag.moved = true;
+      drag.row.classList.add('is-dragging');
+      list.classList.add('is-reordering');
+    }
+    const rows = Array.from(list.querySelectorAll(':scope > .session-item'));
+    rows.forEach((row) => row.classList.remove('drag-before', 'drag-after'));
+    let target = null;
+    let after = false;
+    for (const row of rows) {
+      const rect = row.getBoundingClientRect();
+      if (event.clientY < rect.top + rect.height / 2) { target = row; break; }
+    }
+    if (!target) { target = rows[rows.length - 1]; after = true; }
+    drag.target = target;
+    drag.after = after;
+    // Dropping a row next to itself is a no-op, so no indicator for it.
+    const noop = target === drag.row
+      || (!after && target.previousElementSibling === drag.row)
+      || (after && target.nextElementSibling === drag.row);
+    if (!noop) target.classList.add(after ? 'drag-after' : 'drag-before');
+  });
+
+  list.addEventListener('pointerup', () => { if (sessionRowDrag?.list === list) endSessionRowDrag(true); });
+  list.addEventListener('pointercancel', () => { if (sessionRowDrag?.list === list) endSessionRowDrag(false); });
+  list.addEventListener('scroll', hideSessionContextMenu, { passive: true });
+}
+
+function bindSessionDrawerLists() {
+  bindSessionRowList(els.drawerSessionList);
+  bindSessionRowList(els.drawerRecentList);
+  document.addEventListener('click', hideSessionContextMenu);
+  document.addEventListener('contextmenu', (event) => {
+    if (!els.sessionContextMenu?.contains(event.target)) hideSessionContextMenu();
+  });
+  window.addEventListener('blur', hideSessionContextMenu);
+  window.addEventListener('resize', hideSessionContextMenu);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') hideSessionContextMenu();
+  });
+}
+
+/**
+ * The display name, meta and glyph for a recent-session entry. Shared by the
+ * session drawer's rows and the home view's rows so the same session reads
+ * identically in both lists. Raw strings; callers escape.
+ */
+function recentEntryLabels(entry) {
+  var typeLabel = String(entry.type || '').toLowerCase();
+  if (typeLabel === 'serial') {
+    return { name: entry.port || '', meta: (entry.baudrate || '') + ' baud', icon: 'usb' };
+  }
+  if (typeLabel === 'ssh') {
+    return {
+      name: 'ssh://' + ((entry.username ? entry.username + '@' : '') + (entry.host || '') + ':' + (entry.sshPort || 22)),
+      meta: entry.command || '',
+      icon: 'link',
+    };
+  }
+  if (typeLabel === 'telnet') {
+    return {
+      name: 'telnet://' + ((entry.host || '') + ':' + (entry.telnetPort || 23)),
+      meta: entry.command || '',
+      icon: 'link',
+    };
+  }
+  return { name: entry.port || entry.host || '', meta: '', icon: 'link' };
+}
+
+/**
+ * Repaints the quick-navigation start view from state: the version line, the
+ * two status cards and the recent-session list. Called on entering the view
+ * (setActiveTab) and after boot and after any refresh that moves what it
+ * shows -- a pure read of state, so callers need not diff anything first.
+ */
+function renderHomeView() {
+  if (els.homeVersion) {
+    els.homeVersion.textContent = 'v' + (window.probexDesktop?.appVersion || '—');
+  }
+  // The Assistant card says what answering will use: a downloaded local model
+  // when one is selected in Settings, the bundled agent otherwise. The dot is
+  // lit only for the local model, matching the settings page's own framing.
+  const modelName = String(state.profile?.settings?.localModelName || '');
+  if (els.homeAssistantStatus) {
+    els.homeAssistantStatus.textContent = modelName ? `Local model · ${modelName}` : 'Bundled agent · ready';
+  }
+  els.homeAssistantDot?.classList.toggle('on', Boolean(modelName));
+  const portCount = state.portCatalog ? state.portCatalog.size : 0;
+  if (els.homePortsStatus) {
+    els.homePortsStatus.textContent = portCount === 1 ? '1 port detected' : `${portCount} ports detected`;
+  }
+  els.homePortsDot?.classList.toggle('on', portCount > 0);
+
+  if (!els.homeRecentList) return;
+  // Active sessions are excluded for the same reason as in the drawer: a row
+  // that reconnects what is already connected is a row that drops the log the
+  // user is reading.
+  const activeSessionIds = new Set((state.sessionsCache || []).map((s) => s.sessionId));
+  const recents = (state.recentSessions || [])
+    .filter((entry) => !activeSessionIds.has(entry.lastSessionId || ''))
+    .slice(0, 6);
+  if (els.homeRecentNote) {
+    els.homeRecentNote.textContent = recents.length ? `Recent · ${recents.length}` : 'Recent';
+  }
+  if (!recents.length) {
+    els.homeRecentList.innerHTML = '<div class="home-empty">No recent sessions. Connect a device and it will be waiting here next time.</div>';
+    return;
+  }
+  els.homeRecentList.innerHTML = recents.map((entry) => {
+    const labels = recentEntryLabels(entry);
+    const key = recentEntryDedupKey(entry);
+    return `<button type="button" class="home-nav-row" data-recent-key="${escapeHtml(key)}" title="Reconnect ${escapeHtml(labels.name)}">`
+      + `<svg class="icon"><use href="#i-${labels.icon}"/></svg>`
+      + `<span class="home-nav-label">${escapeHtml(labels.name)}</span>`
+      + `<span class="home-nav-tag">${escapeHtml(labels.meta)}</span>`
+      + '</button>';
+  }).join('');
+}
+
+/** Repaints the home view only when it is the view on screen. Port scans and
+    session refreshes feed the drawer's lists anyway; the home view reads the
+    same state, so this keeps the two in step without polling. */
+function renderHomeViewIfActive() {
+  if (state.activeTab === 'home') renderHomeView();
+}
+
+/**
+ * Wiring for the start view. Both lists are delegated from their container --
+ * the rows are repainted on every render, so per-row listeners would die with
+ * the repaint that added them. Navigation rows go through the same functions
+ * the rail uses, so "Explorer" here behaves exactly like the rail's Explorer.
+ */
+function bindHomeView() {
+  els.homeNewSessionBtn?.addEventListener('click', () => void openNewSessionModal());
+  els.homeAssistantCard?.addEventListener('click', () => {
+    if (state.aiPanelCollapsed) toggleConsolePanel();
+    els.aiQuestionInput?.focus();
+  });
+  els.homePortsCard?.addEventListener('click', () => void refreshPorts());
+  els.homeNavList?.addEventListener('click', (event) => {
+    const row = event.target.closest ? event.target.closest('[data-home-nav]') : null;
+    if (!row) return;
+    const nav = row.getAttribute('data-home-nav') || '';
+    // Explorer and Analysis live in the sidebar column and the dock rather
+    // than in the workspace, so their rail handlers own what "open" means for
+    // them; everything else on the list is a plain mode switch.
+    if (nav === 'explorer' || nav === 'analysis') {
+      void runRailAction(nav);
+    } else {
+      setActiveTab(nav);
+    }
+  });
+  els.homeRecentList?.addEventListener('click', (event) => {
+    const row = event.target.closest ? event.target.closest('[data-recent-key]') : null;
+    if (!row) return;
+    void reconnectFromRecent(row.getAttribute('data-recent-key') || '');
+  });
+  els.homeOpenDrawerBtn?.addEventListener('click', () => void runRailAction('sessions'));
+  els.homeSettingsLink?.addEventListener('click', () => openSettingsModal());
+  els.homeAboutLink?.addEventListener('click', () => openAboutModal());
+  els.homeShortcutsLink?.addEventListener('click', () => openShortcutsModal());
 }
 
 function recentEntryDedupKey(entry) {
@@ -7639,7 +11973,6 @@ async function deleteSession(sessionId, sessions) {
   renderSessions(state.sessionsCache);
   renderDrawerSessions(state.sessionsCache);
   renderSessionControls(state.sessionsCache);
-  renderPortLeds();
   try {
     await requestJson(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
   } catch (error) {
@@ -7651,7 +11984,6 @@ async function deleteSession(sessionId, sessions) {
   if (state.sessionId === sessionId) {
     state.sessionId = '';
     destroySessionTerminal(sessionId);
-    renderPortLeds();
     updateFooterStatus();
   } else {
     destroySessionTerminal(sessionId);
@@ -7673,6 +12005,7 @@ function destroySessionTerminal(sessionId) {
   logMonitorReleaseTerminal(entry.xterm);
   if (state.activeTerminalKey === sessionId) {
     logMonitorStopForSession('terminal closed');
+    autoReplyStopForSession('terminal closed');
     state.activeTerminalKey = '';
     const fallback = terminalMap.get('');
     if (fallback) {
@@ -7838,27 +12171,25 @@ function renderSessionControls(sessions) {
 
 function deduplicateSessions(sessions) {
   if (!Array.isArray(sessions) || !sessions.length) return [];
-  // For each unique port, keep the connected session or the most recent non-connected one
+  // Per port: every connected session is shown (SSH/Telnet can hold several
+  // connections to one host, e.g. after Duplicate); stale failed/closed ones
+  // are hidden behind them, and with none connected only the latest is kept.
   const byPort = new Map();
   for (const session of sessions) {
     const port = session.port || session.sessionId;
-    const existing = byPort.get(port);
-    if (!existing) {
-      byPort.set(port, session);
-      continue;
-    }
-    const existingConnected = String(existing.state || '').toLowerCase() === 'connected';
-    const newConnected = String(session.state || '').toLowerCase() === 'connected';
-    if (newConnected) {
-      byPort.set(port, session); // always prefer connected
-    } else if (!existingConnected) {
-      // both non-connected: keep the one with the later sessionId
-      if (String(session.sessionId) > String(existing.sessionId)) {
-        byPort.set(port, session);
-      }
+    if (!byPort.has(port)) byPort.set(port, []);
+    byPort.get(port).push(session);
+  }
+  const result = [];
+  for (const group of byPort.values()) {
+    const connected = group.filter((s) => String(s.state || '').toLowerCase() === 'connected');
+    if (connected.length) {
+      result.push(...connected);
+    } else {
+      result.push(group.reduce((latest, s) => (String(s.sessionId) > String(latest.sessionId) ? s : latest)));
     }
   }
-  return Array.from(byPort.values());
+  return result;
 }
 
 async function requestJson(pathname, options = {}) {
@@ -7886,6 +12217,215 @@ async function requestJson(pathname, options = {}) {
     throw error;
   }
   return payload;
+}
+
+// ── iPerf3 ───────────────────────────────────────────────────────────────
+
+function bindIperfUi() {
+  els.iperfStatusBtn?.addEventListener('click', () => void refreshIperfStatus());
+  els.iperfRunBtn?.addEventListener('click', () => void runIperfTest());
+  els.iperfParseJson?.addEventListener('click', () => void parseIperfJsonReport());
+  els.iperfClear?.addEventListener('click', clearIperfReport);
+  els.iperfCopyReport?.addEventListener('click', () => void copyIperfReport());
+  els.iperfDownloadReport?.addEventListener('click', () => downloadIperfReport());
+}
+
+async function refreshIperfStatus() {
+  setIperfStatus('Checking iperf3…', 'muted');
+  try {
+    const status = await requestJson('/api/iperf/status');
+    state.iperfStatusChecked = true;
+    state.iperfAvailable = status.available === true;
+    if (status.available) {
+      setIperfStatus(status.version || status.executable || 'iperf3 available', 'ok');
+      return;
+    }
+    setIperfStatus(status.message || 'iperf3 not found', 'error');
+  } catch (error) {
+    setIperfStatus(`Check failed: ${error.message}`, 'error');
+  }
+}
+
+function setIperfStatus(text, level) {
+  const value = String(text || '');
+  if (els.iperfStatus) {
+    els.iperfStatus.textContent = value;
+    els.iperfStatus.classList.toggle('is-error', level === 'error');
+    els.iperfStatus.classList.toggle('is-ok', level === 'ok');
+  }
+  if (els.iperfHeadStatus) {
+    els.iperfHeadStatus.textContent = value;
+    els.iperfHeadStatus.classList.toggle('is-error', level === 'error');
+    els.iperfHeadStatus.classList.toggle('is-ok', level === 'ok');
+  }
+}
+
+function iperfRequestBody() {
+  const protocol = String(els.iperfProtocol?.value || 'tcp');
+  const body = {
+    mode: 'client',
+    host: String(els.iperfHost?.value || '').trim(),
+    port: Number(els.iperfPort?.value || 5201),
+    protocol,
+    duration: Number(els.iperfDuration?.value || 10),
+    interval: Number(els.iperfInterval?.value || 1),
+    parallel: Number(els.iperfParallel?.value || 1),
+    omit: Number(els.iperfOmit?.value || 0),
+    reverse: Boolean(els.iperfReverse?.checked),
+    bidir: Boolean(els.iperfBidir?.checked),
+    zerocopy: Boolean(els.iperfZerocopy?.checked),
+  };
+  const bitrate = String(els.iperfBitrate?.value || '').trim();
+  if (protocol === 'udp' && bitrate) body.bitrate = bitrate;
+  return body;
+}
+
+async function runIperfTest() {
+  const body = iperfRequestBody();
+  if (!body.host) {
+    renderIperfError('Server Host is required.');
+    els.iperfHost?.focus();
+    return;
+  }
+  setIperfBusy(true, 'Running iperf3…');
+  try {
+    const payload = await requestJson('/api/iperf/run', { method: 'POST', body });
+    renderIperfResult(payload);
+    setIperfStatus(payload.ok ? 'Test completed' : `Test completed with exit ${payload.exitCode}`, payload.ok ? 'ok' : 'error');
+  } catch (error) {
+    renderIperfError(`iperf3 failed: ${error.message}`);
+    setIperfStatus(`Run failed: ${error.message}`, 'error');
+  } finally {
+    setIperfBusy(false);
+  }
+}
+
+async function parseIperfJsonReport() {
+  const rawJson = String(els.iperfJsonInput?.value || '').trim();
+  if (!rawJson) {
+    renderIperfError('Paste iperf3 JSON output first.');
+    return;
+  }
+  setIperfBusy(true, 'Generating report…');
+  try {
+    const payload = await requestJson('/api/iperf/report', { method: 'POST', body: { rawJson } });
+    renderIperfResult(payload);
+    setIperfStatus('Report generated from pasted JSON', 'ok');
+  } catch (error) {
+    renderIperfError(`JSON report failed: ${error.message}`);
+    setIperfStatus(`Report failed: ${error.message}`, 'error');
+  } finally {
+    setIperfBusy(false);
+  }
+}
+
+function setIperfBusy(busy, label) {
+  state.iperfBusy = Boolean(busy);
+  [els.iperfRunBtn, els.iperfParseJson, els.iperfStatusBtn].forEach((button) => {
+    if (button) button.disabled = Boolean(busy);
+  });
+  if (busy && els.iperfSummary) {
+    els.iperfSummary.textContent = label || 'Working…';
+  }
+}
+
+function renderIperfResult(payload) {
+  const analysis = payload.analysis || {};
+  state.iperfLastReport = String(payload.report || '');
+  if (els.iperfSummary) {
+    const primary = analysis.primary || {};
+    els.iperfSummary.innerHTML = [
+      '<div class="iperf-kpi-row">',
+      iperfKpi('Protocol', analysis.protocol || '—'),
+      iperfKpi('Bitrate', formatIperfBits(primary.bitsPerSecond)),
+      iperfKpi('Transfer', formatIperfBytes(primary.bytes)),
+      iperfKpi('Loss', primary.packets ? `${primary.lostPackets || 0}/${primary.packets} (${formatIperfPercent(primary.lostPercent)})` : '—'),
+      iperfKpi('Retrans', primary.retransmits || 0),
+      '</div>',
+      '<div class="iperf-finding-list">',
+      (analysis.findings || []).map((item) => `<div class="iperf-finding">${escapeHtml(item)}</div>`).join(''),
+      '</div>',
+    ].join('');
+  }
+  if (els.iperfReport) {
+    els.iperfReport.textContent = state.iperfLastReport || 'No report content.';
+    els.iperfReport.classList.remove('hidden');
+  }
+  setIperfReportActions(Boolean(state.iperfLastReport));
+}
+
+function iperfKpi(label, value) {
+  return `<span class="iperf-kpi"><span class="iperf-kpi-label">${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></span>`;
+}
+
+function renderIperfError(message) {
+  state.iperfLastReport = '';
+  if (els.iperfSummary) {
+    els.iperfSummary.innerHTML = `<div class="iperf-error">${escapeHtml(message)}</div>`;
+  }
+  if (els.iperfReport) {
+    els.iperfReport.textContent = '';
+    els.iperfReport.classList.add('hidden');
+  }
+  setIperfReportActions(false);
+}
+
+function clearIperfReport() {
+  state.iperfLastReport = '';
+  if (els.iperfSummary) els.iperfSummary.textContent = 'Run a test or paste JSON to generate a bandwidth report.';
+  if (els.iperfReport) {
+    els.iperfReport.textContent = '';
+    els.iperfReport.classList.add('hidden');
+  }
+  if (els.iperfJsonInput) els.iperfJsonInput.value = '';
+  setIperfReportActions(false);
+}
+
+function setIperfReportActions(enabled) {
+  if (els.iperfCopyReport) els.iperfCopyReport.disabled = !enabled;
+  if (els.iperfDownloadReport) els.iperfDownloadReport.disabled = !enabled;
+}
+
+async function copyIperfReport() {
+  const report = String(state.iperfLastReport || '');
+  if (!report) return;
+  try {
+    await navigator.clipboard.writeText(report);
+    setIperfStatus('Report copied', 'ok');
+  } catch {
+    copyTextFallback(report);
+    setIperfStatus('Report copied with fallback', 'ok');
+  }
+}
+
+function downloadIperfReport() {
+  const report = String(state.iperfLastReport || '');
+  if (!report) return;
+  downloadTextFile(report, `iperf3-report-${timeStampForFileCompact()}.md`, 'text/markdown;charset=utf-8');
+  setIperfStatus('Report downloaded', 'ok');
+}
+
+function formatIperfBits(value) {
+  const number = Number(value) || 0;
+  const units = ['bps', 'Kbps', 'Mbps', 'Gbps', 'Tbps'];
+  let scaled = number;
+  let unit = 0;
+  while (Math.abs(scaled) >= 1000 && unit < units.length - 1) { scaled /= 1000; unit += 1; }
+  return `${scaled.toFixed(scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2)} ${units[unit]}`;
+}
+
+function formatIperfBytes(value) {
+  const number = Number(value) || 0;
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let scaled = number;
+  let unit = 0;
+  while (Math.abs(scaled) >= 1024 && unit < units.length - 1) { scaled /= 1024; unit += 1; }
+  return `${scaled.toFixed(scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2)} ${units[unit]}`;
+}
+
+function formatIperfPercent(value) {
+  const number = Number(value) || 0;
+  return `${number.toFixed(number >= 10 ? 1 : 2)}%`;
 }
 
 // ── USB device tree ──────────────────────────────────────────────────────
@@ -8441,69 +12981,63 @@ async function openSessionOnUsbPort(device) {
   selectModalPort(device);
 }
 
-function updateSummary(key, value, detail) {
+function updateSummary(key, value) {
   if (!els.analysisSummary) {
     return;
   }
-  els.analysisSummary.innerHTML = [
-    rowHtml(key, value),
-    rowHtml('Detail', detail),
-    rowHtml('Mode', state.sendMode.toUpperCase()),
-  ].join('');
+  els.analysisSummary.innerHTML = rowHtml(key, value);
 }
 
 function rowHtml(key, value) {
   return `<div class="summary-row"><span class="summary-key">${escapeHtml(key)}</span><span class="summary-value">${escapeHtml(String(value || ''))}</span></div>`;
 }
 
-function renderPortLeds() {
-  if (!els.portLeds) return;
-  const sessions = state.sessionsCache || [];
-  const deduped = deduplicateSessions(sessions);
+// The status bar carries the app's one port indicator: a state-colored dot
+// plus the active session's port and baud. The old per-port LED row in the top
+// bar duplicated this at a glance and said nothing the dot does not.
+function renderFooterSession() {
+  if (!els.footerSession) return;
 
-  if (!deduped.length) {
-    els.portLeds.innerHTML = '<div class="led-unit is-vacant"><span class="port-led empty"></span><span class="led-label">&mdash;</span></div>';
+  if (!state.sessionId) {
+    els.footerSession.className = 'status-item status-session state-idle';
+    els.footerSession.innerHTML = '<span class="status-dot"></span><span class="status-session-text">No session</span>';
+    els.footerSession.title = 'No session';
     return;
   }
 
-  // Assign a consistent color per port in rainbow order (stable across re-renders)
-  const portColors = ['c0', 'c1', 'c2', 'c3', 'c4', 'c5'];
-  let colorIdx = 0;
-  const portColorMap = new Map();
+  const info = getActiveSessionInfo();
+  const entry = terminalMap.get(state.sessionId);
+  const stateLabel = String(info?.state || '').toLowerCase() || 'connecting';
+  const sessionType = String(info?.type || '').toLowerCase();
+  const port = info?.port || entry?.port || '';
+  const baud = info?.baudrate || state.serialConfig.baudrate || '';
+  const isRemote = sessionType === 'ssh' || sessionType === 'telnet';
 
-  let html = '';
-  for (const session of deduped) {
-    const stateLabel = String(session.state || 'unknown').toLowerCase();
-    const portLabel = escapeHtml(session.port || session.sessionId || '?');
-    const shortPort = escapeHtml((session.port || '?').replace(/\/dev\//, ''));
-    const isActive = session.sessionId === state.sessionId;
-
-    const portKey = session.port || session.sessionId || '';
-    if (!portColorMap.has(portKey)) {
-      portColorMap.set(portKey, portColors[colorIdx % portColors.length]);
-      colorIdx++;
-    }
-    const cc = portColorMap.get(portKey);
-
-    if (stateLabel === 'failed') {
-      html += `<div class="led-unit is-err${isActive ? ' is-active' : ''}">
-        <span class="port-led failed pulse-err" title="${portLabel} — failed"></span>
-        <span class="led-label">${shortPort}</span>
-      </div>`;
-    } else if (stateLabel === 'connected') {
-      html += `<div class="led-unit is-live${isActive ? ' is-active' : ''}">
-        <span class="port-led on ${cc} pulse-live" title="${portLabel} — connected${isActive ? ' (active)' : ''}"></span>
-        <span class="led-label">${shortPort}</span>
-      </div>`;
-    } else {
-      html += `<div class="led-unit${isActive ? ' is-active' : ''}">
-        <span class="port-led idle" title="${portLabel} — ${escapeHtml(session.state || 'unknown')}${isActive ? ' (active)' : ''}"></span>
-        <span class="led-label">${shortPort}</span>
-      </div>`;
-    }
+  let stateClass = 'state-idle';
+  if (stateLabel === 'connected') {
+    stateClass = 'state-connected';
+  } else if (stateLabel === 'connecting') {
+    stateClass = 'state-connecting';
+  } else if (stateLabel === 'failed' || stateLabel === 'closed' || stateLabel === 'disconnected') {
+    stateClass = 'state-failed';
   }
 
-  els.portLeds.innerHTML = html;
+  // Serial sessions read as /dev/ttyUSB0:115200. Remote sessions have no baud
+  // and no device node, so their endpoint is the whole label.
+  let label;
+  if (!port) {
+    label = state.sessionId.replace(/^sess_/, '').slice(0, 12);
+  } else if (isRemote) {
+    label = port;
+  } else {
+    label = `${port}:${baud || '?'}`;
+  }
+
+  els.footerSession.className = `status-item status-session ${stateClass}`;
+  els.footerSession.innerHTML = `<span class="status-dot"></span><span class="status-session-text">${escapeHtml(label)}</span>`;
+  els.footerSession.title = isRemote
+    ? `${sessionType.toUpperCase()} ${port} — ${stateLabel}`
+    : `${port || state.sessionId}${baud ? ` @ ${baud}` : ''} — ${stateLabel}`;
 }
 
 function setBusy(isBusy, label = 'Running') {
@@ -8511,20 +13045,14 @@ function setBusy(isBusy, label = 'Running') {
   updateFooterStatus();
 }
 
-function updateFooterStatus(markerCount) {
+function updateFooterStatus() {
   if (els.footerRuntime) {
     els.footerRuntime.innerHTML = state.isBusy
       ? '<span class="status-dot"></span>probeX <b>busy</b>'
       : '<span class="status-dot"></span>probeX';
   }
-  if (els.footerSession) {
-    const sessionLabel = state.sessionId ? state.sessionId : 'No session';
-    els.footerSession.innerHTML = `<span class="status-dot"></span>${escapeHtml(sessionLabel)}`;
-    els.footerSession.title = sessionLabel;
-  }
-  if (els.footerMarkers && typeof markerCount === 'number') {
-    els.footerMarkers.textContent = `Markers ${markerCount}`;
-  }
+  renderFooterSession();
+  updateFooterMarkers();
   if (els.footerMode) {
     els.footerMode.textContent = state.sendMode.toUpperCase();
   }
@@ -8634,8 +13162,9 @@ function updateTerminalSessionBadge() {
 
 function setTerminal(value) {
   state.terminalText = clampTextBuffer(value, MAX_TERMINAL_TEXT_CHARS);
-  if (state.activeTab === 'analysis' && state.activeConsoleTab === 'output') {
-    scheduleConsoleRender();
+  if (els.terminalFallback) {
+    els.terminalFallback.textContent = state.terminalText;
+    els.terminalFallback.scrollTop = els.terminalFallback.scrollHeight;
   }
 }
 
@@ -8649,6 +13178,47 @@ function clearTerminalBuffer() {
 function appendTerminal(value, addNewline = true) {
   const next = appendBoundedText(state.terminalText, value, addNewline, MAX_TERMINAL_TEXT_CHARS);
   setTerminal(next);
+  // Raw device chunks use addNewline=false and never enter the application log.
+  if (addNewline) { recordAppEvent(value); }
+}
+
+function recordAppEvent(value, sessionId = state.sessionId || '') {
+  const event = ProbexAnalysis.appEventFromNotice(value, sessionId);
+  if (!event) { return; }
+  state.events.items.push(event);
+  if (state.events.items.length > 2000) {
+    const excess = state.events.items.length - 2000;
+    state.events.items.splice(0, excess);
+    state.events.dropped += excess;
+  }
+  if (state.analysisDock.open && state.activeConsoleTab === 'output') { scheduleConsoleRender(); }
+}
+
+function filteredAppEvents() {
+  const { query, level, session, items } = state.events;
+  const needle = query.trim().toLowerCase();
+  return items.filter((event) => (
+    (!level || event.level === level)
+    && (session !== 'current' || event.sessionId === (state.sessionId || ''))
+    && (!needle || `${event.timestamp} ${event.level} ${event.source} ${event.sessionId} ${event.message}`.toLowerCase().includes(needle))
+  ));
+}
+
+function formatAppEvents(events) {
+  return events.map((event) => `${event.timestamp}  ${event.level.padEnd(5)}  [${event.source}] [${event.sessionId || 'app'}] ${event.message}`).join('\n');
+}
+
+function renderAppEvents() {
+  const events = filteredAppEvents();
+  const content = formatAppEvents(events) || 'No application events match the current filters.';
+  const scrollTop = els.analysisConsole.scrollTop;
+  if (els.analysisConsole.textContent !== content) { els.analysisConsole.textContent = content; }
+  els.analysisConsole.scrollTop = state.events.follow ? els.analysisConsole.scrollHeight : scrollTop;
+  els.eventsFollow?.setAttribute('aria-pressed', String(state.events.follow));
+  if (els.eventsFollow) { els.eventsFollow.textContent = state.events.follow ? 'Following' : 'Paused'; }
+  if (els.eventsCount) {
+    els.eventsCount.textContent = `${events.length} / ${state.events.items.length} events${state.events.dropped ? ` · ${state.events.dropped} older discarded` : ''}`;
+  }
 }
 
 /**
@@ -8781,9 +13351,20 @@ function compileHighlightRules(rules) {
   return rules.map(function(rule) {
     if (!rule || typeof rule.text !== 'string' || !rule.text.trim()) { return undefined; }
     var text = rule.text.trim();
-    var source = rule.wholeWord ? '\\b' + escapeRegex(text) + '\\b' : escapeRegex(text);
+    var source = escapeRegex(text);
+    // `\b` only works next to a word char: `\broot@OpenWrt:\b` can never match
+    // because `:` is followed by `~`. Anchor only the edges that are word chars.
+    if (rule.wholeWord) {
+      if (/^\w/.test(text)) { source = '\\b' + source; }
+      if (/\w$/.test(text)) { source = source + '\\b'; }
+    }
     try {
-      return { pattern: new RegExp(source, rule.caseSensitive ? 'g' : 'gi'), sgr: ruleToSgr(rule) };
+      return {
+        pattern: new RegExp(source, rule.caseSensitive ? 'g' : 'gi'),
+        sgr: ruleToSgr(rule),
+        prefix: rule.caseSensitive ? text : text.toLowerCase(),
+        caseSensitive: Boolean(rule.caseSensitive),
+      };
     } catch (_) { return undefined; }
   }).filter(Boolean).slice(0, 200);
 }
@@ -8940,30 +13521,102 @@ function createHighlightWriteWrapper(origWrite) {
   // carryOver holds text that doesn't end with a newline — it will be
   // prepended to the next write() call so patterns can match across
   // chunk boundaries.
+  //
+  // A write's callback is released as soon as everything the wrapper emitted
+  // for it is applied — never held for the carried tail. The device feed
+  // (writeMonitoredTerminal) waits for each callback before sending more, so
+  // holding it would stall the stream until the carry timer fired, and the tail
+  // would be flushed half-matched. The log monitor buffers unfinished lines
+  // itself, so it does not need the tail in the buffer.
   var carryOver = '';
   var flushTimer = null;
+  // Whether visible text has already been written on the current line.
+  var lineDirty = false;
+  // When the carry-over tail started being held back for a partial match.
+  var holdSince = 0;
+  var CARRY_FLUSH_MS = 60;
+  var CARRY_HOLD_MAX_MS = 400;
 
-  function flushCarryOver() {
+  function visibleText(text) {
+    return String(text || '').replace(ANSI_ANY_PATTERN, '');
+  }
+
+  function trackLineState(text) {
+    var idx = Math.max(text.lastIndexOf('\n'), text.lastIndexOf('\r'));
+    if (idx >= 0) {
+      lineDirty = visibleText(text.slice(idx + 1)).length > 0;
+    } else if (!lineDirty && visibleText(text).length > 0) {
+      lineDirty = true;
+    }
+  }
+
+  function writeApplied(text, onApplied) {
+    trackLineState(text);
+    if (typeof onApplied === 'function') { origWrite(text, onApplied); } else { origWrite(text); }
+  }
+
+  // A device prompt such as `root@OpenWrt:~# ` has no line terminator and may
+  // arrive split across reads that are further apart than CARRY_FLUSH_MS.
+  // Flushing the first half would make the match impossible, so keep holding
+  // a tail that could still grow into a rule match — only while nothing has
+  // been shown on this line yet, so interactive echo after a prompt is never
+  // delayed.
+  function carryMayCompleteMatch() {
+    if (lineDirty || !carryOver) return false;
+    var vis = visibleText(carryOver);
+    if (!vis) return false;
+    var lower = vis.toLowerCase();
+    for (var i = 0; i < state.highlightRules.length; i++) {
+      var rule = state.highlightRules[i];
+      if (!rule.prefix) continue;
+      var hay = rule.caseSensitive ? vis : lower;
+      var maxLen = Math.min(hay.length, rule.prefix.length - 1);
+      for (var len = maxLen; len > 0; len--) {
+        if (rule.prefix.startsWith(hay.slice(hay.length - len))) return true;
+      }
+    }
+    return false;
+  }
+
+  function flushCarryOver(force) {
     if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
-    if (!carryOver) return;
+    if (!carryOver) { holdSince = 0; return; }
+    if (!force && carryMayCompleteMatch()) {
+      var now = Date.now();
+      if (!holdSince) { holdSince = now; }
+      if (now - holdSince < CARRY_HOLD_MAX_MS) {
+        scheduleCarryOverFlush();
+        return;
+      }
+    }
+    holdSince = 0;
     var text = carryOver;
     carryOver = '';
-    origWrite(highlightLinePreserveSgr(text));
+    writeApplied(highlightLinePreserveSgr(text));
   }
 
   function scheduleCarryOverFlush() {
     if (flushTimer !== null) return;
-    flushTimer = setTimeout(flushCarryOver, 60);
+    flushTimer = setTimeout(function() { flushCarryOver(false); }, CARRY_FLUSH_MS);
   }
 
-  function write(data) {
-    if (!data) return;
+  function write(data, onApplied) {
+    if (!data) {
+      // Routed through xterm so it still fires after every earlier write.
+      if (typeof onApplied === 'function') { origWrite('', onApplied); }
+      return;
+    }
 
     // No highlight rules — pure passthrough
     if (state.highlightRules.length === 0) {
-      if (carryOver) { origWrite(carryOver); carryOver = ''; }
+      if (carryOver) {
+        writeApplied(carryOver);
+        carryOver = '';
+      }
       if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
-      origWrite(data);
+      holdSince = 0;
+      trackLineState(String(data));
+      origWrite(data, onApplied);
       return;
     }
 
@@ -8997,21 +13650,29 @@ function createHighlightWriteWrapper(origWrite) {
       carryOver = remainder.slice(nlIdx + 1);
       // Fresh data ended with a line terminator — cancel any pending flush
       if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
+      holdSince = 0;
     } else {
       carryOver = remainder;
     }
 
-    if (out) origWrite(out);
+    // Safety: if carryOver grows excessively, force-flush it with this write
+    if (carryOver.length > 8192) {
+      if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
+      holdSince = 0;
+      out += highlightLinePreserveSgr(carryOver);
+      carryOver = '';
+    }
+
+    if (out) {
+      writeApplied(out, onApplied);
+    } else if (typeof onApplied === 'function') {
+      origWrite('', onApplied);
+    }
 
     // Schedule a short flush for carryOver — handles interactive echoes
     // that arrive one character at a time with no line terminator.
     if (carryOver) {
       scheduleCarryOverFlush();
-    }
-
-    // Safety: if carryOver grows excessively, force-flush immediately
-    if (carryOver.length > 8192) {
-      flushCarryOver();
     }
   }
 
@@ -9063,9 +13724,11 @@ function renderLiveLineNumbers() {
   const end = start + rows - 1;
   state.xtermViewportStart = start;
   state.xtermViewportEnd = end;
-  syncXtermLineHeight();
-  // The rail positions hits in viewport coordinates, so it must follow scroll
-  // and resize as well as new data.
+  // Measured off the same terminal for the same reason: the row height has to
+  // come from the rows this loop is about to number.
+  syncXtermLineHeight(term);
+  logMonitorSyncHighlights();
+  // The row-aligned rail and gutter follow the same buffer and rendered geometry.
   scheduleTrackRailRender();
 
   const ranges = getAllSelectedRanges();
@@ -9508,6 +14171,7 @@ function addLineMark(lineNo) {
   marker.onDispose(() => handleLineMarkDisposed(mark));
   appendTerminal(`[app] marked line ${target}${mark.snippet ? ` — ${mark.snippet}` : ''}. F2 jumps between marks.`);
   renderLiveLineNumbers();
+  scheduleAnalysisRefresh();
   return mark;
 }
 
@@ -9523,6 +14187,7 @@ function removeLineMark(mark, options = {}) {
     appendTerminal(`[app] mark on line ${mark.lastLine} removed.`);
   }
   renderLiveLineNumbers();
+  scheduleAnalysisRefresh();
   return true;
 }
 
@@ -9551,6 +14216,7 @@ function handleLineMarkDisposed(mark) {
     appendTerminal(`[app] mark dropped — line ${mark.lastLine}${mark.snippet ? ` "${mark.snippet}"` : ''} left the buffer (scrollback keeps ${limit.toLocaleString()} lines; raise it in Settings to hold marks longer).`);
   }
   renderLiveLineNumbers();
+  scheduleAnalysisRefresh();
 }
 
 function jumpToLineMark(mark) {
@@ -9659,8 +14325,16 @@ function submitLineJump() {
   goToTerminalLine(lineNo);
 }
 
-// Ctrl+G is bound on the capture phase: xterm would otherwise forward it as BEL
-// (0x07) to the serial device before a bubble-phase handler on document ran.
+// Whether a window-level key binding may act on this event. The F1/F2 mark
+// steppers below still need it; the Ctrl+G binding that used to live here does
+// not, and was moved into the shared shortcut table.
+//
+// It had to move because it disagreed with that table. It ran on the capture
+// phase and rejected only `shiftKey`, so inside a terminal it claimed bare
+// Ctrl+G -- swallowing the BEL (0x07) a device is entitled to and opening the
+// go-to-line bar instead. That is exactly the bug the shared table exists to
+// prevent, and once the table knows the key, a second opinion on the same key
+// is a second place to get it wrong.
 function lineJumpShortcutApplies(event) {
   const target = event.target;
   if (target instanceof Element && els.xtermHost?.contains(target)) {
@@ -9690,21 +14364,6 @@ function bindLineJump() {
     }
   });
 
-  window.addEventListener('keydown', (event) => {
-    if (event.key.toLowerCase() !== 'g'
-      || !(event.ctrlKey || event.metaKey)
-      || event.altKey
-      || event.shiftKey) {
-      return;
-    }
-    if (!lineJumpShortcutApplies(event)) {
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    openLineJumpBar(0);
-  }, true);
-
   // F1 / F2 walk the marks. Held back until the active terminal actually has
   // one: these are real keys a device may want, and swallowing them for a
   // feature nobody is using yet is a worse trade than the menu advertising the
@@ -9731,6 +14390,180 @@ function lineMarkStepForKey(key) {
   return 0;
 }
 
+// ── Find in terminal ──────────────────────────────────────────────────
+//
+// Ported from the VS Code extension's find bar, which scans the xterm buffer
+// itself rather than going through @xterm/addon-search. That is not an
+// oversight to be corrected on the way over: the extension's package.json lists
+// the addon, but its node_modules never had it, so the buffer scan below is the
+// code path that actually runs there. Reusing the proven path also keeps the
+// desktop app's dependencies at one xterm addon instead of two.
+//
+// The scan reads the *rendered* buffer, so a match is reported at the row the
+// gutter numbers -- which is the same row Ctrl+G jumps to. That agreement is
+// the point: the line numbers are a first-class concept here, so the find bar
+// reports them rather than inventing its own numbering.
+const FIND_STATE_IDLE = { needle: '', matches: [], activeIndex: -1, refreshTimer: 0 };
+
+function findMatchesFor(term) {
+  const text = String(term || '');
+  if (!text) { return []; }
+  const buffer = activeTerminalForClipboard()?.buffer?.active;
+  if (!buffer) { return []; }
+  const needle = text.toLowerCase();
+  const matches = [];
+  // buffer.length, not baseY: the search covers the whole scrollback, including
+  // the lines scrolled out of view. Landing on an off-screen match is exactly
+  // what the jump is for.
+  for (let row = 0; row < buffer.length; row += 1) {
+    const line = buffer.getLine(row);
+    if (!line) { continue; }
+    const haystack = (typeof line.translateToString === 'function'
+      ? line.translateToString(true)
+      : line.translateBufferLineToString(true)).toLowerCase();
+    let col = haystack.indexOf(needle);
+    while (col >= 0) {
+      matches.push({ row, col, length: text.length });
+      // Step by at least one, or a zero-length needle would spin here forever.
+      col = haystack.indexOf(needle, col + Math.max(1, needle.length));
+    }
+  }
+  return matches;
+}
+
+function openFindBar() {
+  if (!els.findBar) { return; }
+  if (state.activeTab !== 'terminal') { setActiveTab('terminal'); }
+  hideFileContextMenu();
+  hideLineContextMenu();
+  els.findBar.classList.remove('hidden');
+  const input = els.findInput;
+  if (!input) { return; }
+  // A re-open keeps the term and the position: iterating on a search that is
+  // already half right is the common case, and re-typing it every time is the
+  // tax the command palette exists to remove. The text is selected so a single
+  // keystroke still replaces it.
+  input.focus();
+  input.select();
+  if (input.value) { runFind('next', true); } else { renderFindStatus(0, 0, null); }
+}
+
+function closeFindBar() {
+  els.findBar?.classList.add('hidden');
+  state.find = { ...FIND_STATE_IDLE };
+  // Drop the highlight on the way out: leaving the last match painted reads as
+  // a selection the user made, and the next click would copy it.
+  const term = activeTerminalForClipboard();
+  if (term && typeof term.clearSelection === 'function') { term.clearSelection(); }
+  if (term && typeof term.focus === 'function') { term.focus(); }
+}
+
+// `direction` is 'next' | 'previous'. `incremental` restarts from the top for a
+// freshly typed term instead of stepping on from wherever the last one landed.
+function runFind(direction, incremental = false) {
+  const needle = String(els.findInput?.value || '');
+  if (!needle) {
+    state.find = { ...FIND_STATE_IDLE };
+    renderFindStatus(0, 0, null);
+    return 0;
+  }
+  const matches = findMatchesFor(needle);
+  if (!matches.length) {
+    state.find = { needle, matches, activeIndex: -1 };
+    activeTerminalForClipboard()?.clearSelection?.();
+    renderFindStatus(0, 0, null);
+    return 0;
+  }
+  const restarted = state.find.needle !== needle || incremental || state.find.activeIndex < 0;
+  let activeIndex;
+  if (restarted) {
+    // Searching backwards should start at the bottom, so that the first hit the
+    // user sees is the one nearest the cursor they are looking at.
+    activeIndex = direction === 'previous' ? matches.length - 1 : 0;
+  } else {
+    const delta = direction === 'previous' ? -1 : 1;
+    activeIndex = (state.find.activeIndex + delta + matches.length) % matches.length;
+  }
+  state.find = { needle, matches, activeIndex };
+  const match = matches[activeIndex];
+  const term = activeTerminalForClipboard();
+  // select() is what makes the match visible; scrollTerminalToRow centres it in
+  // the viewport the same way Ctrl+G centres a line, so a hit and a jump land
+  // identically on screen.
+  if (term && typeof term.select === 'function') {
+    term.select(match.col, match.row, match.length);
+  }
+  scrollTerminalToRow(term, match.row);
+  renderFindStatus(activeIndex + 1, matches.length, match.row + 1);
+  return matches.length;
+}
+
+// The row is 1-based here because every line number the user sees is: the
+// gutter, the go-to-line range and the mark list all count from 1.
+function renderFindStatus(ordinal, total, lineNo) {
+  const el = els.findStatus;
+  if (!el) { return; }
+  if (!total) {
+    el.textContent = '0/0';
+    el.classList.add('is-empty');
+    return;
+  }
+  el.textContent = lineNo ? `${ordinal}/${total} · L${lineNo.toLocaleString()}` : `${ordinal}/${total}`;
+  el.classList.remove('is-empty');
+}
+
+// Counting has to follow the log, since the terminal keeps receiving data while
+// the bar is open and the scrollback keeps trimming. Debounced: a burst of
+// serial output would otherwise re-scan the whole buffer per chunk.
+function scheduleFindRefresh() {
+  if (!els.findBar || els.findBar.classList.contains('hidden')) { return; }
+  if (!String(els.findInput?.value || '')) { return; }
+  if (state.find.refreshTimer) { clearTimeout(state.find.refreshTimer); }
+  state.find.refreshTimer = setTimeout(() => {
+    state.find.refreshTimer = 0;
+    refreshFindCount();
+  }, 300);
+}
+
+// Re-counts without moving the selection: the user is reading a match, and a new
+// line arriving elsewhere in the buffer must not yank them off it.
+function refreshFindCount() {
+  const needle = String(els.findInput?.value || '');
+  if (!needle) { return; }
+  const matches = findMatchesFor(needle);
+  const activeIndex = matches.length
+    ? Math.min(Math.max(state.find.activeIndex, 0), matches.length - 1)
+    : -1;
+  state.find = {
+    needle,
+    matches,
+    activeIndex,
+    refreshTimer: state.find.refreshTimer,
+  };
+  const lineNo = activeIndex >= 0 ? matches[activeIndex].row + 1 : null;
+  renderFindStatus(activeIndex + 1, matches.length, lineNo);
+}
+
+function bindFind() {
+  els.findPrevBtn?.addEventListener('click', () => runFind('previous'));
+  els.findNextBtn?.addEventListener('click', () => runFind('next'));
+  els.findCloseBtn?.addEventListener('click', () => closeFindBar());
+  els.findInput?.addEventListener('input', () => runFind('next', true));
+  els.findInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
+      runFind(event.shiftKey ? 'previous' : 'next');
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeFindBar();
+    }
+  });
+}
+
 function showLineNumberContextMenu(x, y, lineNo) {
   const menu = els.lineContextMenu;
   if (!menu) {
@@ -9749,7 +14582,7 @@ function showLineNumberContextMenu(x, y, lineNo) {
     <button class="line-context-menu-item" data-line-action="mark" type="button"${disabled}>${marked ? 'Unmark this line' : 'Mark this line'}<span class="line-context-menu-key">${iconMarkup(marked ? 'star-fill' : 'star')}</span></button>
     <button class="line-context-menu-item" data-line-action="select" type="button"${disabled}>Select this line</button>
     <button class="line-context-menu-item" data-line-action="copy" type="button"${disabled}>Copy line text</button>
-    <button class="line-context-menu-item" data-line-action="goto" type="button">Go to line…<span class="line-context-menu-key">Ctrl+G</span></button>
+    <button class="line-context-menu-item" data-line-action="goto" type="button">Go to line…<span class="line-context-menu-key">${terminalShortcutLabel('G')}</span></button>
     ${marks.length ? `
       <div class="line-context-menu-label is-separated">Marks · ${marks.length}</div>
       <div class="line-mark-pills">
@@ -10094,8 +14927,7 @@ function buildConsoleExportContent(content, options = {}) {
   const headerLines = [
     '# probeX Desktop Log',
     `# Console: ${tab}`,
-    `# Port: ${port}`,
-    `# Baudrate: ${baudrate}`,
+    ...(tab === 'events' ? [] : [`# Port: ${port}`, `# Baudrate: ${baudrate}`]),
     `# Exported: ${new Date().toISOString()}`,
   ];
   const ranges = Array.isArray(options.ranges) ? options.ranges : [];
@@ -10119,8 +14951,34 @@ function buildRangeFileSuffix(tab, ranges) {
   return `-R${ranges.length}`;
 }
 
-function syncXtermLineHeight() {
-  const nextHeight = measureXtermCellHeight();
+// The height of one row of `term`, or 0 when nothing can answer for it.
+//
+// Always the *given* terminal's own cell: `els.xtermHost` holds every session's
+// terminal at once, and the one that booted the panel keeps its place at the
+// front of the DOM while a session's terminal is on screen. Measuring the host
+// therefore found that hidden element, whose rows are 0 tall inside a
+// `display: none` slot, and every caller fell back to its last known number.
+//
+// xterm's renderer dimension is the row height by definition — it is the value
+// xterm writes onto every row element — and it survives a panel that is not on
+// screen, where no DOM measurement can be taken at all.
+function measureTerminalCellHeight(term) {
+  const dims = term?._core?._renderService?.dimensions;
+  const rendered = Number(dims?.css?.cell?.height || 0);
+  if (rendered > 0) {
+    return rendered;
+  }
+  const rowsEl = term?.element?.querySelector('.xterm-rows');
+  if (!rowsEl) {
+    return 0;
+  }
+  const rows = Math.max(1, Number(term?.rows || 1));
+  const height = rowsEl.getBoundingClientRect().height / rows;
+  return Number.isFinite(height) && height > 0 ? height : 0;
+}
+
+function syncXtermLineHeight(term) {
+  const nextHeight = measureTerminalCellHeight(term) || getXtermCellHeight();
   if (!nextHeight || !els.xtermLineNumbers) {
     return;
   }
@@ -10131,35 +14989,13 @@ function syncXtermLineHeight() {
   els.xtermLineNumbers.style.setProperty('--xterm-cell-height', `${nextHeight}px`);
 }
 
-function measureXtermCellHeight() {
-  const rowsEl = els.xtermHost?.querySelector('.xterm-rows');
-  const rows = Math.max(1, Number(xterm?.rows || 1));
-  if (!rowsEl) {
-    return getXtermCellHeight();
-  }
-  const height = rowsEl.getBoundingClientRect().height / rows;
-  return Number.isFinite(height) && height > 0 ? height : getXtermCellHeight();
-}
-
 function getXtermCellHeight() {
   return state.xtermCellHeight > 0 ? state.xtermCellHeight : 15;
 }
 
-function setDeviceConsole(value) {
-  state.deviceText = clampTextBuffer(value, MAX_DEVICE_TEXT_CHARS);
-  if (state.activeTab === 'analysis' && state.activeConsoleTab === 'device') {
-    scheduleConsoleRender();
-  }
-}
-
-function appendDeviceLog(value, addNewline = true) {
-  const next = appendBoundedText(state.deviceText, value, addNewline, MAX_DEVICE_TEXT_CHARS);
-  setDeviceConsole(next);
-}
-
 function setAiTrace(value) {
   state.aiTraceText = clampTextBuffer(value, MAX_AI_TRACE_TEXT_CHARS);
-  if (state.activeTab === 'analysis' && state.activeConsoleTab === 'ai') {
+  if (state.analysisDock.open && state.activeConsoleTab === 'ai') {
     scheduleConsoleRender();
   }
 }
@@ -10179,16 +15015,212 @@ function scheduleConsoleRender() {
   });
 }
 
+/**
+ * Does the active dock view render its content into #analysis-console? True for
+ * Events and AI Trace; false for the rendered detail views.
+ * Kept beside the list it reads so the shortcut handler
+ * and renderConsole use one definition of "the console is on screen".
+ */
+function analysisConsoleShowsText() {
+  return !DETAIL_CONSOLE_TABS.includes(state.activeConsoleTab);
+}
+
+function scheduleAnalysisRefresh() {
+  if (state.analysis.refreshTimer) { return; }
+  state.analysis.refreshTimer = setTimeout(() => {
+    state.analysis.refreshTimer = 0;
+    refreshAnalysisSnapshot();
+    if (state.analysisDock.open) { scheduleConsoleRender(); }
+  }, 120);
+}
+
+function refreshAnalysisSnapshot() {
+  const analysis = state.analysis;
+  const term = activeTerminalForJump();
+  const buffer = term?.buffer?.active;
+  analysis.term = term;
+  analysis.lines = [];
+  analysis.problems = [];
+  analysis.markers = [];
+  const length = terminalLineCount(term);
+  if (length && typeof buffer?.getLine === 'function') {
+    const end = length;
+    for (let row = 0; row < end; row += 1) {
+      const start = row;
+      let line = '';
+      do {
+        const wraps = row + 1 < end && buffer.getLine(row + 1)?.isWrapped;
+        line += buffer.getLine(row)?.translateToString(!wraps) || '';
+        if (!wraps) { break; }
+        row += 1;
+      } while (row < end);
+      const entry = { row: start, line, term, buffer };
+      analysis.lines.push(entry);
+      for (const problem of ProbexAnalysis.matchProblems(line)) {
+        analysis.problems.push({ ...entry, ...problem });
+      }
+      for (const marker of ProbexAnalysis.matchMarkers(line)) {
+        analysis.markers.push({ ...entry, ...marker, source: ProbexAnalysis.phaseLabel(marker.phase) });
+      }
+    }
+    const cursorRow = buffer.baseY + buffer.cursorY;
+    while (analysis.lines.length && analysis.lines.at(-1).row > cursorRow && !analysis.lines.at(-1).line) {
+      analysis.lines.pop();
+    }
+  }
+  updateAnalysisBadges();
+}
+
+function analysisMarkerEntries() {
+  const entries = [...state.analysis.markers];
+  const term = activeTerminalForJump();
+  for (const match of state.logMonitor.matches) {
+    const resolved = logMonitorResolvePosition(match.position);
+    if (resolved.term !== term || resolved.row < 0) { continue; }
+    entries.push({
+      row: resolved.row, term, buffer: term.buffer.active, line: match.line, source: 'Log Monitor',
+      name: logMonitorGroupsForMatch(match).map((group) => group.name || group.text).join(', ') || 'Monitor hit',
+    });
+  }
+  for (const { mark, row } of activeLineMarkEntries()) {
+    entries.push({ row, term, buffer: term.buffer.active, name: mark.snippet || 'Manual mark', source: 'Manual', line: terminalLineText(term, row + 1) });
+  }
+  return entries.sort((a, b) => a.row - b.row);
+}
+
+function disposeAnalysisAnchors() {
+  for (const marker of state.analysis.anchors) { marker?.dispose(); }
+  state.analysis.anchors = [];
+  state.analysis.renderedTerm = null;
+  state.analysis.renderedBuffer = null;
+}
+
+function jumpToAnalysisEntry(entry, marker) {
+  const term = activeTerminalForJump();
+  if (term !== entry.term) {
+    appendTerminal('[analysis] This result belongs to another terminal. Select its session first.');
+    return;
+  }
+  if (term?.buffer?.active !== entry.buffer) {
+    appendTerminal('[analysis] The terminal buffer has changed. Refresh the results and try again.');
+    return;
+  }
+  if (state.analysisDock.maximized) { setAnalysisDockMaximized(false); }
+  setActiveTab('terminal');
+  const row = marker && !marker.isDisposed ? marker.line : -1;
+  if (row < 0 || !scrollTerminalToRow(term, row)) {
+    appendTerminal('[analysis] This line is no longer available. Refresh the results and try again.');
+    return;
+  }
+  flashLineJumpTarget(row + 1);
+}
+
+function renderAnalysisResults() {
+  if (!els.analysisDetail) { return; }
+  if (!state.analysisDock.open) {
+    disposeAnalysisAnchors();
+    return;
+  }
+  els.analysisConsole?.classList.add('hidden');
+  els.analysisDetail.classList.remove('hidden');
+  const analysis = state.analysis;
+  const tab = state.activeConsoleTab;
+  let entries = [];
+  let note = '';
+  let summary = '';
+  let filterError = false;
+  if (tab === 'filter') {
+    const filter = analysis.filter;
+    const compiled = ProbexAnalysis.compileFilter(filter);
+    filterError = Boolean(compiled.error);
+    els.analysisFilterCase?.setAttribute('aria-pressed', String(filter.caseSensitive));
+    els.analysisFilterRegex?.setAttribute('aria-pressed', String(filter.regex));
+    els.analysisFilterEnabled?.setAttribute('aria-pressed', String(filter.enabled));
+    if (els.analysisFilterState) { els.analysisFilterState.textContent = filter.enabled ? 'On' : 'Off'; }
+    els.analysisFilterInput?.setAttribute('aria-invalid', String(Boolean(compiled.error)));
+    if (compiled.error) { note = compiled.error; }
+    else if (!filter.enabled) { note = 'Filter is off. Enter a query or turn it on to filter the retained terminal output.'; }
+    else if (!compiled.terms.length) { note = 'Enter words, "quoted phrases", or -exclude terms. All include terms must match.'; }
+    else {
+      entries = analysis.lines.filter((entry) => compiled.test(entry.line));
+      if (!entries.length) { note = 'No matching lines in the retained terminal output.'; }
+    }
+    if (els.analysisFilterCount) {
+      els.analysisFilterCount.textContent = `${entries.length} matches · ${analysis.lines.length} lines`;
+    }
+  } else {
+    const query = analysis.query.trim().toLowerCase();
+    const source = tab === 'problems' ? analysis.problems : analysisMarkerEntries();
+    entries = source.filter((entry) => (
+      (!query || `${entry.name} ${entry.source || ''} ${entry.line}`.toLowerCase().includes(query))
+      && (tab !== 'problems' || !analysis.severity || entry.severity === analysis.severity)
+    ));
+    if (tab === 'problems') {
+      entries.sort((a, b) => ProbexAnalysis.SEVERITY_ORDER.indexOf(a.severity)
+        - ProbexAnalysis.SEVERITY_ORDER.indexOf(b.severity) || a.row - b.row);
+    }
+    summary = `${entries.length} ${tab} · ${analysis.lines.length} retained lines · Current terminal`;
+    if (!entries.length) {
+      note = source.length ? 'No results match the current search.'
+        : tab === 'problems' ? 'No problems detected. Known failures, errors and warnings appear here as output arrives.'
+          : 'No markers detected. Boot stages, manual marks and Log Monitor hits appear here.';
+    }
+  }
+  // Only displayed rows own anchors; counts still cover all retained matches.
+  const shown = tab === 'problems' ? entries.slice(0, 200) : entries.slice(-200);
+  let html = summary ? `<div class="analysis-results-summary">${escapeHtml(summary)}</div>` : '';
+  if (entries.length > shown.length) {
+    html += `<div class="analysis-results-summary">Showing ${shown.length} of ${entries.length} results. Narrow the search to see others.</div>`;
+  }
+  if (note) {
+    html += `<div class="analysis-empty"${filterError ? ' role="alert"' : ''}>${escapeHtml(note)}</div>`;
+  }
+  for (let index = 0; index < shown.length; index += 1) {
+    const entry = shown[index];
+    html += `<button type="button" class="analysis-result" data-analysis-index="${index}" title="${escapeHtml(entry.line)}">`;
+    html += `<span class="analysis-result-line">L${entry.row + 1}</span>`;
+    if (entry.name) {
+      html += `<span class="analysis-result-kind ${entry.severity ? `scan-sev-${entry.severity.toLowerCase()}` : ''}">${escapeHtml(entry.severity || entry.source)}</span>`;
+      html += `<span class="analysis-result-name">${escapeHtml(entry.name)}</span>`;
+    }
+    html += `<span class="analysis-result-text">${escapeHtml(entry.line)}</span>`;
+    if (entry.hint) { html += `<span class="analysis-result-hint">${escapeHtml(entry.hint)}</span>`; }
+    html += '</button>';
+  }
+  if (els.analysisDetail.innerHTML === html && analysis.renderedTerm === analysis.term
+      && analysis.renderedBuffer === analysis.term?.buffer?.active
+      && analysis.anchors.every((marker) => marker && !marker.isDisposed)) { return; }
+  disposeAnalysisAnchors();
+  els.analysisDetail.innerHTML = html;
+  analysis.renderedTerm = analysis.term;
+  analysis.renderedBuffer = analysis.term?.buffer?.active;
+  els.analysisDetail.querySelectorAll('[data-analysis-index]').forEach((button) => {
+    const entry = shown[Number(button.dataset.analysisIndex)];
+    const buffer = entry.term?.buffer?.active;
+    const marker = buffer && entry.term?.registerMarker?.(entry.row - (buffer.baseY + buffer.cursorY));
+    analysis.anchors.push(marker);
+    button.addEventListener('click', () => jumpToAnalysisEntry(entry, marker));
+  });
+}
+
 function renderConsole() {
   if (!els.analysisConsole) {
     return;
   }
-  if (state.activeConsoleTab === 'monitor') {
-    renderMonitorTab();
-    return;
-  }
-  if (state.activeConsoleTab === 'scan') {
-    renderScanTab();
+  const tab = state.activeConsoleTab;
+  const isFilter = tab === 'filter';
+  const isSearchable = ['problems', 'markers', 'scan'].includes(tab);
+  const isEvents = tab === 'output';
+  els.eventsToolbar?.classList.toggle('hidden', !isEvents);
+  els.analysisFilterBar?.classList.toggle('hidden', !isFilter);
+  els.analysisSearchBar?.classList.toggle('hidden', !isSearchable);
+  els.analysisSeverity?.classList.toggle('hidden', !['problems', 'scan'].includes(tab));
+  els.analysisProblemSource?.classList.toggle('hidden', !['problems', 'scan'].includes(tab));
+  if (els.analysisProblemSource) { els.analysisProblemSource.value = tab === 'scan' ? 'scan' : 'problems'; }
+  els.analysisDockBody?.classList.toggle('has-analysis-toolbar', isFilter || isSearchable || isEvents);
+  if (!analysisConsoleShowsText()) {
+    if (['problems', 'markers', 'filter'].includes(tab)) { renderAnalysisResults(); }
+    else if (tab === 'scan') { renderScanTab(); } else { renderMonitorTab(); }
     return;
   }
   // Show text console, hide detail view
@@ -10196,12 +15228,8 @@ function renderConsole() {
   if (els.analysisDetail) {
     els.analysisDetail.classList.add('hidden');
   }
-  const content = state.activeConsoleTab === 'device'
-    ? state.deviceText
-    : state.activeConsoleTab === 'ai'
-      ? state.aiTraceText
-      : state.terminalText;
-  els.analysisConsole.textContent = content;
+  if (isEvents) { renderAppEvents(); return; }
+  els.analysisConsole.textContent = state.aiTraceText;
   els.analysisConsole.scrollTop = els.analysisConsole.scrollHeight;
 }
 
@@ -10219,35 +15247,41 @@ function renderMonitorTab() {
 
   // Stats bar
   html += '<div class="monitor-stats-bar">';
-  html += `<span class="monitor-stat">Keywords: <strong>${keywords.length}</strong></span>`;
+  html += `<span class="monitor-stat">Strings: <strong>${keywords.length}</strong></span>`;
   html += `<span class="monitor-stat">Hits: <strong>${totalHits}</strong></span>`;
   html += `<span class="monitor-stat">Lines: <strong>${state.logMonitor.totalLines}</strong></span>`;
   html += `<span class="monitor-stat">Status: <strong class="${state.logMonitor.enabled ? 'monitor-active' : 'monitor-idle'}">${state.logMonitor.enabled ? '<span class="status-dot"></span>Active' : '<span class="status-dot is-idle"></span>Idle'}</strong></span>`;
   html += '</div>';
 
   if (!matches.length) {
-    html += '<div class="empty-note" style="margin-top:16px;">No keyword matches yet. Add keywords in the Log Monitor sidebar and keep tracking.</div>';
+    html += '<div class="empty-note" style="margin-top:16px;">No matches yet. Add strings in the Log Monitor sidebar and start tracking.</div>';
   } else {
     html += '<div class="monitor-timeline">';
     html += '<div class="monitor-timeline-head">';
     html += '<span class="monitor-col-ln">Line</span>';
-    html += '<span class="monitor-col-kw">Keyword</span>';
+    html += '<span class="monitor-col-kw">Strings</span>';
     html += '<span class="monitor-col-text">Matched Line</span>';
     html += '</div>';
     const recent = matches.slice(-200);
     for (let i = recent.length - 1; i >= 0; i--) {
       const m = recent[i];
       const lineLabel = logMonitorLineLabel(m.position);
-      html += `<div class="monitor-timeline-row" data-line="${lineLabel}">`;
+      html += `<button type="button" class="monitor-timeline-row" data-match-index="${matches.length - recent.length + i}">`;
       html += `<span class="monitor-col-ln">${lineLabel}</span>`;
-      html += `<span class="monitor-col-kw">${escapeHtml((m.matchedKeywords || []).join(', '))}</span>`;
+      html += `<span class="monitor-col-kw">${logMonitorGroupLabels(m)}</span>`;
       html += `<span class="monitor-col-text">${escapeHtml(m.line.length > 100 ? m.line.slice(0, 100) + '…' : m.line)}</span>`;
-      html += '</div>';
+      html += '</button>';
     }
     html += '</div>';
   }
   html += '</div>';
   els.analysisDetail.innerHTML = html;
+  els.analysisDetail.querySelectorAll('[data-match-index]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const match = state.logMonitor.matches[Number(button.dataset.matchIndex)];
+      if (match) { jumpToTrackMatch(match); }
+    });
+  });
 }
 
 function renderScanTab() {
@@ -10256,17 +15290,22 @@ function renderScanTab() {
   els.analysisDetail.classList.remove('hidden');
 
   const scan = state.latestScan;
+  const query = state.analysis.query.trim().toLowerCase();
+  const filteredEvents = (scan?.events || []).filter((event) => (
+    (!state.analysis.severity || event.severity === state.analysis.severity)
+    && (!query || `${event.name} ${event.line}`.toLowerCase().includes(query))
+  ));
   let html = '<div class="monitor-tab">';
 
   if (!scan) {
-    html += '<div class="empty-note" style="margin-top:16px;">No scan results. Run "Scan Log for Failures" (Ctrl+Shift+S) to analyze the current log.</div>';
-  } else if (!scan.events || !scan.events.length) {
+    html += '<div class="empty-note" style="margin-top:16px;">No scan results. Run "Scan Log for Failures" (' + terminalShortcutLabel('S') + ') to analyze the current log.</div>';
+  } else if (!filteredEvents.length) {
     html += `<div class="monitor-stats-bar"><span class="monitor-stat">Scanned: <strong>${scan.scannedLines || 0}</strong> lines</span></div>`;
-    html += '<div class="empty-note" style="margin-top:16px;">No known failure patterns detected.</div>';
+    html += `<div class="empty-note" style="margin-top:16px;">${scan.events?.length ? 'No scan results match the current search.' : 'No known failure patterns detected.'}</div>`;
   } else {
     // Group by severity
     const groups = { Critical: [], High: [], Medium: [], Low: [] };
-    for (const ev of scan.events) {
+    for (const ev of filteredEvents) {
       const sev = ev.severity || 'Low';
       if (groups[sev]) groups[sev].push(ev);
       else groups.Low.push(ev);
@@ -10274,7 +15313,8 @@ function renderScanTab() {
 
     html += `<div class="monitor-stats-bar">`;
     html += `<span class="monitor-stat">Scanned: <strong>${scan.scannedLines || 0}</strong> lines</span>`;
-    html += `<span class="monitor-stat">Events: <strong>${scan.events.length}</strong></span>`;
+    html += `<span class="monitor-stat">Events: <strong>${filteredEvents.length}</strong></span>`;
+    html += '<span class="monitor-stat">Last manual scan · line numbers refer to the scanned text</span>';
     html += '</div>';
 
     for (const [severity, events] of Object.entries(groups)) {
@@ -10298,15 +15338,34 @@ function renderScanTab() {
   els.analysisDetail.innerHTML = html;
 }
 
-function setConsoleTab(tab) {
+function setConsoleTab(tab, { focus = false } = {}) {
+  if (tab === 'device' || tab === 'events') { tab = 'output'; }
+  disposeAnalysisAnchors();
   state.activeConsoleTab = tab;
+  if (['problems', 'markers', 'filter'].includes(tab)) { refreshAnalysisSnapshot(); }
+  let active = null;
+  const visibleTab = els.consoleTabs.some((item) => item.dataset.consoleTab === tab)
+    ? tab : tab === 'scan' ? 'problems' : tab === 'monitor' ? 'markers' : tab;
   els.consoleTabs.forEach((item) => {
-    item.classList.toggle('is-active', item.dataset.consoleTab === tab);
+    const selected = item.dataset.consoleTab === visibleTab;
+    item.classList.toggle('is-active', selected);
+    // The three pieces of the tab pattern move together, or the roles describe a
+    // state the panel is not in: aria-selected names the chosen view, only the
+    // chosen tab stays in the tab order (roving tabindex), and the panel points
+    // back at the tab that labels it. All of it is written here, the single
+    // place a tab can change.
+    item.setAttribute('aria-selected', selected ? 'true' : 'false');
+    item.setAttribute('tabindex', selected ? '0' : '-1');
+    if (selected) { active = item; }
   });
+  if (els.analysisDockBody && active?.id) {
+    els.analysisDockBody.setAttribute('aria-labelledby', active.id);
+  }
+  if (focus) { active?.focus?.(); }
   scheduleConsoleRender();
 }
 
-// The assistant panel takes up to 320px out of the workspace. Below this much
+// The assistant panel takes ~320px (or its dragged width) out of the workspace. Below this much
 // left over, the terminal is too cramped to read, so the sidebar — which is
 // 272px of navigation, not debug surface — folds instead of the terminal.
 const MIN_WORKSPACE_WITH_PANEL = 560;
@@ -10344,6 +15403,55 @@ function toggleConsolePanel() {
   fitAllTerminals();
 }
 
+// ── Settings categories ────────────────────────────────────────────────
+// The dialog sorts its controls into sidebar sections; the nav picks which
+// section's groups are on screen. The header search cuts across that: while
+// a query is live every section with a match shows at once, so the result
+// list reads top to bottom instead of hiding behind the nav.
+function setSettingsSection(sectionId) {
+  document.querySelectorAll('#settings-nav .settings-nav-item').forEach((item) => {
+    const active = item.dataset.settingsSection === sectionId;
+    item.classList.toggle('is-active', active);
+    if (active) item.setAttribute('aria-current', 'true');
+    else item.removeAttribute('aria-current');
+  });
+  document.querySelectorAll('#settings-content .settings-section').forEach((section) => {
+    section.classList.toggle('is-active', section.dataset.settingsSection === sectionId);
+  });
+}
+
+function filterSettingsSections(query) {
+  const q = String(query || '').trim().toLowerCase();
+  const content = els.settingsContent;
+  if (!content) return;
+  content.classList.toggle('is-searching', Boolean(q));
+  let matches = 0;
+  content.querySelectorAll('.settings-section').forEach((section) => {
+    let sectionHits = 0;
+    section.querySelectorAll('.settings-group').forEach((group) => {
+      const head = group.querySelector('.settings-group-head');
+      // A hit on the group title counts as a hit on every row it holds.
+      const headHit = Boolean(q)
+        && String(head ? head.textContent : '').toLowerCase().includes(q);
+      let groupHits = 0;
+      group.querySelectorAll('.settings-row, .settings-block').forEach((row) => {
+        const hit = !q || headHit || String(row.textContent).toLowerCase().includes(q);
+        row.classList.toggle('hidden', Boolean(q) && !hit);
+        if (hit) groupHits += 1;
+      });
+      group.classList.toggle('hidden', Boolean(q) && groupHits === 0);
+      sectionHits += groupHits;
+    });
+    section.classList.toggle('has-match', sectionHits > 0);
+    matches += sectionHits;
+  });
+  if (els.settingsEmptyNote) {
+    const empty = Boolean(q) && matches === 0;
+    els.settingsEmptyNote.classList.toggle('hidden', !empty);
+    if (empty) els.settingsEmptyNote.textContent = `No settings match "${String(query).trim()}".`;
+  }
+}
+
 function openSettingsModal() {
   refreshSettingsElementRefs();
   // Sync reconnect fields from state
@@ -10352,15 +15460,10 @@ function openSettingsModal() {
   if (els.settingReconnectAttempts) els.settingReconnectAttempts.value = state.serialConfig.reconnectMaxAttempts;
   els.settingsModal?.classList.remove('hidden');
   // Render highlight rules editor
-  if (!state.rawHighlightRules || !state.rawHighlightRules.length) {
-    // Seed from profile if available, otherwise from embedded defaults
-    var profileRules = state.profile.settings?.highlightRules;
-    state.rawHighlightRules = (Array.isArray(profileRules) && profileRules.length > 0)
-      ? profileRules.slice()
-      : DEFAULT_HIGHLIGHT_RULES.map(function(r) { return Object.assign({}, r); });
-  }
   renderHighlightRules();
-  els.exportDirInput?.focus();
+  // Land on the search field: the dialog is modal, so keystrokes belong to
+  // the settings page rather than whatever sat under it.
+  els.settingsSearchInput?.focus();
 }
 
 function closeSettingsModal() {
@@ -10382,7 +15485,7 @@ function getPaletteCommands() {
     { id: 'close-session', title: 'Close Session', description: 'Remove active session from list', action: () => void closeSession() },
 
     // ── Terminal / Display ────────────────────────────────────────────────
-    { id: 'clear-xterm', title: 'Clear Terminal', description: 'Clear xterm display', shortcut: 'Ctrl+L', action: () => { clearTerminals(); } },
+    { id: 'clear-xterm', title: 'Clear Terminal', description: 'Clear xterm display', shortcut: terminalShortcutLabel('L'), action: () => { runAppShortcut('clear'); } },
     { id: 'clear', title: 'Clear Output Buffer', description: 'Clear terminal log buffer', action: () => { clearTerminalBuffer(); } },
     { id: 'toggle-at', title: 'Toggle AT Panel', description: 'Show or hide AT command composer', action: () => { setAtPanelVisible(!state.atPanelVisible); void saveProfile(); } },
     { id: 'toggle-sidebar', title: 'Toggle Sidebar', description: 'Collapse or expand the sidebar', action: () => toggleSidebar() },
@@ -10398,20 +15501,23 @@ function getPaletteCommands() {
     { id: 'scan', title: 'Scan Log for Failures', description: 'Run pattern matching analysis', shortcut: 'Ctrl+Shift+S', action: () => void scanCurrentLog() },
     { id: 'monitor-toggle', title: 'Toggle Log Monitor', description: 'Start/stop keyword monitoring', shortcut: 'Ctrl+Shift+M', action: () => logMonitorToggle() },
     { id: 'monitor-export', title: 'Export Monitor Report', description: 'Save monitor results as markdown', action: () => void logMonitorExport() },
+    { id: 'auto-reply-toggle', title: 'Toggle Auto Reply', description: 'Answer matched prompts on the active session automatically', action: () => autoReplyToggle() },
     { id: 'clear-range', title: 'Clear Line Selections', description: 'Clear all line-number range selections', action: () => { clearLineSelection(); syncLineSelectionControls(); } },
-    { id: 'go-to-line', title: 'Go to Line…', description: 'Jump the terminal to a line number', shortcut: 'Ctrl+G', action: () => openLineJumpBar(0) },
+    { id: 'go-to-line', title: 'Go to Line…', description: 'Jump the terminal to a line number', shortcut: terminalShortcutLabel('G'), action: () => { runAppShortcut('go-to-line'); } },
+    { id: 'find-in-terminal', title: 'Find in Terminal…', description: 'Search the whole scrollback and jump between matches', shortcut: terminalShortcutLabel('F'), action: () => openFindBar() },
     { id: 'next-line-mark', title: 'Jump to Next Mark', description: 'Walk forward through the lines marked in the terminal', shortcut: 'F2', action: () => stepLineMark(1) },
     { id: 'previous-line-mark', title: 'Jump to Previous Mark', description: 'Walk back through the lines marked in the terminal', shortcut: 'F1', action: () => stepLineMark(-1) },
     { id: 'clear-line-marks', title: 'Clear Line Marks', description: 'Drop every mark made on the active terminal', action: () => clearLineMarks() },
 
-    // ── Navigation ────────────────────────────────────────────────────────
+    // ── Navigation ───────────────────────────────────────────────────────
+    { id: 'go-home', title: 'Go to Home', description: 'Open the quick-navigation start view', action: () => setActiveTab('home') },
     { id: 'tab-terminal', title: 'Terminal Tab', description: 'Switch to terminal view', shortcut: 'Ctrl+1', action: () => setActiveTab('terminal') },
-    { id: 'tab-analysis', title: 'Analysis Tab', description: 'Switch to analysis view', shortcut: 'Ctrl+2', action: () => setActiveTab('analysis') },
+    { id: 'tab-analysis', title: 'Toggle Analysis Panel', description: 'Show or hide the analysis panel below the workspace', shortcut: 'Ctrl+2', action: () => toggleAnalysisDock() },
     { id: 'sms-pdu', title: 'SMS PDU Tool', description: 'Encode / decode SMS PDU hex strings', action: () => { setActiveTab('sms-pdu'); highlightRailAction('sms-pdu'); } },
     { id: 'file-xfer', title: 'File Transfer', description: 'FTP / SFTP file operations', action: () => { setActiveTab('file-xfer'); highlightRailAction('file-xfer'); } },
     { id: 'usb-tree', title: 'USB Device Tree', description: 'Topology, serial roles and the evidence behind them', action: () => { setActiveTab('usb-tree'); highlightRailAction('usb-tree'); } },
     { id: 'usb-tree-refresh', title: 'Rescan USB Bus', description: 'Rebuild the USB device tree', action: () => { setActiveTab('usb-tree'); highlightRailAction('usb-tree'); void loadUsbTree(true); } },
-    { id: 'focus-input', title: 'Focus Command Input', description: 'Jump to AT command input', shortcut: 'Ctrl+K', action: () => { els.terminalInput?.focus(); els.terminalInput?.select(); } },
+    { id: 'focus-input', title: 'Focus Command Input', description: 'Jump to AT command input', shortcut: terminalShortcutLabel('K'), action: () => { runAppShortcut('focus-input'); } },
 
     // ── Settings ──────────────────────────────────────────────────────────
     { id: 'settings', title: 'Open Settings', description: 'Open runtime preferences', shortcut: 'Ctrl+3', action: () => openSettingsModal() },
@@ -10792,33 +15898,10 @@ function hydrateExplorerFromActiveSsh() {
 
 function hydrateExplorerFromFileTransfer() {
   if (els.explorerPath && els.fxCurrentPath) els.explorerPath.value = els.fxCurrentPath.value || '.';
-  if (els.explorerPassword && els.fxPassword) els.explorerPassword.value = els.fxPassword.value || '';
-  if (els.explorerKeyFile && els.fxKeyFile) els.explorerKeyFile.value = els.fxKeyFile.value || '';
-  updateExplorerTarget();
-}
-
-function syncExplorerCredentialsToFileTransfer() {
-  setFxProto('sftp');
-  if (els.fxPassword && els.explorerPassword) els.fxPassword.value = els.explorerPassword.value || '';
-  if (els.fxKeyFile && els.explorerKeyFile) els.fxKeyFile.value = els.explorerKeyFile.value || '';
-  updateExplorerTarget();
-}
-
-function updateExplorerTarget(note = '') {
-  if (!els.explorerTarget) return;
-  const host = (els.fxHost?.value || '').trim();
-  const port = els.fxPort?.value || '22';
-  const user = (els.fxUser?.value || '').trim();
-  if (!host) {
-    els.explorerTarget.textContent = note || 'No SSH target.';
-    return;
-  }
-  els.explorerTarget.textContent = `${user ? user + '@' : ''}${host}:${port}${note ? ' · ' + note : ''}`;
 }
 
 async function explorerBrowse(pathOverride = null) {
   setFxProto('sftp');
-  syncExplorerCredentialsToFileTransfer();
   const pathValue = pathOverride ?? (els.explorerPath?.value || els.fxCurrentPath?.value || '.');
   if (els.fxCurrentPath) els.fxCurrentPath.value = String(pathValue || '.').trim() || '.';
   if (els.fxListPath) els.fxListPath.value = els.fxCurrentPath?.value || '.';
@@ -10826,8 +15909,7 @@ async function explorerBrowse(pathOverride = null) {
   renderExplorerTree([], 'Loading...');
   const { proto, body } = fxBuildBody();
   if (proto !== 'sftp' || !body.host) {
-    renderExplorerTree([], 'Use an active SSH session or fill SFTP target first.');
-    updateExplorerTarget('No target');
+    renderExplorerTree([], 'Use an active SSH session or set an SFTP target in File Transfer first.');
     return;
   }
   body.path = els.explorerPath?.value || '.';
@@ -10840,10 +15922,8 @@ async function explorerBrowse(pathOverride = null) {
     renderExplorerTree(null, '');
     renderFxTree(result.entries || [], '');
     showFxOutput(els.fxListOutput, formatFxListing(result.entries || []));
-    updateExplorerTarget();
   } catch (err) {
     renderExplorerTree([], explorerErrorMessage(err));
-    updateExplorerTarget('Browse failed');
   }
 }
 
@@ -10853,7 +15933,7 @@ function explorerErrorMessage(err) {
     return 'SFTP browse timed out. Check password/key, network, and SFTP service.';
   }
   if (/permission denied|authentication|password|publickey|batchmode/i.test(message)) {
-    return 'SFTP authentication failed. Active SSH reuse may be unavailable here; use fallback password/key and refresh.';
+    return 'SFTP authentication failed. Reconnect the SSH session, or set the credentials in File Transfer.';
   }
   return `Error: ${message}`;
 }
@@ -10922,17 +16002,26 @@ function renderExplorerTree(entries, message) {
   if (Array.isArray(entries)) {
     resetExplorerTree(entries);
   }
+  // Rebuilt on every pass, including the ones that keep the cached listings:
+  // the row order arrow keys and shift-ranges walk is what is on screen now,
+  // and appending to a list left over from the previous pass would count rows
+  // twice.
+  state.explorer.flat = [];
+  state.explorer.index = new Map();
   const items = state.explorer.roots;
   if (message) {
     els.explorerTree.innerHTML = `<div class="explorer-empty">${escapeHtml(message)}</div>`;
+    setExplorerStatus('');
     return;
   }
   if (!items.length) {
     els.explorerTree.innerHTML = '<div class="explorer-empty">No files in this directory.</div>';
+    setExplorerStatus('');
     return;
   }
   els.explorerTree.innerHTML = '';
   appendExplorerRows(items, 0);
+  renderExplorerSelectionStatus();
 }
 
 function renderMaterialFileIcon(entry, options = {}) {
@@ -11009,6 +16098,9 @@ function resetExplorerTree(entries) {
   state.explorer.expanded = new Set();
   state.explorer.loading = new Set();
   state.explorer.errors = new Map();
+  // The selection is left alone on purpose: a re-list of the same folder must
+  // not drop it. Batch actions read the index, so a row that is gone (or
+  // folded away) simply isn't in the next action's list.
 }
 
 function appendExplorerRows(items, depth) {
@@ -11016,19 +16108,29 @@ function appendExplorerRows(items, depth) {
     const remotePath = String(entry.path || '');
     const isExpanded = state.explorer.expanded.has(remotePath);
     const isLoading = state.explorer.loading.has(remotePath);
+    const isSelected = state.explorer.selectedPaths.has(remotePath);
     const row = document.createElement('button');
     row.type = 'button';
-    row.className = 'explorer-row' + (entry.isDir ? ' is-dir' : ' is-file') + (state.explorer.selectedPath === remotePath ? ' is-selected' : '');
+    row.className = 'explorer-row' + (entry.isDir ? ' is-dir' : ' is-file') + (isSelected ? ' is-selected' : '');
     row.style.setProperty('--depth', String(depth));
+    row.dataset.path = remotePath;
+    row.draggable = true;
+    row.setAttribute('role', 'treeitem');
+    row.setAttribute('aria-selected', isSelected ? 'true' : 'false');
     row.innerHTML = `
       <span class="explorer-twist">${entry.isDir ? (isLoading ? '…' : iconMarkup(isExpanded ? 'chevron-down' : 'chevron-right')) : ''}</span>
       <span class="explorer-icon">${renderMaterialFileIcon(entry, { expanded: isExpanded })}</span>
       <span class="explorer-name">${escapeHtml(baseRemoteName(remotePath))}</span>
       <span class="explorer-meta">${escapeHtml(formatFxMeta(entry))}</span>
     `;
-    row.addEventListener('click', () => {
-      selectExplorerEntry(entry);
-      if (entry.isDir) void toggleExplorerDir(entry);
+    state.explorer.index.set(remotePath, entry);
+    state.explorer.flat.push(remotePath);
+    row.addEventListener('click', (event) => {
+      const additive = event.ctrlKey || event.metaKey;
+      const range = event.shiftKey;
+      selectExplorerRows(entry, { additive, range });
+      // Ctrl/Shift-click is a selection gesture, not a navigation one.
+      if (!additive && !range && entry.isDir) void toggleExplorerDir(entry);
     });
     row.addEventListener('dblclick', () => {
       if (entry.isDir) {
@@ -11037,12 +16139,17 @@ function appendExplorerRows(items, depth) {
         void openFileInEditor(remotePath);
       }
     });
-    if (!entry.isDir) {
-      row.addEventListener('contextmenu', (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        showFileContextMenu(event.clientX, event.clientY, entry);
-      });
+    row.addEventListener('contextmenu', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      showFileContextMenu(event.clientX, event.clientY, entry);
+    });
+    row.addEventListener('dragstart', (event) => explorerDragStart(event, entry));
+    row.addEventListener('dragend', clearExplorerDropTargets);
+    if (entry.isDir) {
+      row.addEventListener('dragover', (event) => explorerDragOver(event, remotePath));
+      row.addEventListener('dragleave', () => row.classList.remove('is-drop-target'));
+      row.addEventListener('drop', (event) => void explorerDrop(event, remotePath));
     }
     els.explorerTree.appendChild(row);
     if (entry.isDir && isExpanded) {
@@ -11074,6 +16181,8 @@ async function toggleExplorerDir(entry) {
   if (!remotePath || !entry.isDir) return;
   if (state.explorer.expanded.has(remotePath)) {
     state.explorer.expanded.delete(remotePath);
+    // Rows under a folded folder are off screen; the selection goes with them.
+    pruneExplorerSelectionBelow(remotePath);
     renderExplorerTree(null, '');
     return;
   }
@@ -11119,12 +16228,1132 @@ function selectExplorerEntry(entry) {
 }
 
 // ═══════════════════════════════════════════════════════════════
+//  Explorer: selection, context menu, file operations
+// ═══════════════════════════════════════════════════════════════
+
+// Per-file cap on the local copies kept ready for a drag out to the desktop:
+// the copy is fetched on selection, so a huge file would be both slow and a
+// surprise. Above the cap (or 0 = off) the Download… item is the way out.
+// Declared before the clamps near the top, which read it at boot.
+const EXPLORER_DRAG_STAGE_DEFAULT_MB = 16;
+
+function explorerDragStageBytes() {
+  const profile = state.profile?.settings || {};
+  const mb = profile.explorerDragStageMb === undefined || profile.explorerDragStageMb === null
+    ? EXPLORER_DRAG_STAGE_DEFAULT_MB
+    : Number(profile.explorerDragStageMb);
+  if (!Number.isFinite(mb) || mb <= 0) return 0;
+  return Math.floor(mb * 1024 * 1024);
+}
+
+function explorerCurrentDir() {
+  return (els.explorerPath?.value || '.').trim() || '.';
+}
+
+function explorerEntry(pathValue) {
+  return state.explorer.index.get(String(pathValue || '')) || null;
+}
+
+function explorerSelectedEntries() {
+  const out = [];
+  state.explorer.selectedPaths.forEach((pathValue) => {
+    const entry = state.explorer.index.get(pathValue);
+    if (entry) out.push(entry);
+  });
+  // Selection follows draw order, so a batch lists the way the tree reads.
+  const order = new Map(state.explorer.flat.map((pathValue, index) => [pathValue, index]));
+  out.sort((a, b) => (order.get(a.path) ?? 0) - (order.get(b.path) ?? 0));
+  return out;
+}
+
+// The selection an action on `entry` should apply to: the whole selection when
+// the row is part of it, otherwise just that row.
+function explorerSelectionFor(entry) {
+  const pathValue = String(entry?.path || '');
+  if (pathValue && state.explorer.selectedPaths.has(pathValue)) {
+    const selected = explorerSelectedEntries();
+    if (selected.length) return selected;
+  }
+  return pathValue ? [entry] : [];
+}
+
+function setExplorerStatus(text, tone = '') {
+  const el = els.explorerStatus;
+  if (!el) return;
+  el.classList.remove('is-busy', 'is-ok', 'is-error');
+  if (tone) el.classList.add(`is-${tone}`);
+  el.textContent = text || '';
+}
+
+function renderExplorerSelectionStatus() {
+  const total = state.explorer.flat.length;
+  const count = state.explorer.selectedPaths.size;
+  if (count > 1) {
+    setExplorerStatus(`${count} of ${total} selected · Ctrl+C/Ctrl+X to clipboard, Delete to remove`);
+    return;
+  }
+  if (count === 1) {
+    const entry = explorerSelectedEntries()[0];
+    if (entry) {
+      const staged = state.explorer.dragStage.get(String(entry.path || ''));
+      setExplorerStatus(staged ? `${baseRemoteName(entry.path)} · ready to drag out` : baseRemoteName(entry.path));
+      return;
+    }
+  }
+  const clip = state.explorer.clipboard;
+  if (clip?.paths?.length) {
+    setExplorerStatus(`${clip.paths.length} in clipboard (${clip.mode})`, 'ok');
+    return;
+  }
+  // With no button row, the menu is the only way to upload, download or create
+  // anything, so the idle status line is where the gesture gets named.
+  setExplorerStatus(total ? `${total} items · right-click for actions` : 'Right-click the tree for actions');
+}
+
+// ── Selection ─────────────────────────────────────────────────────────
+
+function applyExplorerSelection() {
+  if (!els.explorerTree) return;
+  els.explorerTree.querySelectorAll('.explorer-row').forEach((row) => {
+    const selected = state.explorer.selectedPaths.has(row.dataset.path || '');
+    row.classList.toggle('is-selected', selected);
+    row.setAttribute('aria-selected', selected ? 'true' : 'false');
+  });
+  renderExplorerSelectionStatus();
+}
+
+function selectExplorerRows(entry, options = {}) {
+  const pathValue = String(entry?.path || '');
+  if (!pathValue) return;
+  const selected = state.explorer.selectedPaths;
+  if (options.range && state.explorer.anchorPath) {
+    const from = state.explorer.flat.indexOf(state.explorer.anchorPath);
+    const to = state.explorer.flat.indexOf(pathValue);
+    if (from >= 0 && to >= 0) {
+      selected.clear();
+      const [lo, hi] = from <= to ? [from, to] : [to, from];
+      for (let index = lo; index <= hi; index += 1) selected.add(state.explorer.flat[index]);
+      applyExplorerSelection();
+      selectExplorerEntry(entry);
+      scheduleExplorerDragStaging(explorerSelectedEntries());
+      return;
+    }
+  }
+  if (options.additive) {
+    if (selected.has(pathValue)) selected.delete(pathValue);
+    else selected.add(pathValue);
+  } else {
+    selected.clear();
+    selected.add(pathValue);
+  }
+  state.explorer.anchorPath = pathValue;
+  applyExplorerSelection();
+  selectExplorerEntry(entry);
+  scheduleExplorerDragStaging(explorerSelectedEntries());
+}
+
+function clearExplorerSelection() {
+  state.explorer.selectedPaths.clear();
+  state.explorer.anchorPath = '';
+  applyExplorerSelection();
+}
+
+// Collapsing or deleting a directory takes its rows off screen; keeping them
+// selected would leave later batch actions pointed at rows nobody can see.
+function pruneExplorerSelectionBelow(prefix) {
+  const pathValue = String(prefix || '');
+  if (!pathValue) return;
+  state.explorer.selectedPaths.forEach((selected) => {
+    if (selected === pathValue || selected.startsWith(`${pathValue}/`)) {
+      state.explorer.selectedPaths.delete(selected);
+    }
+  });
+  if (state.explorer.anchorPath === pathValue || state.explorer.anchorPath.startsWith(`${pathValue}/`)) {
+    state.explorer.anchorPath = '';
+  }
+}
+
+function moveExplorerSelection(delta, extend) {
+  const flat = state.explorer.flat;
+  if (!flat.length) return;
+  const current = state.explorer.selectedPath;
+  let index = flat.indexOf(current);
+  if (index < 0) index = delta > 0 ? -1 : flat.length;
+  const next = Math.min(flat.length - 1, Math.max(0, index + delta));
+  const entry = explorerEntry(flat[next]);
+  if (!entry) return;
+  if (extend) selectExplorerRows(entry, { range: true });
+  else selectExplorerRows(entry, {});
+  const row = els.explorerTree?.querySelector(`.explorer-row[data-path="${cssEscapeAttribute(flat[next])}"]`);
+  row?.scrollIntoView({ block: 'nearest' });
+}
+
+function explorerSelectAll() {
+  state.explorer.selectedPaths = new Set(state.explorer.flat);
+  if (!state.explorer.anchorPath && state.explorer.flat.length) {
+    state.explorer.anchorPath = state.explorer.flat[0];
+  }
+  applyExplorerSelection();
+  scheduleExplorerDragStaging(explorerSelectedEntries());
+}
+
+function cssEscapeAttribute(value) {
+  return String(value || '').replace(/["\\]/g, '\\$&');
+}
+
+// ── Input modal (Electron renderers have no window.prompt) ────────────
+
+let explorerInputResolve = null;
+
+function promptExplorerInput(options = {}) {
+  return new Promise((resolve) => {
+    const modal = els.explorerInputModal;
+    const field = els.explorerInputField;
+    if (!modal || !field) { resolve(null); return; }
+    // A second prompt while one is open supersedes it rather than stacking.
+    if (explorerInputResolve) {
+      const pending = explorerInputResolve;
+      explorerInputResolve = null;
+      pending(null);
+    }
+    explorerInputResolve = resolve;
+    if (els.explorerInputLabel) els.explorerInputLabel.textContent = options.label || 'Explorer';
+    if (els.explorerInputTitle) els.explorerInputTitle.textContent = options.title || '';
+    if (els.explorerInputConfirm) els.explorerInputConfirm.textContent = options.confirmLabel || 'OK';
+    if (els.explorerInputError) els.explorerInputError.textContent = options.note || '';
+    field.value = options.value || '';
+    field.placeholder = options.placeholder || '';
+    modal.classList.remove('hidden');
+    field.focus();
+    field.select();
+  });
+}
+
+function closeExplorerInput(value) {
+  els.explorerInputModal?.classList.add('hidden');
+  const resolve = explorerInputResolve;
+  explorerInputResolve = null;
+  if (resolve) resolve(value);
+}
+
+function setExplorerInputError(text) {
+  if (els.explorerInputError) els.explorerInputError.textContent = text || '';
+}
+
+// Trailing spaces and path separators are what actually break a remote name;
+// everything else the shell and SFTP accept.
+function explorerNameError(name) {
+  const value = String(name || '').trim();
+  if (!value) return 'Name is required.';
+  if (value === '.' || value === '..') return 'That name is reserved.';
+  if (/[/\\]/.test(value)) return 'Name cannot contain "/" or "\\".';
+  if (value.includes('\0')) return 'Name contains an invalid character.';
+  return '';
+}
+
+function bindExplorerInputModal() {
+  const confirm = () => {
+    const value = (els.explorerInputField?.value || '').trim();
+    const error = explorerNameError(value);
+    if (error) { setExplorerInputError(error); return; }
+    closeExplorerInput(value);
+  };
+  els.explorerInputConfirm?.addEventListener('click', confirm);
+  els.explorerInputCancel?.addEventListener('click', () => closeExplorerInput(null));
+  els.explorerInputClose?.addEventListener('click', () => closeExplorerInput(null));
+  els.explorerInputModal?.addEventListener('click', (event) => {
+    if (event.target === els.explorerInputModal) closeExplorerInput(null);
+  });
+  els.explorerInputField?.addEventListener('keydown', (event) => {
+    event.stopPropagation();
+    if (event.key === 'Enter') { event.preventDefault(); confirm(); }
+    if (event.key === 'Escape') { event.preventDefault(); closeExplorerInput(null); }
+  });
+}
+
+// ── Status, progress and the shared operation runner ─────────────────
+
+function explorerProgress(done, total, verb, name) {
+  setExplorerStatus(`${verb} ${done}/${total}${name ? ` · ${name}` : ''}`, 'busy');
+}
+
+// One file operation at a time: the CLI runs a fresh process per entry, and
+// two batches racing over the same directory would interleave their listings.
+async function explorerRun(label, task) {
+  if (state.explorer.busy) {
+    setExplorerStatus('Another file operation is still running…', 'error');
+    return false;
+  }
+  state.explorer.busy = true;
+  setExplorerStatus(label, 'busy');
+  try {
+    await task();
+    return true;
+  } catch (error) {
+    setExplorerStatus(String(error?.message || error), 'error');
+    showEditorToast(`Explorer: ${String(error?.message || error)}`, 'error');
+    return false;
+  } finally {
+    state.explorer.busy = false;
+  }
+}
+
+async function explorerList(dirPath) {
+  const { proto, body } = fxBuildBody();
+  if (proto !== 'sftp' || !body.host) {
+    throw new Error('No SFTP target. Use an active SSH session, or set the SFTP target in File Transfer.');
+  }
+  body.path = dirPath;
+  const result = await requestJsonWithTimeout('/api/sftp/list', { method: 'POST', body }, 22000);
+  return result;
+}
+
+async function explorerSftp(pathname, body, timeoutMs = 60000) {
+  const { proto } = fxBuildBody();
+  if (proto !== 'sftp') throw new Error('This operation needs SFTP.');
+  return requestJsonWithTimeout(`/api/${proto}/${pathname}`, { method: 'POST', body }, timeoutMs);
+}
+
+// Re-lists the folder on screen without the browse pass: `explorerBrowse`
+// resets the tree, which would fold every expanded folder back up after each
+// rename or upload.
+async function explorerReloadRoots() {
+  const dir = explorerCurrentDir();
+  try {
+    const result = await explorerList(dir);
+    state.explorer.roots = result.entries || [];
+    state.explorer.errors?.delete(dir);
+  } catch (error) {
+    state.explorer.roots = [];
+    state.explorer.errors?.set(dir, explorerErrorMessage(error));
+  }
+  renderExplorerTree(null, '');
+}
+
+// A directory that is on screen keeps its contents; one that was never listed
+// has nothing stale to fix.
+async function explorerRefreshDirs(dirPaths) {
+  const wanted = new Set((dirPaths || []).filter(Boolean).map(String));
+  for (const dir of wanted) {
+    if (dir === explorerCurrentDir()) {
+      await explorerReloadRoots();
+      continue;
+    }
+    if (!state.explorer.children.has(dir)) continue;
+    try {
+      const result = await explorerList(dir);
+      state.explorer.children.set(dir, result.entries || []);
+      state.explorer.errors?.delete(dir);
+    } catch (error) {
+      state.explorer.errors?.set(dir, explorerErrorMessage(error));
+      state.explorer.children.delete(dir);
+    }
+  }
+  renderExplorerTree(null, '');
+}
+
+async function explorerRefreshAfter(paths) {
+  const dirs = new Set([explorerCurrentDir()]);
+  (paths || []).forEach((pathValue) => {
+    const entry = explorerEntry(pathValue);
+    dirs.add(entry?.isDir ? String(entry.path) : parentRemotePath(pathValue));
+  });
+  await explorerRefreshDirs([...dirs]);
+}
+
+// Cached listings under a path that no longer exists (or moved) would render
+// rows for entries the server no longer has.
+function explorerForgetSubtree(prefix) {
+  const pathValue = String(prefix || '');
+  if (!pathValue) return;
+  const under = (key) => key === pathValue || key.startsWith(`${pathValue}/`);
+  [...state.explorer.children.keys()].forEach((key) => { if (under(key)) state.explorer.children.delete(key); });
+  [...state.explorer.expanded].forEach((key) => { if (under(key)) state.explorer.expanded.delete(key); });
+  [...(state.explorer.errors?.keys() || [])].forEach((key) => { if (under(key)) state.explorer.errors.delete(key); });
+  pruneExplorerSelectionBelow(pathValue);
+}
+
+// Names already present in a directory, for the overwrite prompts below.
+async function explorerNamesIn(dirPath) {
+  try {
+    const result = await explorerList(dirPath);
+    return new Set((result.entries || []).map((entry) => baseRemoteName(String(entry.path || ''))));
+  } catch {
+    // An unreadable directory is not a reason to block; the operation itself
+    // will report whatever the server says.
+    return new Set();
+  }
+}
+
+async function confirmExplorerOverwrite(dirPath, names) {
+  const existing = await explorerNamesIn(dirPath);
+  const clashes = [...new Set(names)].filter((name) => existing.has(name));
+  if (!clashes.length) return true;
+  const shown = clashes.slice(0, 4).join(', ');
+  const rest = clashes.length > 4 ? ` and ${clashes.length - 4} more` : '';
+  return window.confirm(`${dirPath} already contains ${shown}${rest}. Replace?`);
+}
+
+// ── Operations ────────────────────────────────────────────────────────
+
+function joinLocalPath(dir, name) {
+  const base = String(dir || '').replace(/[\\/]+$/, '');
+  const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/';
+  return `${base}${sep}${name}`;
+}
+
+async function explorerUploadPaths(localPaths, remoteDir, recursive) {
+  const targets = localPaths.map((localPath) => ({
+    localPath,
+    name: baseLocalName(localPath),
+  }));
+  if (!(await confirmExplorerOverwrite(remoteDir, targets.map((t) => t.name)))) return false;
+  const ok = await explorerRun(`Uploading ${targets.length} item(s) to ${remoteDir}…`, async () => {
+    for (let index = 0; index < targets.length; index += 1) {
+      const target = targets[index];
+      explorerProgress(index + 1, targets.length, 'Uploading', target.name);
+      await explorerSftp('upload', {
+        ...fxBuildBody().body,
+        localPath: target.localPath,
+        remotePath: joinRemotePath(remoteDir, target.name),
+        recursive,
+      }, 15 * 60 * 1000);
+    }
+  });
+  if (ok) {
+    showEditorToast(`Uploaded ${targets.length} item(s) to ${remoteDir}.`, 'success');
+    await explorerRefreshAfter([remoteDir]);
+    renderExplorerSelectionStatus();
+  }
+  return ok;
+}
+
+async function explorerUploadDialog(remoteDir, kind) {
+  if (!window.probexDesktop?.showOpenDialog) return;
+  const isDir = kind === 'dir';
+  const result = await window.probexDesktop.showOpenDialog({
+    title: isDir ? 'Choose Folder to Upload' : 'Choose Files to Upload',
+    properties: isDir ? ['openDirectory', 'multiSelections'] : ['openFile', 'multiSelections'],
+    filters: [{ name: 'All Files', extensions: ['*'] }],
+  });
+  const paths = result?.filePaths || [];
+  if (!paths.length) return;
+  await explorerUploadPaths(paths, remoteDir || explorerCurrentDir(), isDir);
+}
+
+// Download: a single file gets a Save dialog (its name is the user's to
+// choose), anything else lands inside a chosen folder.
+async function explorerDownloadEntries(entries) {
+  const items = (entries || []).filter(Boolean);
+  if (!items.length) { setExplorerStatus('Select a file or folder first.', 'error'); return; }
+  const singleFile = items.length === 1 && !items[0].isDir;
+  let destFile = '';
+  let destDir = '';
+  if (singleFile) {
+    const result = await window.probexDesktop.showSaveDialog({
+      title: 'Save Downloaded File',
+      defaultPath: baseRemoteName(items[0].path) || 'download.bin',
+      filters: [{ name: 'All Files', extensions: ['*'] }],
+    });
+    destFile = result?.filePath || '';
+    if (!destFile) return;
+  } else {
+    const result = await window.probexDesktop.showOpenDialog({
+      title: 'Choose Download Folder',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    destDir = result?.filePaths?.[0] || '';
+    if (!destDir) return;
+  }
+  const used = new Set();
+  const localPaths = items.map((entry) => {
+    if (singleFile) return destFile;
+    const name = baseRemoteName(entry.path) || 'download';
+    // Two remote entries can share a basename; keep both instead of one
+    // silently replacing the other.
+    let candidate = joinLocalPath(destDir, name);
+    for (let suffix = 2; used.has(candidate); suffix += 1) {
+      candidate = joinLocalPath(destDir, `${suffix}-${name}`);
+    }
+    used.add(candidate);
+    return candidate;
+  });
+  if (!singleFile && window.probexDesktop?.statPaths) {
+    const stats = await window.probexDesktop.statPaths(localPaths);
+    const clashes = stats.filter((stat) => stat.exists).map((stat) => baseLocalName(stat.path));
+    if (clashes.length) {
+      const shown = clashes.slice(0, 4).join(', ');
+      const rest = clashes.length > 4 ? ` and ${clashes.length - 4} more` : '';
+      if (!window.confirm(`${destDir} already contains ${shown}${rest}. Replace?`)) return;
+    }
+  }
+  const ok = await explorerRun(`Downloading ${items.length} item(s)…`, async () => {
+    for (let index = 0; index < items.length; index += 1) {
+      const entry = items[index];
+      explorerProgress(index + 1, items.length, 'Downloading', baseRemoteName(entry.path));
+      await explorerSftp('download', {
+        ...fxBuildBody().body,
+        remotePath: String(entry.path),
+        localPath: localPaths[index],
+        recursive: Boolean(entry.isDir),
+      }, 30 * 60 * 1000);
+    }
+  });
+  if (ok) {
+    showEditorToast(`Downloaded ${items.length} item(s)${singleFile ? ` to ${destFile}` : ` to ${destDir}`}.`, 'success');
+    renderExplorerSelectionStatus();
+  }
+}
+
+async function explorerDeleteEntries(entries) {
+  const items = (entries || []).filter(Boolean);
+  if (!items.length) return;
+  const hasDir = items.some((entry) => entry.isDir);
+  const label = items.length === 1 ? baseRemoteName(items[0].path) : `${items.length} items`;
+  const extra = hasDir ? ' Folders are removed with everything inside them.' : '';
+  if (!window.confirm(`Delete ${label}?${extra}`)) return;
+  const ok = await explorerRun(`Deleting ${items.length} item(s)…`, async () => {
+    for (let index = 0; index < items.length; index += 1) {
+      const entry = items[index];
+      explorerProgress(index + 1, items.length, 'Deleting', baseRemoteName(entry.path));
+      await explorerSftp('delete', {
+        ...fxBuildBody().body,
+        remotePath: String(entry.path),
+        recursive: Boolean(entry.isDir),
+      }, 15 * 60 * 1000);
+    }
+  });
+  if (!ok) return;
+  items.forEach((entry) => {
+    state.explorer.dragStage.delete(String(entry.path));
+    explorerForgetSubtree(String(entry.path));
+  });
+  showEditorToast(`Deleted ${items.length} item(s).`, 'success');
+  await explorerRefreshAfter(items.map((entry) => String(entry.path)));
+  renderExplorerSelectionStatus();
+}
+
+async function explorerCreateEntry(dirPath, kind) {
+  const isDir = kind === 'dir';
+  const targetDir = dirPath || explorerCurrentDir();
+  const name = await promptExplorerInput({
+    label: isDir ? 'New Folder' : 'New File',
+    title: targetDir,
+    confirmLabel: isDir ? 'Create' : 'Create',
+    placeholder: isDir ? 'folder-name' : 'file-name.txt',
+  });
+  if (!name) return;
+  const remotePath = joinRemotePath(targetDir, name);
+  const existing = await explorerNamesIn(targetDir);
+  if (existing.has(name)) {
+    setExplorerStatus(`"${name}" already exists in ${targetDir}.`, 'error');
+    showEditorToast(`"${name}" already exists.`, 'error');
+    return;
+  }
+  const ok = await explorerRun(`${isDir ? 'Creating folder' : 'Creating file'} ${name}…`, async () => {
+    if (isDir) {
+      await explorerSftp('mkdir', { ...fxBuildBody().body, remotePath, parents: false });
+      return;
+    }
+    // A new file is an empty write: SFTP has no create primitive of its own.
+    await explorerSftp('write', { ...fxBuildBody().body, remotePath, content: '' });
+  });
+  if (!ok) return;
+  showEditorToast(`${isDir ? 'Created folder' : 'Created file'} ${name}.`, 'success');
+  state.explorer.expanded.add(targetDir);
+  await explorerRefreshAfter([remotePath]);
+  const created = explorerEntry(remotePath);
+  if (created) {
+    state.explorer.selectedPaths = new Set([remotePath]);
+    state.explorer.anchorPath = remotePath;
+    selectExplorerEntry(created);
+  }
+  renderExplorerSelectionStatus();
+}
+
+async function explorerRenameEntry(entry) {
+  const remotePath = String(entry?.path || '');
+  if (!remotePath) return;
+  const currentName = baseRemoteName(remotePath);
+  const name = await promptExplorerInput({
+    label: 'Rename',
+    title: remotePath,
+    value: currentName,
+    confirmLabel: 'Rename',
+  });
+  if (!name || name === currentName) return;
+  const parent = parentRemotePath(remotePath);
+  const newPath = joinRemotePath(parent, name);
+  const existing = await explorerNamesIn(parent);
+  if (existing.has(name)) {
+    setExplorerStatus(`"${name}" already exists in ${parent}.`, 'error');
+    return;
+  }
+  const ok = await explorerRun(`Renaming ${currentName}…`, async () => {
+    await explorerSftp('rename', { ...fxBuildBody().body, remotePath, newPath });
+  });
+  if (!ok) return;
+  state.explorer.dragStage.delete(remotePath);
+  explorerForgetSubtree(remotePath);
+  showEditorToast(`Renamed to ${name}.`, 'success');
+  await explorerRefreshAfter([remotePath, newPath]);
+  state.explorer.selectedPaths = new Set([newPath]);
+  state.explorer.anchorPath = newPath;
+  const renamed = explorerEntry(newPath);
+  if (renamed) selectExplorerEntry(renamed);
+  renderExplorerSelectionStatus();
+}
+
+function explorerSetClipboard(mode, entries) {
+  const items = (entries || []).filter(Boolean);
+  if (!items.length) return;
+  state.explorer.clipboard = {
+    mode,
+    paths: items.map((entry) => String(entry.path)),
+    dir: items.length ? parentRemotePath(String(items[0].path)) : explorerCurrentDir(),
+  };
+  setExplorerStatus(`${items.length} item(s) ${mode === 'cut' ? 'cut' : 'copied'} · Ctrl+V to paste`, 'ok');
+}
+
+function explorerClipboardLabel() {
+  const clip = state.explorer.clipboard;
+  if (clip?.paths?.length) return `Paste ${clip.paths.length} item(s)`;
+  if (explorerOsClipboard.length) return `Paste ${explorerOsClipboard.length} file(s) from OS`;
+  return 'Paste';
+}
+
+// Files copied in the OS file manager are the other half of paste: the in-app
+// clipboard holds remote paths, this holds local ones. Read on demand, since
+// only the main process can see the clipboard's file list.
+let explorerOsClipboard = [];
+
+async function refreshExplorerOsClipboard() {
+  if (!window.probexDesktop?.readClipboardFiles) { explorerOsClipboard = []; return []; }
+  try {
+    const paths = await window.probexDesktop.readClipboardFiles();
+    explorerOsClipboard = Array.isArray(paths) ? paths.filter(Boolean) : [];
+  } catch {
+    explorerOsClipboard = [];
+  }
+  return explorerOsClipboard;
+}
+
+async function explorerPasteInto(targetDir) {
+  const clip = state.explorer.clipboard;
+  const dest = targetDir || explorerCurrentDir();
+  if (!clip?.paths?.length) {
+    // Nothing copied in the explorer: try the files the OS has on its
+    // clipboard, which is how a file from the desktop gets in.
+    const localPaths = await refreshExplorerOsClipboard();
+    if (!localPaths.length) { setExplorerStatus('Clipboard is empty.', 'error'); return; }
+    const stats = window.probexDesktop?.statPaths
+      ? await window.probexDesktop.statPaths(localPaths)
+      : [];
+    const isDir = new Map(stats.map((stat) => [stat.path, Boolean(stat.isDir)]));
+    const files = localPaths.filter((pathValue) => !isDir.get(pathValue));
+    const dirs = localPaths.filter((pathValue) => isDir.get(pathValue));
+    if (files.length) await explorerUploadPaths(files, dest, false);
+    if (dirs.length) await explorerUploadPaths(dirs, dest, true);
+    return;
+  }
+  if (clip.mode === 'cut' && clip.dir === dest) {
+    setExplorerStatus('Source and destination are the same folder.', 'error');
+    return;
+  }
+  if (clip.mode === 'copy' && clip.dir === dest) {
+    setExplorerStatus('Copy needs a different destination folder.', 'error');
+    return;
+  }
+  const moves = clip.paths.map((pathValue) => ({
+    from: pathValue,
+    // A cut keeps the entry name; a copy that would land on an existing name
+    // is the user's call, asked once below.
+    to: joinRemotePath(dest, baseRemoteName(pathValue)),
+  })).filter((pair) => pair.from !== pair.to);
+  if (!moves.length) { setExplorerStatus('Nothing to paste here.', 'error'); return; }
+  const names = moves.map((pair) => baseRemoteName(pair.to));
+  if (!(await confirmExplorerOverwrite(dest, names))) return;
+  const verb = clip.mode === 'cut' ? 'move' : 'copy';
+  const ok = await explorerRun(`${clip.mode === 'cut' ? 'Moving' : 'Copying'} ${moves.length} item(s) to ${dest}…`, async () => {
+    for (let index = 0; index < moves.length; index += 1) {
+      const pair = moves[index];
+      explorerProgress(index + 1, moves.length, clip.mode === 'cut' ? 'Moving' : 'Copying', baseRemoteName(pair.to));
+      await explorerSftp(verb, {
+        ...fxBuildBody().body,
+        remotePath: pair.from,
+        newPath: pair.to,
+        recursive: true,
+      }, 30 * 60 * 1000);
+    }
+  });
+  if (!ok) return;
+  if (clip.mode === 'cut') {
+    moves.forEach((pair) => {
+      state.explorer.dragStage.delete(pair.from);
+      explorerForgetSubtree(pair.from);
+    });
+    state.explorer.clipboard = null;
+  }
+  showEditorToast(`${clip.mode === 'cut' ? 'Moved' : 'Copied'} ${moves.length} item(s) to ${dest}.`, 'success');
+  state.explorer.selectedPaths = new Set(moves.map((pair) => pair.to));
+  await explorerRefreshAfter([dest, ...moves.map((pair) => pair.from)]);
+  renderExplorerSelectionStatus();
+}
+
+// ── Context menu ──────────────────────────────────────────────────────
+
+function showFileContextMenu(x, y, entry) {
+  const menu = els.fileContextMenu;
+  if (!menu) return;
+  const target = entry ? explorerEntry(entry.path) || entry : null;
+  // Right-clicking outside the selection selects that row first, so the menu
+  // always describes what it will act on.
+  if (target && !state.explorer.selectedPaths.has(String(target.path || ''))) {
+    selectExplorerRows(target, {});
+  }
+  const selected = target ? explorerSelectionFor(target) : [];
+  const many = selected.length > 1;
+  const dirTarget = target
+    ? (target.isDir ? String(target.path) : parentRemotePath(String(target.path)))
+    : explorerCurrentDir();
+  const editorList = state.editorPrefs._editorList;
+  const editors = Array.isArray(editorList) && editorList.length ? editorList : [];
+  const files = selected.filter((item) => !item.isDir);
+
+  const specs = [];
+  if (target) {
+    specs.push({
+      label: many ? `Download ${selected.length} items…` : 'Download…',
+      run: () => void explorerDownloadEntries(selected),
+    });
+    specs.push({ label: 'Upload Files…', run: () => void explorerUploadDialog(dirTarget, 'file') });
+    specs.push({ label: 'Upload Folder…', run: () => void explorerUploadDialog(dirTarget, 'dir') });
+  } else {
+    specs.push({ label: 'Upload Files…', run: () => void explorerUploadDialog(dirTarget, 'file') });
+    specs.push({ label: 'Upload Folder…', run: () => void explorerUploadDialog(dirTarget, 'dir') });
+    specs.push({ label: 'Download This Folder…', run: () => void explorerDownloadEntries([{ path: dirTarget, isDir: true }]) });
+  }
+  specs.push({ sep: true });
+  specs.push({ label: 'New Folder…', run: () => void explorerCreateEntry(dirTarget, 'dir') });
+  specs.push({ label: 'New File…', run: () => void explorerCreateEntry(dirTarget, 'file') });
+  if (target && !many && files.length === 1) {
+    specs.push({ sep: true, label: 'Open with' });
+    specs.push({ label: 'Open in Editor', run: () => void openFileInEditor(String(files[0].path)) });
+    specs.push({
+      label: 'Default editor',
+      run: () => void openRemoteFileInExternalEditor(String(files[0].path), undefined),
+    });
+    if (editors.length) {
+      editors.forEach((editor) => {
+        specs.push({
+          label: editor.label || editor.name,
+          kind: editor.kind === 'terminal' ? 'terminal' : 'gui',
+          disabled: !editor.available,
+          run: () => void openRemoteFileInExternalEditor(String(files[0].path), editor.name),
+        });
+      });
+    } else {
+      specs.push({ label: 'Detect editors…', run: () => void detectAvailableEditors(true) });
+    }
+  }
+  specs.push({ sep: true });
+  if (target) {
+    specs.push({ label: 'Cut', hint: 'Ctrl+X', run: () => explorerSetClipboard('cut', selected) });
+    specs.push({ label: 'Copy', hint: 'Ctrl+C', run: () => explorerSetClipboard('copy', selected) });
+  }
+  specs.push({
+    label: explorerClipboardLabel(),
+    hint: 'Ctrl+V',
+    disabled: !state.explorer.clipboard?.paths?.length && !explorerOsClipboard.length,
+    run: () => void explorerPasteInto(dirTarget),
+  });
+  const pasteIndex = specs.length - 1;
+  specs.push({
+    label: 'Copy Path',
+    disabled: !target,
+    run: () => void copyExplorerPath(target ? String(target.path) : dirTarget),
+  });
+  if (target) {
+    specs.push({ sep: true });
+    specs.push({
+      label: 'Rename…',
+      hint: 'F2',
+      disabled: many,
+      run: () => void explorerRenameEntry(target),
+    });
+    specs.push({
+      label: many ? `Delete ${selected.length} items` : 'Delete',
+      hint: 'Del',
+      danger: true,
+      run: () => void explorerDeleteEntries(selected),
+    });
+  } else {
+    specs.push({ sep: true });
+    specs.push({ label: 'Select All', hint: 'Ctrl+A', run: () => explorerSelectAll() });
+    specs.push({ label: 'Refresh', run: () => void explorerBrowse(explorerCurrentDir()) });
+  }
+
+  menu.innerHTML = specs.map((spec, index) => {
+    if (spec.sep) {
+      const header = spec.label ? `<div class="file-context-menu-label">${escapeHtml(spec.label)}</div>` : '';
+      return `${header}<div class="file-context-menu-sep"></div>`;
+    }
+    const hint = spec.hint ? `<span class="file-context-menu-hint">${escapeHtml(spec.hint)}</span>` : '';
+    const kind = spec.kind ? `<span class="file-context-menu-kind">${escapeHtml(spec.kind)}</span>` : '';
+    return `<button class="file-context-menu-item${spec.danger ? ' is-danger' : ''}" data-menu-index="${index}" type="button"${spec.disabled ? ' disabled' : ''}>${escapeHtml(spec.label)}${kind}${hint}</button>`;
+  }).join('');
+  menu.classList.remove('hidden');
+
+  const menuWidth = menu.offsetWidth || 190;
+  const menuHeight = menu.offsetHeight || 200;
+  const left = Math.min(x, window.innerWidth - menuWidth - 8);
+  const top = Math.min(y, window.innerHeight - menuHeight - 8);
+  menu.style.left = `${Math.max(4, left)}px`;
+  menu.style.top = `${Math.max(4, top)}px`;
+
+  menu.querySelectorAll('.file-context-menu-item').forEach((item) => {
+    item.addEventListener('click', () => {
+      const spec = specs[Number(item.dataset.menuIndex)];
+      hideFileContextMenu();
+      if (spec && !spec.disabled && typeof spec.run === 'function') spec.run();
+    });
+  });
+
+  // The OS clipboard can only be read from the main process, so the paste item
+  // is corrected a moment after the menu paints rather than blocking on it.
+  if (!state.explorer.clipboard?.paths?.length) {
+    void refreshExplorerOsClipboard().then((paths) => {
+      if (!paths.length || menu.classList.contains('hidden')) return;
+      const spec = specs[pasteIndex];
+      const item = menu.querySelector(`.file-context-menu-item[data-menu-index="${pasteIndex}"]`);
+      if (!spec || !item) return;
+      spec.label = explorerClipboardLabel();
+      spec.disabled = false;
+      item.firstChild.textContent = spec.label;
+      item.disabled = false;
+    });
+  }
+}
+
+async function copyExplorerPath(pathValue) {
+  const value = String(pathValue || '');
+  if (!value) return;
+  try {
+    await navigator.clipboard.writeText(value);
+    setExplorerStatus(`Copied ${value}`, 'ok');
+  } catch (error) {
+    setExplorerStatus(`Copy failed: ${error.message}`, 'error');
+  }
+}
+
+async function explorerShowBackgroundMenu(x, y) {
+  showFileContextMenu(x, y, null);
+}
+
+// ── Keyboard ──────────────────────────────────────────────────────────
+
+function bindExplorerKeyboard() {
+  const tree = els.explorerTree;
+  if (!tree) return;
+  tree.addEventListener('keydown', (event) => {
+    const mod = event.ctrlKey || event.metaKey;
+    const key = event.key;
+    if (key === 'ArrowDown' || key === 'ArrowUp') {
+      event.preventDefault();
+      moveExplorerSelection(key === 'ArrowDown' ? 1 : -1, event.shiftKey);
+      return;
+    }
+    if (key === 'ArrowRight') {
+      const entry = explorerEntry(state.explorer.selectedPath);
+      if (!entry) return;
+      event.preventDefault();
+      if (entry.isDir && !state.explorer.expanded.has(String(entry.path))) void toggleExplorerDir(entry);
+      else moveExplorerSelection(1, false);
+      return;
+    }
+    if (key === 'ArrowLeft') {
+      const entry = explorerEntry(state.explorer.selectedPath);
+      if (!entry) return;
+      event.preventDefault();
+      if (entry.isDir && state.explorer.expanded.has(String(entry.path))) {
+        void toggleExplorerDir(entry);
+        return;
+      }
+      const parent = explorerEntry(parentRemotePath(String(entry.path)));
+      if (parent) selectExplorerRows(parent, {});
+      return;
+    }
+    if (mod && (key === 'a' || key === 'A')) { event.preventDefault(); explorerSelectAll(); return; }
+    if (mod && (key === 'c' || key === 'C')) {
+      const selected = explorerSelectedEntries();
+      if (!selected.length) return;
+      event.preventDefault();
+      event.stopPropagation();
+      explorerSetClipboard('copy', selected);
+      return;
+    }
+    if (mod && (key === 'x' || key === 'X')) {
+      const selected = explorerSelectedEntries();
+      if (!selected.length) return;
+      event.preventDefault();
+      event.stopPropagation();
+      explorerSetClipboard('cut', selected);
+      return;
+    }
+    if (mod && (key === 'v' || key === 'V')) {
+      event.preventDefault();
+      event.stopPropagation();
+      void explorerPasteInto(explorerCurrentDir());
+      return;
+    }
+    if (key === 'F2') {
+      const entry = explorerEntry(state.explorer.selectedPath);
+      if (!entry || state.explorer.selectedPaths.size > 1) return;
+      event.preventDefault();
+      void explorerRenameEntry(entry);
+      return;
+    }
+    if (key === 'Delete') {
+      const selected = explorerSelectedEntries();
+      if (!selected.length) return;
+      event.preventDefault();
+      void explorerDeleteEntries(selected);
+      return;
+    }
+    if (key === 'Enter') {
+      const entry = explorerEntry(state.explorer.selectedPath);
+      if (!entry) return;
+      event.preventDefault();
+      if (entry.isDir) void toggleExplorerDir(entry);
+      else void openFileInEditor(String(entry.path));
+      return;
+    }
+    if (key === 'Escape') clearExplorerSelection();
+  });
+}
+
+// ── Drag and drop ─────────────────────────────────────────────────────
+
+const EXPLORER_DRAG_MIME = 'application/x-probex-explorer';
+let explorerDragStageTimer = null;
+
+function scheduleExplorerDragStaging(entries, delayMs = 250) {
+  if (explorerDragStageTimer) clearTimeout(explorerDragStageTimer);
+  explorerDragStageTimer = setTimeout(() => {
+    explorerDragStageTimer = null;
+    void stageExplorerDragOut(entries).catch(() => {});
+  }, delayMs);
+}
+
+// Keeps local copies of the selection so a drag out to the desktop can hand
+// the window manager real files. Bounded by the per-file cap, and skipped
+// entirely when the cap is 0.
+async function stageExplorerDragOut(entries) {
+  const cap = explorerDragStageBytes();
+  if (!cap || !window.probexDesktop?.startDrag || state.explorer.busy) return;
+  const items = (entries || []).filter((entry) => {
+    if (!entry || state.explorer.dragStage.has(String(entry.path))) return false;
+    // A directory has no cheap size; it stages only when the user drags.
+    if (entry.isDir) return false;
+    const size = Number(entry.size);
+    return Number.isFinite(size) && size <= cap;
+  });
+  if (!items.length) return;
+  const total = items.reduce((sum, entry) => sum + Number(entry.size), 0);
+  if (total > cap) return;
+  try {
+    const result = await explorerSftp('stage', {
+      ...fxBuildBody().body,
+      items: items.map((entry) => ({ remotePath: String(entry.path), isDir: false })),
+    }, 5 * 60 * 1000);
+    const localPaths = result.localPaths || [];
+    items.forEach((entry, index) => {
+      if (localPaths[index]) {
+        state.explorer.dragStage.set(String(entry.path), { localPath: localPaths[index], stagedAt: Date.now() });
+      }
+    });
+    renderExplorerSelectionStatus();
+  } catch {
+    // Staging is an optimisation for one gesture; Download… still works.
+  }
+}
+
+// A directory can be huge, so it stages on demand: dragstart kicks the copy
+// off and the native drag starts only if it lands before the pointer leaves.
+function readExplorerDragPaths(event) {
+  try {
+    const raw = event.dataTransfer?.getData(EXPLORER_DRAG_MIME);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const paths = Array.isArray(parsed?.paths) ? parsed.paths.map(String) : [];
+      if (paths.length) return paths;
+    }
+  } catch { /* fall through to the in-flight record */ }
+  const dragging = state.explorer.dragging;
+  return dragging?.entries?.length ? dragging.entries.map((entry) => String(entry.path)) : [];
+}
+
+function explorerDragStart(event, entry) {
+  const entries = explorerSelectionFor(entry);
+  state.explorer.dragging = { entries };
+  try {
+    event.dataTransfer.effectAllowed = 'copyMove';
+    event.dataTransfer.setData(EXPLORER_DRAG_MIME, JSON.stringify({ paths: entries.map((item) => String(item.path)) }));
+    event.dataTransfer.setData('text/plain', entries.map((item) => String(item.path)).join('\n'));
+  } catch { /* a platform that refuses custom types still gets the drop below */ }
+  void stageExplorerDragOut(entries).catch(() => {});
+  scheduleNativeDragOut(entries);
+}
+
+// The desktop drop needs the copies already on disk, and the gesture can't be
+// paused to wait, so the native drag is started the moment the pointer leaves
+// the window. Inside the window the same gesture stays an in-app move/copy.
+function scheduleNativeDragOut(entries) {
+  if (!window.probexDesktop?.startDrag) return;
+  const onLeave = async (leaveEvent) => {
+    if (leaveEvent.relatedTarget) return;
+    cleanup();
+    const staged = entries.map((entry) => state.explorer.dragStage.get(String(entry.path))).filter(Boolean);
+    if (staged.length !== entries.length || !staged.length) return;
+    const result = await window.probexDesktop.startDrag({ files: staged.map((item) => item.localPath) });
+    if (result?.ok) setExplorerStatus('Drop on the target to copy the staged file(s).', 'ok');
+    else if (result?.error) setExplorerStatus(String(result.error), 'error');
+  };
+  const cleanup = () => {
+    document.removeEventListener('dragleave', onLeave, true);
+    document.removeEventListener('dragend', cleanup, true);
+  };
+  document.addEventListener('dragleave', onLeave, true);
+  document.addEventListener('dragend', cleanup, true);
+}
+
+function explorerDragOver(event, dirPath) {
+  if (!state.explorer.dragging) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = event.ctrlKey || event.altKey ? 'copy' : 'move';
+  const row = event.currentTarget?.classList?.contains('explorer-row')
+    ? event.currentTarget
+    : els.explorerTree?.querySelector(`.explorer-row[data-path="${cssEscapeAttribute(dirPath)}"]`);
+  els.explorerTree?.querySelectorAll('.explorer-row.is-drop-target').forEach((el) => {
+    if (el !== row) el.classList.remove('is-drop-target');
+  });
+  row?.classList.add('is-drop-target');
+}
+
+function clearExplorerDropTargets() {
+  state.explorer.dragging = null;
+  els.explorerTree?.classList.remove('is-drop-target');
+  els.explorerTree?.querySelectorAll('.explorer-row.is-drop-target').forEach((el) => el.classList.remove('is-drop-target'));
+}
+
+async function explorerDrop(event, targetDir) {
+  event.preventDefault();
+  event.stopPropagation();
+  const mode = event.ctrlKey || event.altKey ? 'copy' : 'move';
+  const internalPaths = readExplorerDragPaths(event);
+  const localPaths = internalPaths.length ? [] : explorerDroppedLocalPaths(event);
+  clearExplorerDropTargets();
+  if (internalPaths.length) {
+    const dest = targetDir || explorerCurrentDir();
+    const moves = internalPaths
+      .map((pathValue) => ({ from: pathValue, to: joinRemotePath(dest, baseRemoteName(pathValue)) }))
+      .filter((pair) => pair.from !== pair.to && parentRemotePath(pair.from) !== dest);
+    if (!moves.length) { setExplorerStatus('Already in that folder.', 'error'); return; }
+    if (!(await confirmExplorerOverwrite(dest, moves.map((pair) => baseRemoteName(pair.to))))) return;
+    const verb = mode === 'copy' ? 'copy' : 'move';
+    const ok = await explorerRun(`${mode === 'copy' ? 'Copying' : 'Moving'} ${moves.length} item(s) to ${dest}…`, async () => {
+      for (let index = 0; index < moves.length; index += 1) {
+        const pair = moves[index];
+        explorerProgress(index + 1, moves.length, mode === 'copy' ? 'Copying' : 'Moving', baseRemoteName(pair.to));
+        await explorerSftp(verb, {
+          ...fxBuildBody().body,
+          remotePath: pair.from,
+          newPath: pair.to,
+          recursive: true,
+        }, 30 * 60 * 1000);
+      }
+    });
+    if (!ok) return;
+    if (mode === 'move') {
+      moves.forEach((pair) => {
+        state.explorer.dragStage.delete(pair.from);
+        explorerForgetSubtree(pair.from);
+      });
+    }
+    showEditorToast(`${mode === 'copy' ? 'Copied' : 'Moved'} ${moves.length} item(s) to ${dest}.`, 'success');
+    state.explorer.selectedPaths = new Set(moves.map((pair) => pair.to));
+    await explorerRefreshAfter([dest, ...moves.map((pair) => pair.from)]);
+    renderExplorerSelectionStatus();
+    return;
+  }
+  if (localPaths.length) {
+    // Dropped from the OS file manager: directories come along recursively.
+    const dirs = await (window.probexDesktop?.statPaths
+      ? window.probexDesktop.statPaths(localPaths)
+      : Promise.resolve([]));
+    const isDir = new Map(dirs.map((stat) => [stat.path, Boolean(stat.isDir)]));
+    const remoteDir = targetDir || explorerCurrentDir();
+    const recursive = localPaths.some((pathValue) => isDir.get(pathValue));
+    if (recursive) {
+      // Upload in two passes so a mixed drop doesn't upload files recursively
+      // and directories flat.
+      const filePaths = localPaths.filter((pathValue) => !isDir.get(pathValue));
+      const dirPaths = localPaths.filter((pathValue) => isDir.get(pathValue));
+      if (filePaths.length && !(await explorerUploadPaths(filePaths, remoteDir, false))) return;
+      if (dirPaths.length) await explorerUploadPaths(dirPaths, remoteDir, true);
+      return;
+    }
+    await explorerUploadPaths(localPaths, remoteDir, false);
+  }
+}
+
+function explorerDroppedLocalPaths(event) {
+  const files = Array.from(event.dataTransfer?.files || []);
+  if (!files.length) return [];
+  return files
+    .map((file) => (window.probexDesktop?.getPathForFile ? window.probexDesktop.getPathForFile(file) : ''))
+    .filter(Boolean);
+}
+
+function bindExplorerDropZone() {
+  const tree = els.explorerTree;
+  if (!tree) return;
+  tree.addEventListener('dragover', (event) => {
+    // A row's own handler owns drags over it; this one is for the blank areas
+    // of the tree, which drop into the folder being browsed.
+    if (event.target?.closest?.('.explorer-row')) return;
+    if (state.explorer.dragging) {
+      explorerDragOver(event, explorerCurrentDir());
+      return;
+    }
+    if (!event.dataTransfer?.types?.includes('Files')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    tree.classList.add('is-drop-target');
+  });
+  tree.addEventListener('dragleave', (event) => {
+    if (event.relatedTarget && tree.contains(event.relatedTarget)) return;
+    tree.classList.remove('is-drop-target');
+  });
+  tree.addEventListener('drop', (event) => {
+    tree.classList.remove('is-drop-target');
+    const target = event.target?.closest?.('.explorer-row.is-dir');
+    if (target) return; // the row's own handler owns this drop
+    void explorerDrop(event, explorerCurrentDir());
+  });
+  tree.addEventListener('contextmenu', (event) => {
+    if (event.target?.closest?.('.explorer-row')) return; // rows have their own menu
+    event.preventDefault();
+    void explorerShowBackgroundMenu(event.clientX, event.clientY);
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════
 //  Remote File Editor
 // ═══════════════════════════════════════════════════════════════
 
 function editorBuildBody() {
   setFxProto('sftp');
-  syncExplorerCredentialsToFileTransfer();
   return fxBuildBody();
 }
 
@@ -11248,7 +17477,7 @@ function editorErrorMessage(err) {
   const message = String(err?.message || err || '');
   if (/timed out|timeout/i.test(message)) return 'SFTP operation timed out.';
   if (/permission denied|authentication|password|publickey|batchmode/i.test(message)) {
-    return 'SFTP authentication failed. Use active SSH or fallback password/key.';
+    return 'SFTP authentication failed. Reconnect the SSH session, or set the credentials in File Transfer.';
   }
   return message;
 }

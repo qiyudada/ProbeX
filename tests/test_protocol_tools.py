@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+import re
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -10,14 +12,21 @@ from typer.testing import CliRunner
 from src.cli import app
 from src.context_packer import ContextPacker
 from src.failure_patterns import FailureMatcher
-from src.models import RemoteTarget, SessionMetadata
+from src.models import RemotePathEntry, RemoteTarget, SessionMetadata
 from src.protocols.rdp_engine import RdpEngine
-from src.protocols.sftp_engine import SftpEngine, _parse_sftp_listing
+from src.protocols.sftp_engine import SftpEngine, _directory_chain, _parse_sftp_listing
 from src.protocols.ssh_engine import SshEngine
 from src.protocols.telnet_engine import _strip_telnet_output
 
 
 runner = CliRunner()
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+# `console.print_json` styles its output, and the app strips ANSI before
+# `JSON.parse`, so the tests have to read it the same way.
+def cli_json(text: str) -> dict:
+    return json.loads(ANSI_RE.sub("", text))
 
 
 def test_tool_group_help_lists_protocol_commands() -> None:
@@ -320,3 +329,276 @@ def test_sftp_write_text_uploads_temp_file(monkeypatch) -> None:
 
     assert uploaded["remote_path"] == "/etc/motd"
     assert uploaded["content"] == "hello motd\n"
+
+
+# ── SFTP directory / recursive operations ─────────────────────────────
+#
+# These exist because the SFTP protocol has no recursive or cross-directory
+# primitive: the engine has to choose between one `ssh` call over the session
+# socket and a walk built out of batched SFTP verbs, and the two paths have to
+# land on the same result.
+
+
+def _session_engine(monkeypatch, tmp_path, captured: dict):
+    """An engine whose session socket exists and whose ssh calls are recorded."""
+    import src.protocols.sftp_engine as mod
+
+    control_path = tmp_path / "control.sock"
+    control_path.write_text("", encoding="utf-8")
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured.setdefault("commands", []).append(argv[-1])
+        return SimpleNamespace(stdout="", stderr="", returncode=0)
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    # Resolution lives in src.tools, which is where the lookup is patched.
+    monkeypatch.setattr("src.tools.shutil.which", lambda name: "ssh" if name == "ssh" else None)
+
+    return mod.SftpEngine(
+        target=RemoteTarget(protocol="sftp", host="host", port=22, username="user"),
+        control_path=control_path,
+    )
+
+
+def test_directory_chain_lists_parents_first() -> None:
+    assert _directory_chain("/var/tmp/logs") == ["/var", "/var/tmp", "/var/tmp/logs"]
+    assert _directory_chain("logs/deep/") == ["logs", "logs/deep"]
+
+
+def test_sftp_mkdir_parents_uses_session_socket(monkeypatch, tmp_path) -> None:
+    captured: dict = {}
+    engine = _session_engine(monkeypatch, tmp_path, captured)
+
+    engine.mkdir("/var/tmp/logs", parents=True)
+
+    assert captured["commands"] == ["mkdir -p -- /var/tmp/logs"]
+
+
+def test_sftp_mkdir_parents_skips_existing_directories(monkeypatch) -> None:
+    import src.protocols.sftp_engine as mod
+
+    listings = {
+        "/": [RemotePathEntry(path="/var", is_dir=True)],
+        "/var": [RemotePathEntry(path="/var/tmp", is_dir=True)],
+        "/var/tmp": [],
+    }
+    created: list[str] = []
+
+    monkeypatch.setattr(
+        mod.SftpEngine, "list_dir", lambda self, remote_path=".": listings.get(remote_path, [])
+    )
+    monkeypatch.setattr(mod.SftpEngine, "_mkdir_single", lambda self, path: created.append(path))
+
+    mod.SftpEngine(
+        target=RemoteTarget(protocol="sftp", host="host", port=22, username="user")
+    ).mkdir("/var/tmp/logs/deep", parents=True)
+
+    # `/var` and `/var/tmp` already exist, so only the two new levels are made.
+    assert created == ["/var/tmp/logs", "/var/tmp/logs/deep"]
+
+
+def test_sftp_rename_batches_the_sftp_verb(monkeypatch) -> None:
+    import src.protocols.sftp_engine as mod
+
+    batches: list[list[str]] = []
+    monkeypatch.setattr(
+        mod.SftpEngine,
+        "_run_batch",
+        lambda self, commands: (
+            batches.append(commands) or SimpleNamespace(stdout="", stderr="", returncode=0)
+        ),
+    )
+
+    mod.SftpEngine(
+        target=RemoteTarget(protocol="sftp", host="host", port=22, username="user")
+    ).rename("/tmp/a.log", "/tmp/b.log")
+
+    assert batches == [['rename "/tmp/a.log" "/tmp/b.log"']]
+
+
+def test_sftp_move_uses_mv_over_the_session_socket(monkeypatch, tmp_path) -> None:
+    captured: dict = {}
+    engine = _session_engine(monkeypatch, tmp_path, captured)
+
+    engine.move("/srv/a", "/mnt/b", recursive=True)
+
+    assert captured["commands"] == ["mv -f -- /srv/a /mnt/b"]
+
+
+def test_sftp_move_falls_back_to_copy_and_delete(monkeypatch) -> None:
+    import src.protocols.sftp_engine as mod
+
+    calls: list[tuple] = []
+
+    def fake_rename(self, old_path, new_path):
+        calls.append(("rename", old_path, new_path))
+        raise RuntimeError("sftp rename failed: Failure")
+
+    monkeypatch.setattr(mod.SftpEngine, "rename", fake_rename)
+    monkeypatch.setattr(
+        mod.SftpEngine, "copy", lambda self, src, dst, recursive=False: calls.append(("copy", src, dst))
+    )
+    monkeypatch.setattr(
+        mod.SftpEngine, "delete", lambda self, path, recursive=False: calls.append(("delete", path))
+    )
+
+    mod.SftpEngine(
+        target=RemoteTarget(protocol="sftp", host="host", port=22, username="user")
+    ).move("/srv/a", "/mnt/b", recursive=True)
+
+    # A cross-device rename is what this fallback is for: stage, then remove.
+    assert calls == [("rename", "/srv/a", "/mnt/b"), ("copy", "/srv/a", "/mnt/b"), ("delete", "/srv/a")]
+
+
+def test_sftp_copy_recursive_uses_cp_over_the_session_socket(monkeypatch, tmp_path) -> None:
+    captured: dict = {}
+    engine = _session_engine(monkeypatch, tmp_path, captured)
+
+    engine.copy("/srv/logs", "/mnt/logs", recursive=True)
+
+    assert captured["commands"] == ["cp -r -- /srv/logs /mnt/logs"]
+
+
+def test_sftp_delete_recursive_uses_rm_over_the_session_socket(monkeypatch, tmp_path) -> None:
+    captured: dict = {}
+    engine = _session_engine(monkeypatch, tmp_path, captured)
+
+    engine.delete("/srv/logs", recursive=True)
+
+    assert captured["commands"] == ["rm -rf -- /srv/logs"]
+
+
+def test_sftp_delete_recursive_without_session_walks_deepest_first(monkeypatch) -> None:
+    import src.protocols.sftp_engine as mod
+
+    listings = {
+        "/root": [
+            RemotePathEntry(path="/root/a.log", is_dir=False),
+            RemotePathEntry(path="/root/sub", is_dir=True),
+        ],
+        "/root/sub": [RemotePathEntry(path="/root/sub/b.log", is_dir=False)],
+    }
+    batches: list[list[str]] = []
+    monkeypatch.setattr(
+        mod.SftpEngine, "list_dir", lambda self, remote_path=".": listings.get(remote_path, [])
+    )
+    monkeypatch.setattr(
+        mod.SftpEngine,
+        "_run_batch",
+        lambda self, commands: (
+            batches.append(commands) or SimpleNamespace(stdout="", stderr="", returncode=0)
+        ),
+    )
+
+    mod.SftpEngine(
+        target=RemoteTarget(protocol="sftp", host="host", port=22, username="user")
+    ).delete("/root", recursive=True)
+
+    assert batches == [
+        ['rm "/root/a.log"'],
+        ['rm "/root/sub/b.log"'],
+        ['rmdir "/root/sub"'],
+        ['rmdir "/root"'],
+    ]
+
+
+def test_sftp_upload_recursive_mirrors_the_local_tree(monkeypatch, tmp_path) -> None:
+    import src.protocols.sftp_engine as mod
+
+    local_root = tmp_path / "logs"
+    (local_root / "sub").mkdir(parents=True)
+    (local_root / "a.txt").write_text("a", encoding="utf-8")
+    (local_root / "sub" / "b.txt").write_text("b", encoding="utf-8")
+
+    batches: list[list[str]] = []
+    monkeypatch.setattr(mod.SftpEngine, "list_dir", lambda self, remote_path=".": [])
+    monkeypatch.setattr(
+        mod.SftpEngine,
+        "_run_batch",
+        lambda self, commands: (
+            batches.append(commands) or SimpleNamespace(stdout="", stderr="", returncode=0)
+        ),
+    )
+
+    mod.SftpEngine(
+        target=RemoteTarget(protocol="sftp", host="host", port=22, username="user")
+    ).upload(local_root, "/srv/up", recursive=True)
+
+    # Directories before the files that land in them: `put` cannot create one.
+    assert batches == [
+        ['mkdir "/srv/up"'],
+        ['mkdir "/srv/up/sub"'],
+        [
+            f'put "{local_root / "a.txt"}" "/srv/up/a.txt"',
+            f'put "{local_root / "sub" / "b.txt"}" "/srv/up/sub/b.txt"',
+        ],
+    ]
+
+
+def test_sftp_download_recursive_mirrors_the_remote_tree(monkeypatch, tmp_path) -> None:
+    import src.protocols.sftp_engine as mod
+
+    # `_remote_is_dir` lists the parent, so the target's parent has to answer.
+    listings = {
+        "/srv": [RemotePathEntry(path="/srv/logs", is_dir=True)],
+        "/srv/logs": [
+            RemotePathEntry(path="/srv/logs/a.log", is_dir=False),
+            RemotePathEntry(path="/srv/logs/empty", is_dir=True),
+        ],
+        "/srv/logs/empty": [],
+    }
+    batches: list[list[str]] = []
+    monkeypatch.setattr(
+        mod.SftpEngine, "list_dir", lambda self, remote_path=".": listings.get(remote_path, [])
+    )
+    monkeypatch.setattr(
+        mod.SftpEngine,
+        "_run_batch",
+        lambda self, commands: (
+            batches.append(commands) or SimpleNamespace(stdout="", stderr="", returncode=0)
+        ),
+    )
+
+    local_root = tmp_path / "mirror"
+    mod.SftpEngine(
+        target=RemoteTarget(protocol="sftp", host="host", port=22, username="user")
+    ).download("/srv/logs", local_root, recursive=True)
+
+    assert batches == [[f'get "/srv/logs/a.log" "{local_root / "a.log"}"']]
+    # Empty remote directories still exist locally after a mirror.
+    assert (local_root / "empty").is_dir()
+
+
+def test_sftp_mkdir_cli_prints_json(monkeypatch) -> None:
+    import src.protocols.sftp_engine as mod
+
+    calls: dict = {}
+    monkeypatch.setattr(
+        mod.SftpEngine,
+        "mkdir",
+        lambda self, remote_path, parents=False: calls.update(path=remote_path, parents=parents),
+    )
+
+    result = runner.invoke(app, ["tool", "sftp", "mkdir", "host", "/var/tmp/logs", "--parents", "--json"])
+
+    assert result.exit_code == 0
+    assert cli_json(result.stdout) == {"ok": True, "path": "/var/tmp/logs", "parents": True}
+    assert calls == {"path": "/var/tmp/logs", "parents": True}
+
+
+def test_sftp_delete_cli_passes_recursive(monkeypatch) -> None:
+    import src.protocols.sftp_engine as mod
+
+    calls: dict = {}
+    monkeypatch.setattr(
+        mod.SftpEngine,
+        "delete",
+        lambda self, remote_path, recursive=False: calls.update(path=remote_path, recursive=recursive),
+    )
+
+    result = runner.invoke(app, ["tool", "sftp", "delete", "host", "/srv/logs", "--recursive", "--json"])
+
+    assert result.exit_code == 0
+    assert cli_json(result.stdout) == {"ok": True, "remotePath": "/srv/logs", "recursive": True}
+    assert calls == {"path": "/srv/logs", "recursive": True}

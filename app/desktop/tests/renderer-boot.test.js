@@ -2,163 +2,26 @@ const assert = require('assert/strict');
 const fs = require('fs');
 const path = require('path');
 const test = require('node:test');
+// Still used directly by the preload tests below, which build a sandbox of their
+// own rather than going through the shared harness.
 const vm = require('vm');
 
-const appRoot = path.resolve(__dirname, '..');
+const { bootRenderer, appRoot } = require('./helpers/boot-renderer.js');
 
-/**
- * Boots renderer.js against a permissive DOM stub.
- *
- * The stub answers every property access with another stub, so the point is not
- * to simulate a browser but to run the real top-level code and boot() sequence.
- * That catches the class of bug that silently kills the UI: a `const`/`let`
- * referenced from the synchronous boot path before its declaration is
- * evaluated. Those throw a TDZ ReferenceError partway through bindUi(), which
- * aborts every listener registration after it — the app still renders, but most
- * buttons stop responding.
- */
-function bootRenderer({ elements, createElement, querySelectorAll } = {}) {
-  const listeners = new Map();
-  // id -> factory. Real elements are substituted in for the handful of ids a
-  // test needs to observe; everything else keeps the permissive stub.
-  const elementFactories = elements || {};
-  // selector -> factory, for the collections querySelectorAll hands back whole.
-  const queryAll = querySelectorAll || {};
-  const elementInstances = new Map();
 
-  function mk(name) {
-    const target = function () {};
-    return new Proxy(target, {
-      get(obj, prop) {
-        if (prop === 'then') { return undefined; }            // never a thenable
-        if (prop === Symbol.toPrimitive) { return () => `[${name}]`; }
-        if (prop === Symbol.iterator) { return function* () {}; }
-        if (prop === 'toString') { return () => `[${name}]`; }
-        if (prop === 'length') { return 0; }
-        if (prop === 'addEventListener') {
-          return (event) => {
-            const key = `${obj.__id || name}`;
-            if (!listeners.has(key)) { listeners.set(key, new Set()); }
-            listeners.get(key).add(event);
-          };
-        }
-        if (prop in obj) { return obj[prop]; }
-        const value = mk(`${name}.${String(prop)}`);
-        obj[prop] = value;
-        return value;
-      },
-      set(obj, prop, value) { obj[prop] = value; return true; },
-      apply() { return mk(`${name}()`); },
-      construct() { return mk(`new ${name}`); },
-      has() { return true; },
-    });
+test('boot lands on the quick-navigation home view, not on a bare terminal', async () => {
+  // The start view is the app's front door: markup ships it is-active and
+  // state.activeTab starts there, so a regression to either half would boot
+  // straight past the view into an empty terminal.
+  const probe = bootRenderer();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(probe.read('state.activeTab'), 'home', 'boot must land on the home view');
+    assert.deepEqual(probe.failures, [], `boot reported:\n${probe.failures.join('\n')}`);
+  } finally {
+    probe.cleanup();
   }
-
-  const document = mk('document');
-  document.getElementById = (id) => {
-    if (elementFactories[id]) {
-      if (!elementInstances.has(id)) { elementInstances.set(id, elementFactories[id]()); }
-      return elementInstances.get(id);
-    }
-    const el = mk(`#${id}`);
-    el.__id = `#${id}`;
-    return el;
-  };
-  document.querySelector = () => null;
-  // Empty by default: the fixture the other tests want. A test that needs a
-  // collection the renderer reads wholesale -- the rail buttons, which arrive
-  // through querySelectorAll rather than getElementById -- supplies one here.
-  document.querySelectorAll = (selector) => (queryAll[selector] ? queryAll[selector]() : []);
-  // Substituted for the whole test when supplied: the chat cards are built from
-  // real elements, so asserting on them needs nodes that keep their children.
-  document.createElement = createElement || (() => mk('el'));
-  document.body = mk('body');
-
-  const base = {
-    console,
-    document,
-    clearTimeout: () => {},
-    setInterval: () => 0,
-    clearInterval: () => {},
-    requestAnimationFrame: () => 0,
-    cancelAnimationFrame: () => {},
-    TextDecoder,
-    TextEncoder,
-    Buffer,
-    URLSearchParams,
-    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
-    WebSocket: function WebSocketStub() { return mk('ws'); },
-    process: { platform: 'linux', env: {} },
-  };
-
-  // The get trap answers every unknown name with a stub, and for a contextified
-  // Proxy sandbox that includes the context's own intrinsics: without this list,
-  // `Math` inside the renderer is a stub, so `Math.max(...)` returns a proxy and
-  // every computation downstream of it silently becomes NaN. Only pure language
-  // intrinsics are forwarded; DOM and Electron globals stay stubbed so the boot
-  // path behaves the same way for every test.
-  for (const name of [
-    'Math', 'JSON', 'Date', 'Number', 'Object', 'Array', 'String', 'Boolean',
-    'RegExp', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'Map', 'Set',
-    'WeakMap', 'WeakSet', 'Promise', 'Symbol', 'Proxy', 'Reflect', 'Intl',
-    'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURIComponent',
-    'decodeURIComponent', 'structuredClone', 'queueMicrotask', 'atob', 'btoa',
-  ]) {
-    base[name] = globalThis[name];
-  }
-  const sandbox = new Proxy(base, {
-    get(obj, prop) {
-      if (prop in obj) { return obj[prop]; }
-      const value = mk(String(prop));
-      obj[prop] = value;
-      return value;
-    },
-    set(obj, prop, value) { obj[prop] = value; return true; },
-    has() { return true; },
-  });
-  sandbox.window = sandbox;
-  sandbox.globalThis = sandbox;
-  base.probexDesktop = {
-    appName: 'probeX',
-    appVersion: '0.0.0',
-    apiBaseUrl: 'http://127.0.0.1:1',
-    wsUrl: 'ws://127.0.0.1:1/ws',
-    showOpenDialog: () => Promise.resolve({}),
-    showSaveDialog: () => Promise.resolve({ canceled: true }),
-  };
-
-  const failures = [];
-  const context = vm.createContext(sandbox);
-  for (const file of ['tracker-model.js', 'renderer.js']) {
-    try {
-      vm.runInContext(fs.readFileSync(path.join(appRoot, file), 'utf8'), context, { filename: file });
-    } catch (error) {
-      failures.push(`${file}: ${error.name}: ${error.message}`);
-    }
-  }
-
-  // Async boot steps surface as unhandled rejections rather than throws.
-  const onRejection = (reason) => failures.push(`unhandledRejection: ${reason && reason.message}`);
-  process.on('unhandledRejection', onRejection);
-  return {
-    listeners,
-    failures,
-    sandbox,
-    // Instances built from `elements` factories, so a test can observe a stub
-    // element (classes, value) instead of only whether it was wired up.
-    element: (id) => elementInstances.get(id) || null,
-    // Top-level function declarations land on the contextified global, so tests
-    // can call the real renderer functions and swap in fakes for anything the
-    // function under test reaches out to.
-    call: (name, ...args) => sandbox[name](...args),
-    // Top-level `const`/`let` -- `state` above all -- live in the context's
-    // global lexical scope, which is deliberately not reachable as a property of
-    // the sandbox object. A later script in the same context does see them, so
-    // that is how a test reads (or assigns) renderer state.
-    read: (expression) => vm.runInContext(expression, context),
-    cleanup: () => process.off('unhandledRejection', onRejection),
-  };
-}
+});
 
 test('renderer boots without reference errors on the synchronous boot path', async () => {
   const probe = bootRenderer();
@@ -166,6 +29,121 @@ test('renderer boots without reference errors on the synchronous boot path', asy
     // Give the async portion of boot() a tick to reject.
     await new Promise((resolve) => setTimeout(resolve, 60));
     assert.deepEqual(probe.failures, [], `boot reported:\n${probe.failures.join('\n')}`);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('highlight rules survive saves before the lazy editor opens and after profile replacement', async () => {
+  const list = { innerHTML: '', querySelectorAll: () => [] };
+  const probe = bootRenderer({ elements: { 'highlight-rules-list': () => list } });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const savedProfiles = [];
+    probe.sandbox.requestJson = async (url, options) => {
+      assert.equal(url, '/api/profile');
+      savedProfiles.push(structuredClone(options.body));
+      return options.body;
+    };
+    const rules = [{ text: 'PANIC', style: 'danger', wholeWord: false }];
+    probe.call('applyAppSettings', { highlightRules: rules });
+    assert.equal(list.innerHTML, '', 'the rule editor has not rendered yet');
+    await probe.call('saveProfile');
+    assert.deepEqual(savedProfiles.at(-1).settings.highlightRules, rules);
+    assert.equal(probe.read('state.highlightRules.length'), 1);
+
+    probe.call('openSettingsModal');
+    assert.match(list.innerHTML, /PANIC/);
+    const imported = [{ text: 'IMPORTED', style: 'info', caseSensitive: true }];
+    probe.call('applyAppSettings', { highlightRules: imported });
+    assert.match(list.innerHTML, /PANIC/, 'the DOM can still contain the previous profile');
+    await probe.call('saveProfile');
+    assert.deepEqual(savedProfiles.at(-1).settings.highlightRules, imported);
+    probe.call('openSettingsModal');
+    assert.match(list.innerHTML, /IMPORTED/);
+
+    probe.call('removeHighlightRule', 0);
+    assert.deepEqual(savedProfiles.at(-1).settings.highlightRules, []);
+    assert.equal(probe.read('state.highlightRules.length'), 0);
+    probe.call('openSettingsModal');
+    assert.match(list.innerHTML, /No custom highlight rules/);
+    assert.equal(probe.read('state.rawHighlightRules.length'), 0);
+    probe.call('applyAppSettings', { highlightRules: [] });
+    probe.call('openSettingsModal');
+    assert.equal(probe.read('state.highlightRules.length'), 0, 'reload must not restore defaults');
+
+    probe.call('applyAppSettings', {});
+    await probe.call('saveProfile');
+    assert.deepEqual(savedProfiles.at(-1).settings.highlightRules,
+      structuredClone(probe.read('DEFAULT_HIGHLIGHT_RULES')));
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('highlight editor events save text, style and unchecked matching flags', async () => {
+  function input(value = '', checked = false) {
+    return {
+      value, checked, handlers: {},
+      addEventListener(event, handler) { this.handlers[event] = handler; },
+    };
+  }
+  const text = input('CUSTOM');
+  const style = input('warning');
+  const fg = input('#112233');
+  const bg = input('#445566');
+  const bold = input('', true);
+  const caseSensitive = input();
+  const wholeWord = input();
+  const fields = {
+    'input[name="hr-text"]': text,
+    'select[name="hr-style"]': style,
+    'input[name="hr-fg"]': fg,
+    'input[name="hr-bg"]': bg,
+    'input[name="hr-bold"]': bold,
+    'input[name="hr-case"]': caseSensitive,
+    'input[name="hr-word"]': wholeWord,
+  };
+  const list = {
+    innerHTML: '',
+    querySelectorAll(selector) {
+      if (selector === '.highlight-rule-row') return [{ querySelector: name => fields[name] }];
+      if (selector === 'input[name="hr-text"]') return [text];
+      if (selector === 'select, input[type="color"], input[type="checkbox"]') {
+        return [style, fg, bg, bold, caseSensitive, wholeWord];
+      }
+      return [];
+    },
+  };
+  const probe = bootRenderer({ elements: { 'highlight-rules-list': () => list } });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const saves = [];
+    probe.sandbox.requestJson = async (url, options) => {
+      saves.push(structuredClone(options.body));
+      return options.body;
+    };
+    probe.call('applyAppSettings', { highlightRules: [{ text: 'CUSTOM', style: 'warning' }] });
+    probe.call('renderHighlightRules');
+    text.value = 'EDITED';
+    text.handlers.input();
+    assert.equal(probe.read('state.highlightRules[0].pattern.test("EDITED")'), true);
+    assert.equal(saves.length, 0, 'typing previews without saving each keystroke');
+    text.handlers.blur();
+    assert.deepEqual(saves.at(-1).settings.highlightRules, [{
+      text: 'EDITED', style: 'warning', bold: true, caseSensitive: false, wholeWord: false,
+    }]);
+    style.value = 'custom';
+    style.handlers.change();
+    assert.deepEqual(saves.at(-1).settings.highlightRules, [{
+      text: 'EDITED', foreground: '#112233', background: '#445566',
+      bold: true, caseSensitive: false, wholeWord: false,
+    }]);
+    text.value = '';
+    text.handlers.input();
+    text.handlers.blur();
+    assert.deepEqual(saves.at(-1).settings.highlightRules, []);
+    assert.equal(probe.read('state.highlightRules.length'), 0);
   } finally {
     probe.cleanup();
   }
@@ -180,11 +158,20 @@ const BOUND_CONTROLS = [
   'send-file-select', 'send-file-send', 'send-file-cancel', 'send-file-protocol',
   'header-clear-terminal', 'close-terminal-session',
   'copy-terminal-log', 'export-terminal-log',
-  'decode-toggle', 'toggle-console', 'open-command-palette',
+  'decode-toggle', 'toggle-console', 'open-command-palette', 'header-command-palette',
   // log monitor / tracker
   'log-monitor-toggle', 'log-monitor-export', 'log-monitor-add-btn',
   'log-monitor-clear', 'log-monitor-load-observe', 'log-monitor-context-window',
-  // settings
+  // auto reply: the switch, adding a rule, and the two buttons that undo a rule
+  // list. The feature types into the device, so a dead switch is the one that
+  // matters most -- it would look off while the rules stayed armed.
+  'auto-reply-enabled', 'auto-reply-add-btn', 'auto-reply-clear', 'auto-reply-defaults-btn',
+  'auto-reply-manage', 'auto-reply-cancel-edit', 'setting-auto-reply-enabled',
+  // settings. The nav, the group headers and the search field are delegation
+  // targets for the categorized page, so a dead container would leave a
+  // sidebar that cannot switch and a search box that cannot filter.
+  'settings-nav', 'settings-content', 'settings-search-input',
+  'setting-theme-choices',
   'setting-scrollback', 'setting-terminal-font-size',
   'terminal-font-minus', 'terminal-font-plus',
   'setting-track-window', 'setting-track-report-dir',
@@ -198,9 +185,32 @@ const BOUND_CONTROLS = [
   // no listener on the container leaves a tree nobody can click.
   'usb-tree-list', 'usb-tree-detail-body', 'usb-tree-refresh',
   'usb-tree-expand', 'usb-tree-collapse', 'usb-tree-copy', 'usb-tree-filter',
+  // iPerf3
+  'iperf-run-btn', 'iperf-status-btn', 'iperf-parse-json', 'iperf-clear',
+  'iperf-copy-report', 'iperf-download-report',
   // AI drive mode: the grant switch, and the only way to take the port back
   // from a running task. A dead stop button would strand the composer locked.
   'ai-drive-toggle', 'ai-agent-stop',
+  // External MCP attach: the modal's controls. A modal that cannot be opened
+  // or closed, or whose Generate button is dead, offers a capability that
+  // silently does nothing.
+  'mcp-attach-open', 'mcp-attach-close', 'mcp-attach-create',
+  'mcp-attach-copy-command', 'mcp-attach-copy-json', 'mcp-attach-refresh',
+  'mcp-attach-list',
+  // Help dialogs opened from the title bar menu. The menu triggers are
+  // collection-bound via [data-app-menu] and have no id to check here.
+  'shortcuts-modal-close', 'about-modal-close',
+  // The quick-navigation start view: its three cards, its two delegated lists
+  // and its footer doors. A dead row on the view the app opens on is the first
+  // thing every user would click into.
+  'home-new-session', 'home-assistant-card', 'home-ports-card',
+  'home-nav-list', 'home-recent-list', 'home-open-drawer',
+  'home-settings-link', 'home-about-link', 'home-shortcuts-link',
+  // The Analysis dock's own controls, wired by initAnalysisDock rather than
+  // bindUi. They are on this list for the same reason: a dead close button or a
+  // status-bar Markers item that opens nothing is a panel with no way out.
+  'analysis-dock-close', 'analysis-dock-maximize',
+  'header-toggle-analysis', 'footer-markers',
 ];
 
 test('bindUi wires every tool control despite the pass running to completion', async () => {
@@ -223,6 +233,103 @@ test('BOUND_CONTROLS names only ids that actually exist in index.html', () => {
   assert.deepEqual(phantom, [], `ids in BOUND_CONTROLS that index.html does not define: ${phantom.join(', ')}`);
 });
 
+test('scrollback slider previews capacity and commits it to every terminal', async () => {
+  const handlers = {};
+  const slider = {
+    value: '10000',
+    attributes: {},
+    setAttribute(name, value) { this.attributes[name] = value; },
+    addEventListener(name, handler) { handlers[name] = handler; },
+  };
+  const lines = { textContent: '' };
+  const memory = { textContent: '' };
+  const probe = bootRenderer({
+    elements: {
+      'setting-scrollback': () => slider,
+      'setting-scrollback-lines': () => lines,
+      'setting-scrollback-memory': () => memory,
+    },
+  });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.read(`
+      state.profile = { settings: {} };
+      xterm = { options: {} };
+      terminalMap.clear();
+      terminalMap.set('other', { xterm: { options: {} } });
+    `);
+    let saves = 0;
+    probe.sandbox.saveProfile = async () => { saves += 1; };
+    probe.call('applyAppSettings', {});
+    assert.equal(slider.value, '10000');
+    assert.equal(lines.textContent, '10,000 lines');
+    assert.equal(memory.textContent, '70');
+    assert.equal(probe.read('xterm.options.scrollback'), 10000);
+    assert.equal(saves, 0);
+
+    slider.value = '16000';
+    handlers.input();
+    assert.equal(lines.textContent, '16,000 lines');
+    assert.equal(memory.textContent, '112');
+    assert.equal(slider.attributes['aria-valuetext'], '16,000 lines');
+    assert.equal(probe.read('xterm.options.scrollback'), 10000, 'drag only previews');
+    assert.equal(saves, 0);
+    handlers.change();
+    assert.equal(probe.read('state.profile.settings.scrollback'), 16000);
+    assert.equal(probe.read('xterm.options.scrollback'), 16000);
+    assert.equal(probe.read("terminalMap.get('other').xterm.options.scrollback"), 16000);
+    assert.equal(saves, 1);
+
+    probe.call('applyAppSettings', { scrollback: 4321 });
+    assert.equal(slider.value, '4321', 'saved non-step-aligned values are preserved');
+    assert.equal(lines.textContent, '4,321 lines');
+    assert.equal(memory.textContent, '30');
+    assert.equal(probe.read('xterm.options.scrollback'), 4321);
+    assert.equal(saves, 1, 'loading a profile must not save it again');
+
+    for (const [value, expected] of [['1', 1000], ['999999', 200000], ['invalid', 10000]]) {
+      slider.value = value;
+      handlers.change();
+      assert.equal(slider.value, String(expected));
+      assert.equal(probe.read('state.profile.settings.scrollback'), expected);
+      assert.equal(probe.read('xterm.options.scrollback'), expected);
+    }
+    assert.deepEqual(probe.failures, []);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('scrollback markup provides an accessible slider and exact line output', () => {
+  const html = fs.readFileSync(path.join(appRoot, 'index.html'), 'utf8');
+  const slider = html.match(/<input id="setting-scrollback"[^>]+>/)?.[0];
+  assert.ok(slider);
+  for (const attribute of [
+    'type="range"', 'value="10000"', 'min="1000"', 'max="200000"', 'step="1"',
+    'aria-labelledby="setting-scrollback-label"',
+    'aria-describedby="setting-scrollback-description"',
+  ]) {
+    assert.ok(slider.includes(attribute), `slider missing ${attribute}`);
+  }
+  assert.match(html, /<output id="setting-scrollback-lines" for="setting-scrollback">10,000 lines<\/output>/);
+});
+
+test('every mode panel can be shown by its is-active rule', () => {
+  // .panel is display:none at rest, so a mode whose active rule never sets a
+  // display stays blank when the rail switches to it — the rail lights up and
+  // the workspace keeps showing nothing. iPerf3 shipped that way once; assert
+  // every panel declared in the markup rather than the one that broke.
+  const html = fs.readFileSync(path.join(appRoot, 'index.html'), 'utf8');
+  const panels = Array.from(html.matchAll(/\bdata-panel="([^"]+)"/g), (match) => match[1]);
+  assert.ok(panels.length > 0, 'index.html declares no mode panels');
+  const rules = baseCssRules(fs.readFileSync(path.join(appRoot, 'styles.css'), 'utf8'));
+  const missing = panels.filter((name) => {
+    const rule = rules.get(`.panel[data-panel="${name}"].is-active`);
+    return !rule || !rule.get('display');
+  });
+  assert.deepEqual(missing, [], `panels with no .is-active display rule: ${missing.join(', ')}`);
+});
+
 test('every element id the renderer looks up exists in index.html', () => {
   const html = fs.readFileSync(path.join(appRoot, 'index.html'), 'utf8');
   const renderer = fs.readFileSync(path.join(appRoot, 'renderer.js'), 'utf8');
@@ -232,7 +339,7 @@ test('every element id the renderer looks up exists in index.html', () => {
 
   // Pre-existing lookups that resolve to nothing; they are all guarded with
   // optional chaining. Kept as an allowlist so this test still catches new ones.
-  const KNOWN_MISSING = new Set(['capture-session', 'editor-toast', 'explorer-target', 'mode-group']);
+  const KNOWN_MISSING = new Set(['capture-session', 'editor-toast', 'mode-group']);
 
   const missing = Array.from(wanted).filter((id) => !htmlIds.has(id) && !KNOWN_MISSING.has(id));
   assert.deepEqual(missing, [], `ids referenced but absent from index.html: ${missing.join(', ')}`);
@@ -268,6 +375,7 @@ function fakeElement(tag) {
     style: {},
     children: [],
     attributes: {},
+    handlers: {},
     appendChild(child) { this.children.push(child); return child; },
     append(...nodes) { nodes.filter(Boolean).forEach((n) => this.children.push(n)); },
     insertBefore(child) { this.children.push(child); return child; },
@@ -275,7 +383,7 @@ function fakeElement(tag) {
     querySelector: () => null,
     querySelectorAll: () => [],
     setAttribute(name, value) { this.attributes[name] = value; },
-    addEventListener() {},
+    addEventListener(event, handler) { this.handlers[event] = handler; },
   };
 }
 
@@ -309,7 +417,13 @@ function fakeTrackTerminal({ rows = 24, cols = 40, viewportY = 0, rowsTop = 125,
     rows,
     element: { querySelector: (sel) => (sel === '.xterm-rows' ? rowsEl : null) },
     buffer: { active: buffer },
-    registerMarker: () => ({ line: cursorY, dispose() {} }),
+    registerMarker: (offset = 0) => {
+      const marker = {
+        line: buffer.baseY + cursorY + offset,
+        dispose() { marker.line = -1; },
+      };
+      return marker;
+    },
     /** Applies a write: emits text into rows, wrapping past `cols`. */
     write(text) {
       for (const ch of String(text)) {
@@ -394,6 +508,8 @@ function bootTrackRail({ markerRow = 4, cols = 40, hits = null } = {}) {
       'track-rail': () => rail,
       'track-hits': () => hitList,
       'log-monitor-keyword-input': () => fakeInput('MARK'),
+      'log-monitor-group-name': () => fakeInput(''),
+      'log-monitor-group-color': () => fakeInput('#ff4d4f'),
       'log-monitor-is-regex': () => fakeInput(false, 'checked'),
       'log-monitor-case-sensitive': () => fakeInput(false, 'checked'),
       'log-monitor-context-window': () => fakeInput('1'),
@@ -406,6 +522,7 @@ function bootTrackRail({ markerRow = 4, cols = 40, hits = null } = {}) {
   probe.rail = rail;
   probe.hits = hitList;
   probe.sandbox.logMonitorActiveTerminal = () => term;
+  probe.sandbox.activeTerminalEntry = () => ({ xterm: term });
   probe.sandbox.document.createElement = (tag) => fakeElement(tag);
 
   // Mirrors flushTerminalDataQueue: the chunk is opened BEFORE the write so its
@@ -502,7 +619,7 @@ test('a hit whose buffer is gone reports as stale instead of jumping', () => {
   }
 });
 
-test('renderTrackRail shows itself before measuring and renders one bracket per hit', () => {
+test('renderTrackRail aligns markers to the rendered terminal rows including padding', () => {
   const probe = bootTrackRail();
   try {
     probe.feed('before\r\nMARK here\r\nafter');
@@ -512,30 +629,72 @@ test('renderTrackRail shows itself before measuring and renders one bracket per 
     // which used to re-hide the rail on every render — permanently invisible.
     assert.equal(probe.rail.classList.contains('hidden'), false, 'rail should be visible once there is a hit');
 
-    assert.equal(probe.rail.children.length, 1, 'one hit should produce one bracket');
-    const bracket = probe.rail.children[0];
-    assert.equal(bracket.className, 'track-bracket');
-    assert.equal(bracket.style.top, '105px');
+    assert.equal(probe.rail.children.length, 1);
+    const [block] = probe.rail.children;
+    assert.equal(block.className, 'track-marker');
+    assert.equal(parseFloat(block.style.top), 25 + 5 * 20);
+    assert.equal(parseFloat(block.style.height), 20);
+    assert.equal(block.title, 'L6 · MARK\nMARK here');
+    assert.equal(block.type, 'button');
 
-    assert.ok(
-      bracket.children.find((c) => c.className === 'track-bracket-line'),
-      'bracket should carry the curly-brace spine',
-    );
-    assert.equal(bracket.children.filter((c) => c.className === 'track-hit-line').length, 1);
-
-    const dot = bracket.children.find((c) => c.className === 'track-bracket-dot');
-    assert.ok(dot, 'bracket should carry a jump dot');
-    assert.equal(dot.title, 'Jump to MARK lines 5-7 (1 hit, +/-1 context)');
+    probe.term.buffer.active.viewportY = 4;
+    probe.call('renderTrackRail');
+    assert.equal(parseFloat(probe.rail.children[0].style.top), 25 + 20,
+      'scrolling moves the marker with its visible row');
+    probe.term.buffer.active.viewportY = 6;
+    probe.call('renderTrackRail');
+    assert.equal(probe.rail.children.length, 0, 'offscreen hits are not painted at unrelated heights');
+    assert.equal(probe.read('state.logMonitor.matches.length'), 1);
   } finally {
     probe.cleanup();
   }
 });
 
-test('renderTrackRail hides itself when monitoring is off', () => {
+test('renderTrackRail stays available without hits and hides only via its switch', () => {
   const probe = bootTrackRail();
   try {
     probe.call('renderTrackRail');
+    assert.equal(probe.rail.classList.contains('hidden'), false);
+    assert.equal(probe.rail.children.length, 0);
+    probe.call('setTerminalMarkersVisible', false);
+    probe.call('renderTrackRail');
     assert.equal(probe.rail.classList.contains('hidden'), true);
+    assert.equal(probe.rail.children.length, 0);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('rail shows retained hits only in the current viewport, keeps stopped hits, and jumps on click', () => {
+  const probe = bootTrackRail();
+  try {
+    probe.feed(('MARK here\r\n').repeat(240));
+    const buffer = probe.term.buffer.active;
+    buffer.baseY = 221;
+    buffer.viewportY = 221;
+    probe.read('state.logMonitor.enabled = false');
+    probe.call('renderTrackRail');
+    const blocks = probe.rail.children.filter((child) => child.className === 'track-marker');
+    assert.equal(blocks.length, 23);
+    assert.equal(parseFloat(blocks[0].style.top), 25);
+    let target = null;
+    probe.sandbox.jumpToTrackMatch = (match) => { target = match; };
+    blocks[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(target, probe.read('state.logMonitor.matches[217]'));
+    assert.equal(probe.read('state.logMonitor.activeEvent'), target);
+
+    probe.call('setTerminalMarkersVisible', false);
+    probe.call('renderTrackRail');
+    assert.equal(probe.rail.children.length, 0);
+    assert.equal(probe.read('state.logMonitor.matches.length'), 240);
+    probe.call('setTerminalMarkersVisible', true);
+    probe.call('renderTrackRail');
+    assert.equal(probe.rail.children.length, 23);
+    buffer.viewportY = 0;
+    probe.call('renderTrackRail');
+    assert.equal(probe.rail.children.length, 20, 'earlier hits reappear at their visible rows');
+    probe.call('logMonitorClear');
+    probe.call('renderTrackRail');
     assert.equal(probe.rail.children.length, 0);
   } finally {
     probe.cleanup();
@@ -600,6 +759,49 @@ test('a narrow drag pinches the sidebar to its floor, and further collapses it',
       squeezed.collapsed || squeezed.width >= 180,
       `131px survived as an open width (${JSON.stringify(squeezed)})`,
     );
+  } finally {
+    probe.cleanup();
+  }
+});
+
+// ── Assistant panel drag ──────────────────────────────────────────────
+//
+// The handle rides the panel's LEFT edge, so the sign is the reverse of the
+// sidebar's: pointer left widens. The floor and the layout ceiling both hold,
+// and dragging on past the floor folds the panel.
+
+test('dragging the assistant panel handle left widens it, within floor and ceiling', () => {
+  const probe = bootRenderer();
+  try {
+    const at = (delta, maxWidth = 2000) =>
+      probe.call('resolveAiPanelWidth', { delta, fromWidth: 320, maxWidth });
+    const width = (delta, maxWidth) => {
+      const resolved = at(delta, maxWidth);
+      assert.equal(resolved.collapsed, false, `delta ${delta} unexpectedly collapsed the panel`);
+      return resolved.width;
+    };
+    assert.equal(width(-100), 420);
+    assert.equal(width(100), 260, 'shrinking stops at the floor');
+    assert.ok(width(-1e6) <= 900, 'widening stops at the hard ceiling');
+    assert.equal(width(-1e6, 500), 500, 'widening stops where the workspace would get too narrow');
+    assert.equal(width(-100, 100), 260, 'a cramped layout never forces the panel below its floor');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('dragging the assistant panel past its floor collapses it', () => {
+  const probe = bootRenderer();
+  try {
+    const at = (delta) => {
+      const { collapsed, width } = probe.call('resolveAiPanelWidth', { delta, fromWidth: 320, maxWidth: 2000 });
+      return collapsed ? 'collapsed' : width;
+    };
+    // Between the floor and the snap point the panel holds at the floor...
+    assert.equal(at(320 - 200), 260);
+    // ...and folds once the pointer travels past it.
+    assert.equal(at(320 - 160), 'collapsed');
+    assert.equal(at(1e6), 'collapsed');
   } finally {
     probe.cleanup();
   }
@@ -713,6 +915,46 @@ function cssRules(cssText) {
       const name = selector.trim();
       if (name) { rules.set(name, declarations); }
     }
+  }
+  return rules;
+}
+
+// cssRules() keeps the last block for a selector. That is right for reading a
+// value, but wrong for asking whether a base rule exists: a responsive override
+// later in the file would replace the declarations here with its own. This
+// scans top-level rules only and skips at-rules (@media and friends) outright.
+function baseCssRules(cssText) {
+  const source = cssText.replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules = new Map();
+  let segmentStart = 0;
+  for (let index = 0; index < source.length; index += 1) {
+    if (source[index] !== '{') { continue; }
+    const selector = source.slice(segmentStart, index).trim();
+    let end = index + 1;
+    let depth = 0;
+    for (; end < source.length; end += 1) {
+      if (source[end] === '{') { depth += 1; }
+      if (source[end] === '}') {
+        if (depth === 0) { break; }
+        depth -= 1;
+      }
+    }
+    const body = source.slice(index + 1, end);
+    // A nested block means this is an at-rule, not a declaration block.
+    if (!body.includes('{')) {
+      const declarations = new Map();
+      for (const part of body.split(';')) {
+        const colon = part.indexOf(':');
+        if (colon === -1) { continue; }
+        declarations.set(part.slice(0, colon).trim(), part.slice(colon + 1).trim());
+      }
+      for (const name of selector.split(',')) {
+        const key = name.trim();
+        if (key) { rules.set(key, declarations); }
+      }
+    }
+    index = end;
+    segmentStart = end + 1;
   }
   return rules;
 }
@@ -1016,6 +1258,7 @@ function bootLineJump(termOptions) {
   const marker = fakeObservableElement();
   const menu = fakeObservableElement();
   const gutter = fakeObservableElement();
+  const rail = fakeTrackRail();
   const host = fakeObservableElement({ contains: () => false });
   const probe = bootRenderer({
     elements: {
@@ -1025,6 +1268,7 @@ function bootLineJump(termOptions) {
       'line-jump-marker': () => marker,
       'line-context-menu': () => menu,
       'xterm-line-numbers': () => gutter,
+      'track-rail': () => rail,
       'xterm-host': () => host,
     },
   });
@@ -1036,6 +1280,7 @@ function bootLineJump(termOptions) {
   probe.marker = marker;
   probe.menu = menu;
   probe.gutter = gutter;
+  probe.rail = rail;
   // The jump pipeline resolves its terminal through the active-session lookup,
   // which the stub DOM never populates.
   probe.sandbox.activeTerminalEntry = () => ({ xterm: term });
@@ -1051,6 +1296,91 @@ function bootLineJump(termOptions) {
   };
   return probe;
 }
+
+test('session gutter follows the first visible fit without device data or keyboard input', async () => {
+  const probe = bootLineJump({ rows: 24, length: 34 });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const term = probe.term;
+    const events = {};
+    const frames = [];
+    const observers = [];
+    let panelVisible = false;
+    let slot;
+    term.element = {
+      style: { height: '' },
+      get offsetWidth() { return panelVisible && slot.style.display !== 'none' ? 800 : 0; },
+      get offsetHeight() { return panelVisible && slot.style.display !== 'none' ? 680 : 0; },
+      querySelector: () => null,
+    };
+    term.onRender = (callback) => { events.render = callback; };
+    term.onResize = (callback) => { events.resize = callback; };
+    term.onScroll = (callback) => { events.scroll = callback; };
+    term.onWriteParsed = (callback) => { events.write = callback; };
+    term.open = () => {};
+    term.loadAddon = (addon) => { addon.term = term; };
+    term.onSelectionChange = () => {};
+    term.onData = () => {};
+    term.write = () => {};
+    term.writeln = () => {};
+    probe.sandbox.Terminal = function () { return term; };
+    probe.sandbox.FitAddon = class {
+      fit() {
+        this.term.rows = 34;
+        events.resize();
+      }
+    };
+    probe.sandbox.ResizeObserver = class {
+      constructor(callback) { observers.push(callback); }
+      observe() {}
+      disconnect() {}
+    };
+    probe.sandbox.document.createElement = () => {
+      slot = fakeObservableElement();
+      return slot;
+    };
+    probe.sandbox.requestAnimationFrame = (callback) => {
+      frames.push(callback);
+      return frames.length;
+    };
+    const flushFrames = () => {
+      const pending = frames.splice(0);
+      pending.forEach((callback) => callback());
+    };
+
+    probe.call('createSessionTerminal', 'quiet-serial', '/dev/ttyUSB0');
+    probe.call('activateSessionTerminal', 'quiet-serial');
+    flushFrames();
+    assert.equal(term.rows, 24, 'a panel without layout retains the default grid');
+    assert.equal((probe.gutter.innerHTML.match(/data-line-no=/g) || []).length, 24);
+
+    panelVisible = true;
+    observers[0]();
+    flushFrames();
+    assert.equal(term.rows, 34);
+    assert.equal((probe.gutter.innerHTML.match(/data-line-no=/g) || []).length, 34,
+      'the resize event must repaint every row without waiting for serial output');
+    assert.match(probe.gutter.innerHTML, /data-line-no="34"/);
+
+    term.buffer.active.viewportY = 5;
+    events.render();
+    flushFrames();
+    assert.match(probe.gutter.innerHTML, /data-line-no="39"/,
+      'session render events must also keep viewport numbering current');
+    term.buffer.active.viewportY = 10;
+    events.scroll();
+    flushFrames();
+    assert.match(probe.gutter.innerHTML, /data-line-no="44"/,
+      'scrolling must refresh the gutter without depending on a render event');
+    term.buffer.active.viewportY = 12;
+    events.write();
+    flushFrames();
+    assert.match(probe.gutter.innerHTML, /data-line-no="46"/,
+      'parsed writes must refresh anchored marks even without a render event');
+  } finally {
+    probe.cleanup();
+  }
+});
 
 test('goToTerminalLine centres the target and clamps to the retained buffer', async () => {
   const probe = bootLineJump({ rows: 20, length: 200 });
@@ -1190,6 +1520,44 @@ test('the gutter menu names the line and disables jumps with no buffer', async (
 function markedRows(probe) {
   return Array.from(probe.call('activeLineMarkEntries'), (entry) => entry.row);
 }
+
+test('manual marks share aligned row anchors with the gutter across scrolling and trimming', async () => {
+  const probe = bootLineJump({ rows: 20, length: 200 });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.sandbox.document.createElement = (tag) => fakeElement(tag);
+    const mark = probe.call('addLineMark', 100);
+    probe.call('updateFooterMarkers');
+    assert.equal(probe.read('els.footerMarkers.textContent'), 'Markers 1');
+    probe.renderGutter(90);
+    probe.call('renderTrackRail');
+    let block = probe.rail.children.find((child) => child.className === 'track-marker is-manual');
+    assert.ok(block);
+    assert.match(block.title, /L100.*Manual mark/);
+    assert.equal(parseFloat(block.style.top), 25 + 9 * 15);
+    probe.renderGutter(150);
+    probe.call('renderTrackRail');
+    block = probe.rail.children.find((child) => child.className === 'track-marker is-manual');
+    assert.equal(block, undefined, 'offscreen manual marks are not painted');
+    probe.renderGutter(90);
+    assert.match(probe.gutter.innerHTML, /class="[^"]*is-marked[^"]*" data-line-no="100"/);
+    scrollFakeBuffer(probe.term, 30);
+    probe.renderGutter(60);
+    probe.call('renderTrackRail');
+    block = probe.rail.children.find((child) => child.className === 'track-marker is-manual');
+    assert.match(block.title, /L70.*Manual mark/);
+    assert.match(probe.gutter.innerHTML, /class="[^"]*is-marked[^"]*" data-line-no="70"/);
+    block.handlers.click({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(probe.term.scrolledTo, 59);
+    assert.equal(probe.call('lineMarkRow', mark), 69);
+    probe.call('removeLineMark', mark, { silent: true });
+    probe.call('renderTrackRail');
+    assert.equal(probe.rail.children.length, 0);
+    assert.equal(probe.read('els.footerMarkers.textContent'), 'Markers 0');
+  } finally {
+    probe.cleanup();
+  }
+});
 
 test('a mark is pinned to its line, not to the number it was made on', async () => {
   const probe = bootLineJump({ rows: 20, length: 200 });
@@ -1417,11 +1785,13 @@ test('preload builds its bridge under the sandboxed require Electron gives it', 
     '--probex-api-token=tok',
     '--probex-custom-titlebar=1',
     '--probex-app-version=9.9.9',
+    '--probex-initial-theme=violet',
   ]);
 
   assert.ok(bridge, 'preload exposed no bridge at all; the window would have no title bar and no API');
   assert.equal(bridge.apiBaseUrl, 'http://127.0.0.1:1234');
   assert.equal(bridge.apiToken, 'tok');
+  assert.equal(bridge.initialTheme, 'violet');
   assert.equal(bridge.hasCustomTitleBar, true);
   // Handed over by main.js rather than read from package.json here: a sandboxed
   // preload cannot require a file, and the throw would take the bridge down.
@@ -1433,6 +1803,7 @@ test('a missing version argument degrades the version, not the bridge', () => {
   assert.ok(bridge, 'the bridge must survive an argument main.js did not send');
   assert.equal(bridge.apiToken, 'tok');
   assert.equal(bridge.appVersion, '');
+  assert.equal(bridge.initialTheme, 'default');
 });
 
 // ── AI drive mode ────────────────────────────────────────────────────────
@@ -1454,9 +1825,13 @@ test('a missing version argument degrades the version, not the bridge', () => {
  * row the card built. Charts one card at a time, which is all these tests build.
  */
 function fakeNode(tag, registry = new Map()) {
+  // A real element keeps `className` and `classList` as two views of one set.
+  // The chat's live bubble is built with a className string and then has
+  // `streaming` removed through classList, so a fake that does not bridge the
+  // two cannot show whether the caret was actually stopped.
+  const classes = new Set();
   const node = {
     tagName: String(tag).toUpperCase(),
-    className: '',
     textContent: '',
     innerHTML: '',
     checked: false,
@@ -1486,9 +1861,69 @@ function fakeNode(tag, registry = new Map()) {
       return registry.get(selector);
     },
     querySelectorAll: () => [],
-    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+  };
+  Object.defineProperty(node, 'className', {
+    get: () => [...classes].join(' '),
+    set: (value) => {
+      classes.clear();
+      String(value || '').split(/\s+/).filter(Boolean).forEach((name) => classes.add(name));
+    },
+  });
+  node.classList = {
+    add: (...names) => names.forEach((name) => classes.add(name)),
+    remove: (...names) => names.forEach((name) => classes.delete(name)),
+    toggle: (name, force) => {
+      if (force === false) { classes.delete(name); return false; }
+      classes.add(name);
+      return true;
+    },
+    contains: (name) => classes.has(name),
   };
   return node;
+}
+
+function recordingClassList() {
+  const values = new Set();
+  return {
+    values,
+    add(...names) { names.forEach((name) => values.add(name)); },
+    remove(...names) { names.forEach((name) => values.delete(name)); },
+    toggle(name, force) {
+      if (force === false) { values.delete(name); return false; }
+      values.add(name);
+      return true;
+    },
+    contains: (name) => values.has(name),
+  };
+}
+
+function fakeSelect(registry, value = 'claude') {
+  const node = fakeNode('select', registry);
+  const classList = recordingClassList();
+  node.value = value;
+  node.options = [];
+  node.classList = classList;
+  node.appendChild = (child) => {
+    node.options.push(child);
+    if (child.selected || !node.value) {
+      node.value = child.value;
+    }
+    return child;
+  };
+  Object.defineProperty(node, 'innerHTML', {
+    get: () => '',
+    set: () => { node.options.length = 0; },
+  });
+  return node;
+}
+
+function fakeOption() {
+  return {
+    value: '',
+    textContent: '',
+    selected: false,
+    dataset: {},
+  };
 }
 
 function bootDriveRenderer() {
@@ -1522,10 +1957,10 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** The last card appended to the chat, as { meta, content }. */
+/** The last card appended to the chat, as { bubble, meta, content }. */
 function lastCard(nodes) {
   const card = nodes.chatThread.children[nodes.chatThread.children.length - 1];
-  return card ? { meta: card.children[0], content: card.children[1] } : null;
+  return card ? { bubble: card, meta: card.children[0], content: card.children[1] } : null;
 }
 
 test('every command the agent sends is recorded in the human log as the AI\'s', async () => {
@@ -1658,6 +2093,327 @@ test('a dangerous command waits for the human and posts their answer', async () 
   }
 });
 
+test('the answer is painted as it streams and parsed once when the block settles', async () => {
+  const nodes = bootDriveRenderer();
+  try {
+    await delay(60);
+    const before = nodes.chatThread.children.length;
+
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_start', agentId: 'agt_1', index: 0 });
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta', agentId: 'agt_1', text: '<b>half a sen' });
+    // Frames never fire in this harness, so the paint is driven by hand.
+    nodes.probe.call('flushAgentDelta', 'agt_1');
+
+    const bubble = nodes.chatThread.children[nodes.chatThread.children.length - 1];
+    assert.equal(bubble.className, 'chat-bubble assistant streaming agent-streaming');
+    assert.equal(bubble.children[1].textContent, '<b>half a sen',
+      'mid-stream text is typed verbatim: a half-received tag must not become markup');
+    assert.equal(bubble.children[1].innerHTML, '', 'nothing is parsed as markdown until the block is whole');
+
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta', agentId: 'agt_1', text: 'tence.' });
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_end', agentId: 'agt_1' });
+
+    assert.equal(nodes.chatThread.children.length, before + 1, 'streaming one block must not add a second bubble');
+    assert.equal(bubble.classList.contains('streaming'), false, 'the caret must stop when the block is done');
+    assert.equal(bubble.classList.contains('agent-streaming'), false);
+    assert.match(bubble.children[1].innerHTML, /^<p>/);
+    assert.match(bubble.children[1].innerHTML, /&lt;b&gt;half a sentence\./);
+  } finally {
+    nodes.probe.cleanup();
+  }
+});
+
+test('a block that typed nothing takes its bubble with it', async () => {
+  const nodes = bootDriveRenderer();
+  try {
+    await delay(60);
+    const before = nodes.chatThread.children.length;
+
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_start', agentId: 'agt_1', index: 0 });
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta', agentId: 'agt_1', text: '  \n' });
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_end', agentId: 'agt_1' });
+
+    const bubble = nodes.chatThread.children[nodes.chatThread.children.length - 1];
+    assert.equal(bubble.removed, true, 'an empty bubble is a message that never happened');
+    assert.equal(nodes.probe.read('state.agentStreams.size'), 0);
+  } finally {
+    nodes.probe.cleanup();
+  }
+});
+
+test('the whole message fills the live bubble instead of being appended after it', async () => {
+  const nodes = bootDriveRenderer();
+  try {
+    await delay(60);
+    const before = nodes.chatThread.children.length;
+
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_start', agentId: 'agt_1', index: 0 });
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta', agentId: 'agt_1', text: 'hel' });
+    nodes.probe.call('flushAgentDelta', 'agt_1');
+    nodes.probe.call('handleAgentEvent', { type: 'agent.message', agentId: 'agt_1', text: 'hello **there**' });
+
+    assert.equal(nodes.chatThread.children.length, before + 1, 'the same paragraph must not appear twice');
+    const bubble = nodes.chatThread.children[nodes.chatThread.children.length - 1];
+    assert.match(bubble.children[1].innerHTML, /hello \*\*there\*\*/, 'the settled message is the authoritative one');
+    assert.equal(bubble.classList.contains('agent-streaming'), false);
+    assert.equal(nodes.probe.read('state.agentStreams.size'), 0, 'the consumed stream must not be reused by the next block');
+  } finally {
+    nodes.probe.cleanup();
+  }
+});
+
+test('a late whole-message copy still replaces the text already settled from deltas', async () => {
+  // The block boundary arrives before the CLI's `assistant` event sometimes.
+  // Settling on the boundary first must not strand the buffer as the final
+  // text: the whole-message copy can carry the tail the boundary cut off.
+  const nodes = bootDriveRenderer();
+  try {
+    await delay(60);
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_start', agentId: 'agt_1', index: 0 });
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta', agentId: 'agt_1', text: 'abc' });
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_end', agentId: 'agt_1' });
+    nodes.probe.call('handleAgentEvent', { type: 'agent.message', agentId: 'agt_1', text: 'abc def' });
+
+    const bubble = nodes.chatThread.children[nodes.chatThread.children.length - 1];
+    assert.match(bubble.children[1].innerHTML, /abc def/);
+  } finally {
+    nodes.probe.cleanup();
+  }
+});
+
+test('an MCP server that never started is reported, not announced as connected', async () => {
+  const nodes = bootDriveRenderer();
+  try {
+    await delay(60);
+    const before = nodes.chatThread.children.length;
+    const ready = {
+      type: 'agent.ready', agentId: 'agt_1', model: 'claude-sonnet-5-5', toolCount: 0,
+      // Measured shape: a server that fails to connect keeps the run alive and
+      // reports itself here, with no entry in mcpServerErrors at all.
+      mcpServers: [{ name: 'probex', status: 'failed', source: 'dynamic' }],
+      mcpServerErrors: null,
+    };
+
+    nodes.probe.call('handleAgentEvent', ready);
+    assert.equal(nodes.chatThread.children.length, before + 1);
+    const card = lastCard(nodes);
+    assert.equal(card.meta.textContent, 'ai error');
+    assert.match(card.content.innerHTML, /MCP 服务「probex」没能启动（failed）/);
+    assert.match(card.content.innerHTML, /AI 无法操作串口/);
+
+    // The CLI re-sends init on later turns; a second identical warning would
+    // read as a second failure.
+    nodes.probe.call('handleAgentEvent', ready);
+    assert.equal(nodes.chatThread.children.length, before + 1, 'the same broken server must be reported once');
+
+    // A different server state is a different problem, so it does get a line.
+    nodes.probe.call('handleAgentEvent', {
+      ...ready,
+      mcpServers: [{ name: 'probex', status: 'needs-auth', source: 'dynamic' }],
+    });
+    assert.equal(nodes.chatThread.children.length, before + 2);
+    assert.match(lastCard(nodes).content.innerHTML, /需要重新登录/);
+  } finally {
+    nodes.probe.cleanup();
+  }
+});
+
+test('a healthy agent says which model and tools it got', async () => {
+  const nodes = bootDriveRenderer();
+  try {
+    await delay(60);
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.ready', agentId: 'agt_1', model: 'claude-sonnet-5-5', toolCount: 13,
+      mcpServers: [{ name: 'probex', status: 'connected', source: 'dynamic' }],
+      mcpServerErrors: null,
+    });
+    const card = lastCard(nodes);
+    assert.equal(card.meta.textContent, 'ai ready');
+    assert.match(card.content.innerHTML, /AI 已连接：claude-sonnet-5-5 · 13 个工具。/);
+  } finally {
+    nodes.probe.cleanup();
+  }
+});
+
+test('a refused confirmation says which refusal it was', async () => {
+  const nodes = bootDriveRenderer();
+  try {
+    await delay(60);
+    nodes.probe.sandbox.fetch = () => Promise.resolve({
+      ok: true, status: 200,
+      json: () => Promise.resolve({ ok: false, reason: 'agent_mismatch' }),
+    });
+
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.confirm_request', requestId: 'cfm_1', agentId: 'agt_1', sessionId: 'sess_1',
+      command: 'reboot', risk: 'dangerous', expiresInMs: 120000,
+    });
+    const card = lastCard(nodes);
+    const note = card.content.querySelector('.agent-confirm-note');
+    const allow = card.content.querySelector('.agent-confirm-allow');
+
+    allow.listeners.click[0]();
+    await delay(20);
+
+    assert.match(note.textContent, /不属于当前任务/);
+    assert.doesNotMatch(note.textContent, /超时/, 'a request from another task is a bug, not the human\'s clock running out');
+    assert.equal(allow.disabled, true);
+    assert.equal(nodes.probe.read('state.agentConfirms.size'), 0, 'a settled prompt must not stay clickable');
+  } finally {
+    nodes.probe.cleanup();
+  }
+});
+
+test('an allow the server settled another way names what stopped the command', async () => {
+  const nodes = bootDriveRenderer();
+  try {
+    await delay(60);
+    nodes.probe.sandbox.fetch = () => Promise.resolve({
+      ok: true, status: 200,
+      json: () => Promise.resolve({ ok: true, allowed: false, reason: 'timeout' }),
+    });
+
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.confirm_request', requestId: 'cfm_2', agentId: 'agt_1', sessionId: 'sess_1',
+      command: 'reboot', risk: 'dangerous', expiresInMs: 120000,
+    });
+    const card = lastCard(nodes);
+    const note = card.content.querySelector('.agent-confirm-note');
+
+    card.content.querySelector('.agent-confirm-allow').listeners.click[0]();
+    await delay(20);
+
+    assert.match(note.textContent, /已确认，但等待确认超时/);
+  } finally {
+    nodes.probe.cleanup();
+  }
+});
+
+test('a prompt the server closes is retired by its own request id', async () => {
+  const nodes = bootDriveRenderer();
+  try {
+    await delay(60);
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.confirm_request', requestId: 'cfm_live', agentId: 'agt_1', sessionId: 'sess_1',
+      command: 'reboot', risk: 'dangerous', expiresInMs: 120000,
+    });
+    const card = lastCard(nodes);
+    const note = card.content.querySelector('.agent-confirm-note');
+    const allow = card.content.querySelector('.agent-confirm-allow');
+    assert.equal(nodes.probe.read('state.agentConfirms.size'), 1);
+
+    // A close for someone else's prompt must leave this card alone.
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.confirm_closed', requestId: 'cfm_other', agentId: 'agt_2', reason: 'timeout',
+    });
+    assert.equal(allow.disabled, false, 'another task\'s teardown must not kill this prompt');
+    assert.equal(nodes.probe.read('state.agentConfirms.size'), 1);
+
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.confirm_closed', requestId: 'cfm_live', agentId: 'agt_1', reason: 'stopped_by_user',
+    });
+    assert.match(note.textContent, /确认已关闭：任务已停止，这条命令没有发到设备。/);
+    assert.equal(allow.disabled, true, 'the buttons must not stay live on a request the server has forgotten');
+    assert.equal(nodes.probe.read('state.agentConfirms.size'), 0);
+  } finally {
+    nodes.probe.cleanup();
+  }
+});
+
+test('what the agent read from the device is summarised, not dumped as JSON', async () => {
+  const nodes = bootDriveRenderer();
+  try {
+    await delay(60);
+    const before = nodes.chatThread.children.length;
+
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.tool_result', agentId: 'agt_1', toolUseId: 'tu_1',
+      tool: 'mcp__probex__serial_capture', isError: false,
+      content: JSON.stringify({
+        capture_id: 'cap_1',
+        provenance: {
+          source: { kind: 'live', port: '/dev/ttyUSB0' },
+          stopped_by: 'duration', raw_bytes: 1234, lines_total: 42,
+          trust_warnings: ['串口在窗口内断开'],
+        },
+        body: 'modem boot\nretry\nkernel panic',
+      }),
+    });
+
+    assert.equal(nodes.chatThread.children.length, before + 1);
+    const card = lastCard(nodes);
+    assert.equal(card.meta.textContent, 'ai 读取 · serial_capture');
+    assert.match(card.bubble.className, /agent-result/);
+    assert.match(card.content.innerHTML, /capture cap_1/);
+    assert.match(card.content.innerHTML, /\/dev\/ttyUSB0/);
+    assert.match(card.content.innerHTML, /1234 B/);
+    assert.match(card.content.innerHTML, /⚠ 串口在窗口内断开/);
+    assert.match(card.content.innerHTML, /kernel panic/);
+    assert.doesNotMatch(card.content.innerHTML, /capture_id/, 'the card is a summary, not the JSON');
+  } finally {
+    nodes.probe.cleanup();
+  }
+});
+
+test('a write result adds no card, and a failed tool names itself', async () => {
+  const nodes = bootDriveRenderer();
+  try {
+    await delay(60);
+    const before = nodes.chatThread.children.length;
+
+    // The write is already in the terminal and in its command bubble.
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.tool_result', agentId: 'agt_1', toolUseId: 'tu_2',
+      tool: 'mcp__probex__serial_send', isError: false, content: '{"written_bytes":5}',
+    });
+    assert.equal(nodes.chatThread.children.length, before, 'a successful write needs no third announcement');
+
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.tool_result', agentId: 'agt_1', toolUseId: 'tu_3',
+      tool: 'mcp__probex__log_grep', isError: true, content: 'invalid pattern',
+    });
+    const card = lastCard(nodes);
+    assert.equal(card.meta.textContent, 'ai 操作失败');
+    assert.match(card.content.innerHTML, /log_grep：invalid pattern/);
+  } finally {
+    nodes.probe.cleanup();
+  }
+});
+
+test('the task ending settles the live text and retires its open prompts', async () => {
+  const nodes = bootDriveRenderer();
+  try {
+    await delay(60);
+    nodes.probe.read('state.sessionId = "sess_1"');
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.started', agentId: 'agt_1', sessionId: 'sess_1', question: 'q', maxTurns: 8, wallMs: 60000,
+    });
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.confirm_request', requestId: 'cfm_end', agentId: 'agt_1', sessionId: 'sess_1',
+      command: 'reboot', risk: 'dangerous', expiresInMs: 120000,
+    });
+    const note = lastCard(nodes).content.querySelector('.agent-confirm-note');
+
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_start', agentId: 'agt_1', index: 0 });
+    nodes.probe.call('handleAgentEvent', { type: 'agent.delta', agentId: 'agt_1', text: 'stopped mid-sen' });
+    const stream = nodes.chatThread.children[nodes.chatThread.children.length - 1];
+
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.ended', agentId: 'agt_1', sessionId: 'sess_1', reason: 'stopped_by_user',
+      toolCalls: [], elapsedMs: 3000, summary: 'stopped',
+    });
+
+    // What the human watched being typed stays, and stops blinking over a run
+    // that is over.
+    assert.match(stream.children[1].innerHTML, /stopped mid-sen/);
+    assert.equal(stream.classList.contains('agent-streaming'), false);
+    assert.equal(note.textContent, '确认已关闭：任务已经结束，这条命令没有发到设备。');
+    assert.equal(nodes.probe.read('state.agentConfirms.size'), 0);
+  } finally {
+    nodes.probe.cleanup();
+  }
+});
+
 test('the switch decides where the question goes, and only the switch', async () => {
   const nodes = bootDriveRenderer();
   try {
@@ -1697,6 +2453,143 @@ test('the switch decides where the question goes, and only the switch', async ()
     assert.equal(nodes.aiSendBtn.textContent, 'Ask');
   } finally {
     nodes.probe.cleanup();
+  }
+});
+
+test('the assistant tool selector turns green for a ready agent', async () => {
+  const registry = new Map();
+  const select = fakeSelect(registry, 'claude');
+  const probe = bootRenderer({
+    createElement: (tag) => (tag === 'option' ? fakeOption() : fakeNode(tag, registry)),
+    elements: { 'ai-tool-select': () => select },
+  });
+  try {
+    await delay(60);
+    probe.sandbox.fetch = () => Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({
+        available: ['claude'],
+        default: 'claude',
+        tools: [{ name: 'claude', version: '2.1.284', ready: true, error: null }],
+      }),
+    });
+
+    await probe.call('loadAiTools');
+
+    assert.equal(select.classList.contains('ai-tool-ready'), true);
+    assert.equal(select.classList.contains('ai-tool-unavailable'), false);
+    assert.match(select.title, /Claude 可用/);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('the assistant tool selector turns red for an unavailable agent', async () => {
+  const registry = new Map();
+  const select = fakeSelect(registry, 'claude');
+  const probe = bootRenderer({
+    createElement: (tag) => (tag === 'option' ? fakeOption() : fakeNode(tag, registry)),
+    elements: { 'ai-tool-select': () => select },
+  });
+  try {
+    await delay(60);
+    probe.sandbox.fetch = () => Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({
+        available: [],
+        default: 'claude',
+        tools: [{ name: 'claude', version: '2.1.284', ready: false, error: 'Not logged in · Please run /login' }],
+      }),
+    });
+
+    await probe.call('loadAiTools');
+
+    assert.equal(select.classList.contains('ai-tool-ready'), false);
+    assert.equal(select.classList.contains('ai-tool-unavailable'), true);
+    assert.match(select.title, /Claude 不可用/);
+    assert.match(select.title, /\/login/);
+    assert.equal(select.options[0].textContent, 'Claude (unavailable)');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('the Assistant honors Ollama as the configured default provider', async () => {
+  const registry = new Map();
+  const select = fakeSelect(registry, 'claude');
+  const probe = bootRenderer({
+    createElement: (tag) => (tag === 'option' ? fakeOption() : fakeNode(tag, registry)),
+    elements: { 'ai-tool-select': () => select },
+  });
+  try {
+    await delay(60);
+    probe.sandbox.fetch = () => Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({
+        available: ['ollama'],
+        default: 'ollama',
+        tools: [
+          { name: 'claude', ready: false, error: 'not installed' },
+          { name: 'ollama', version: '0.6.0', ready: true, error: null },
+        ],
+      }),
+    });
+
+    await probe.call('loadAiTools', { honorDefault: true });
+
+    assert.equal(select.value, 'ollama');
+    assert.equal(select.classList.contains('ai-tool-ready'), true);
+    assert.equal(select.options.find((option) => option.value === 'ollama').textContent, 'Ollama · Local');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('an agent login failure refreshes the assistant tool selector state', async () => {
+  const registry = new Map();
+  const select = fakeSelect(registry, 'claude');
+  const chatThread = fakeNode('div', registry);
+  const urls = [];
+  const probe = bootRenderer({
+    createElement: (tag) => (tag === 'option' ? fakeOption() : fakeNode(tag, registry)),
+    elements: {
+      'ai-tool-select': () => select,
+      'chat-thread': () => chatThread,
+    },
+  });
+  try {
+    await delay(60);
+    probe.sandbox.fetch = (url) => {
+      urls.push(url);
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({
+          available: [],
+          default: 'claude',
+          tools: [{ name: 'claude', version: '2.1.284', ready: false, error: 'Not logged in · Please run /login' }],
+        }),
+      });
+    };
+
+    probe.call('handleAgentEvent', {
+      type: 'agent.ended',
+      agentId: 'agt_login',
+      sessionId: 'sess_1',
+      reason: 'failed',
+      message: 'Claude Code 未登录，本地 AI agent 无法启动。请执行 /login。',
+      toolCalls: [],
+    });
+    await delay(20);
+
+    assert.ok(urls.some((url) => String(url).endsWith('/api/ai/status?force=1')));
+    assert.equal(select.classList.contains('ai-tool-unavailable'), true);
+    assert.match(select.title, /\/login/);
+  } finally {
+    probe.cleanup();
   }
 });
 
@@ -1987,7 +2880,7 @@ test('the drawer and the accordion never share the sidebar column', async () => 
 });
 
 test('the terminal button folds the column its panel opened', async () => {
-  // The terminal's panel is the column itself -- the four blocks it stacks are
+  // The terminal's panel is the column itself -- the blocks it stacks are
   // terminal work -- so the second click has to fold the whole sidebar, not just
   // clear a block. Without it the button was a plain mode switch: nothing opened,
   // so nothing could be closed, and the user read that as "cannot collapse".
@@ -2010,7 +2903,7 @@ test('the terminal button folds the column its panel opened', async () => {
     // The menu with the column up is the terminal's panel.
     probe.call('setSidebarCollapsed', false);
     assert.equal(probe.call('terminalPanelShowing', false), true,
-      'the four-block menu is the terminal panel');
+      'the menu of block headers is the terminal panel');
 
     // So a click folds the column away...
     probe.call('toggleTerminalPanel', false);
@@ -2052,10 +2945,14 @@ test('the rail lights the button whose panel is on screen, and only that one', a
   // blocks, so it must light and unlight with the drawer. bindActivityRail used
   // to re-apply the clicked action after every main-area action, which left
   // Sessions lit over a column showing nothing.
+  //
+  // Analysis is the third case and a different question: it is a dock, so its
+  // click must not claim the mode light at all. Its own light is
+  // `is-dock-active`, which is asserted separately.
   const ids = sidebarBlockIdsInMarkup();
   const blocks = {};
   const drawer = fakeSessionDrawer();
-  const railButtons = ['sessions', 'terminal', 'explorer', 'analysis'].map(fakeRailButton);
+  const railButtons = ['home', 'sessions', 'terminal', 'explorer', 'analysis'].map(fakeRailButton);
   const elements = { 'session-drawer': () => drawer };
   for (const id of ids) {
     elements[id] = () => (blocks[id] = fakeSidebarBlock());
@@ -2065,22 +2962,26 @@ test('the rail lights the button whose panel is on screen, and only that one', a
     querySelectorAll: { '[data-rail-action]': () => railButtons },
   });
   const lit = () => railButtons.filter((b) => b.classes.has('is-active')).map((b) => b.action);
+  const dockLit = () => railButtons.filter((b) => b.classes.has('is-dock-active')).map((b) => b.action);
   try {
     await new Promise((resolve) => setTimeout(resolve, 60));
     const sessions = railButtons.find((b) => b.action === 'sessions');
     assert.equal(typeof sessions.click, 'function', 'the Sessions button was never bound');
-    // The app opens on the session browser, so the drawer starts open and lit.
-    assert.equal(drawer.classes.has('hidden'), false, 'boot opens on the session browser');
+    // The app opens on the quick-navigation home view, so the drawer starts
+    // shut and the Home button holds the light.
+    assert.equal(drawer.classes.has('hidden'), true, 'boot leaves the session drawer shut');
+    assert.deepEqual(lit(), ['home'], 'boot lights the home view');
+
+    // On: the drawer opens and owns the light.
+    await sessions.click();
+    assert.equal(drawer.classes.has('hidden'), false, 'clicking Sessions opens the drawer');
     assert.deepEqual(lit(), ['sessions'], 'the open drawer is the light');
 
-    // The light falls back to the mode the main area is showing.
-    probe.read('state.activeTab = "analysis"');
-
-    // Off: the drawer closes and the light goes back to that mode. The click
-    // that closed it must not be the one that re-lights it.
+    // Off: the drawer closes and the light goes back to the mode the main area
+    // is showing -- Home, the view the app boots onto.
     await sessions.click();
     assert.equal(drawer.classes.has('hidden'), true, 'clicking Sessions again closes the drawer');
-    assert.deepEqual(lit(), ['analysis'],
+    assert.deepEqual(lit(), ['home'],
       'closing the drawer must hand the light back to the active mode, not keep it on Sessions');
 
     // On again: the button toggles, and toggling it owns the light.
@@ -2088,12 +2989,20 @@ test('the rail lights the button whose panel is on screen, and only that one', a
     assert.equal(drawer.classes.has('hidden'), false, 'clicking Sessions again reopens the drawer');
     assert.deepEqual(lit(), ['sessions'], 'the reopened drawer lights Sessions again');
 
-    // A main-area action still claims the light for itself, and takes the column
-    // back off the drawer on the way.
+    // Analysis opens the dock without taking the mode light: the drawer's light
+    // has to come back to the mode still on screen, and the dock gets its own.
     const analysis = railButtons.find((b) => b.action === 'analysis');
     await analysis.click();
-    assert.deepEqual(lit(), ['analysis'], 'a main-area rail action lights itself');
+    assert.deepEqual(lit(), ['home'], 'opening the dock must not claim the mode light');
+    assert.deepEqual(dockLit(), ['analysis'], 'the open dock lights its own dot');
     assert.equal(drawer.classes.has('hidden'), true, 'and it closes the drawer it displaced');
+    assert.equal(probe.read('state.analysisDock.open'), true, 'the click opened the dock');
+    assert.equal(probe.read('state.activeTab'), 'home', 'the mode behind it did not move');
+
+    // A main-area action still claims the light for itself.
+    const terminal = railButtons.find((b) => b.action === 'terminal');
+    await terminal.click();
+    assert.deepEqual(lit(), ['terminal'], 'a main-area rail action lights itself');
   } finally {
     probe.cleanup();
   }
@@ -2140,7 +3049,7 @@ test('picking a session to view brings the terminal back on screen', () => {
       + "{ sessionId: 'sess_serial', type: 'serial', port: '/dev/ttyUSB0', state: 'connected' },"
       + "{ sessionId: 'sess_ssh', type: 'ssh', port: '192.168.1.1', state: 'connected' }"
       + "]");
-    for (const away of ['usb-tree', 'analysis', 'editor', 'sms-pdu', 'file-xfer']) {
+    for (const away of ['usb-tree', 'editor', 'sms-pdu', 'file-xfer']) {
       probe.read(`state.activeTab = '${away}'`);
       probe.call('selectSessionForView', 'sess_serial');
       assert.equal(probe.read('state.activeTab'), 'terminal',
@@ -2148,6 +3057,15 @@ test('picking a session to view brings the terminal back on screen', () => {
       assert.equal(probe.read('state.sessionId'), 'sess_serial',
         'the session must be the active one either way');
     }
+
+    // The Analysis dock is not a mode, so picking a session must leave it open
+    // over the terminal it just brought on screen -- closing it here would throw
+    // away the panel the user was reading.
+    probe.read("state.activeTab = 'usb-tree'");
+    probe.call('setAnalysisDockOpen', true);
+    probe.call('selectSessionForView', 'sess_serial');
+    assert.equal(probe.read('state.analysisDock.open'), true,
+      'changing sessions must not close the analysis dock');
 
     // A session already on screen keeps its terminal: re-entering setActiveTab
     // would re-render the panel under the user for no visible gain.
@@ -2192,6 +3110,76 @@ test('opening a port in the foreground shows its terminal; an unattended reconne
       'an automatic reconnect must not pull the view out from under the user');
 
     assert.deepEqual(probe.failures, [], `connect reported:\n${probe.failures.join('\n')}`);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('highlight rules match device prompts ending in punctuation and split across slow reads', async () => {
+  const probe = bootRenderer();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    // The carry-over flush is timer driven; the boot sandbox stubs timers.
+    probe.sandbox.setTimeout = setTimeout;
+    probe.sandbox.clearTimeout = clearTimeout;
+    probe.read(`
+      globalThis.__hl = {};
+      for (const ww of [false, true]) {
+        state.highlightRules = compileHighlightRules([
+          { text: 'root@OpenWrt:', bold: true, caseSensitive: true, wholeWord: ww },
+        ]);
+        const key = 'ww' + ww;
+        __hl[key] = { whole: '', split: '' };
+        createHighlightWriteWrapper((t) => { __hl[key].whole += t; })('ls\\r\\nroot@OpenWrt:~# ');
+        const split = createHighlightWriteWrapper((t) => { __hl[key].split += t; });
+        split('\\r\\nroot@Op');
+        setTimeout(() => split('enWrt:~# '), 150);
+      }
+    `);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const hit = '\x1b[1mroot@OpenWrt:\x1b[0m~# ';
+    for (const key of ['wwfalse', 'wwtrue']) {
+      const out = probe.read(`__hl.${key}`);
+      assert.ok(out.whole.endsWith(hit), `${key} whole chunk: ${JSON.stringify(out.whole)}`);
+      assert.ok(out.split.endsWith(hit), `${key} split chunk: ${JSON.stringify(out.split)}`);
+    }
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('highlight wrapper releases write callbacks without waiting for the carried prompt tail', async () => {
+  // The device feed waits for each write callback before sending the next
+  // chunk. Holding the callback for the unterminated tail stalled the feed until
+  // the carry timer fired, flushing `root@Op` before `enWrt:~# ` could arrive.
+  const probe = bootRenderer();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.sandbox.setTimeout = setTimeout;
+    probe.sandbox.clearTimeout = clearTimeout;
+    probe.read(`
+      state.highlightRules = compileHighlightRules([
+        { text: 'root@OpenWrt:', bold: true, caseSensitive: true, wholeWord: true },
+      ]);
+      globalThis.__hl = { out: '', applied: 0 };
+      const wrapped = createHighlightWriteWrapper((text, cb) => {
+        __hl.out += text;
+        if (cb) { setTimeout(cb, 1); }
+      });
+      const chunks = [];
+      for (let i = 0; i < 20; i += 1) { chunks.push('\\r\\nroot@Op', 'enWrt:~# '); }
+      const feed = () => {
+        const next = chunks.shift();
+        if (next === undefined) { return; }
+        wrapped(next, () => { __hl.applied += 1; feed(); });
+      };
+      feed();
+    `);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const out = probe.read('__hl');
+    assert.equal(out.applied, 40, 'every chunk callback must fire promptly');
+    const hits = out.out.split('\x1b[1mroot@OpenWrt:\x1b[0m').length - 1;
+    assert.equal(hits, 20, JSON.stringify(out.out));
   } finally {
     probe.cleanup();
   }

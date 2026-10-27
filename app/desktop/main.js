@@ -1,6 +1,14 @@
+const fs = require('fs');
 const path = require('path');
-const { app, BrowserWindow, ipcMain, dialog, screen } = require('electron');
-const { createAppServer } = require('./app-server');
+const {
+  app, BrowserWindow, ipcMain, dialog, screen, clipboard, nativeImage,
+} = require('electron');
+const { createAppServer, readProfile } = require('./app-server');
+// installApplicationMenu replaces Electron's default menu, whose accelerators
+// (Ctrl+Q quit, Ctrl+W close, Ctrl+R reload, Ctrl+0/+/- zoom, Ctrl+X/C/V/A) all
+// collide with keys a serial terminal has to deliver to the device. The module
+// carries the reasoning and is unit-tested; see app-menu.js.
+const { installApplicationMenu } = require('./app-menu');
 
 // GNOME sizes window decorations from the GTK theme and offers no per-app
 // override, so the Linux window goes frameless and draws its own title bar
@@ -16,7 +24,37 @@ function resolveDesktopIconPath() {
   const candidates = [
     path.join(__dirname, 'assets', 'app-icon.png'),
   ];
-  return candidates.find((value) => require('fs').existsSync(value));
+  return candidates.find((value) => fs.existsSync(value));
+}
+
+// Paths for the files an OS file manager put on the clipboard, so Ctrl+V in the
+// remote explorer can upload what the user copied outside the app.
+//
+// The format differs per platform and none of them is a plain path list: Linux
+// and macOS publish `text/uri-list`, Windows publishes a UTF-16 `FileNameW`
+// blob. Copied *text* publishes neither, which is how the two are told apart --
+// a paste of text must not read as "no files, upload nothing" or as a path.
+function readClipboardFilePaths() {
+  if (process.platform === 'win32') {
+    const buffer = clipboard.readBuffer('FileNameW');
+    if (!buffer || buffer.length === 0) {
+      return [];
+    }
+    return buffer.toString('ucs2').split('\0').filter((value) => value.trim());
+  }
+  const raw = clipboard.read('text/uri-list') || '';
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('file://'))
+    .map((uri) => {
+      try {
+        return decodeURIComponent(new URL(uri).pathname);
+      } catch {
+        return '';
+      }
+    })
+    .filter(Boolean);
 }
 
 // The window manager owns the opening size on Linux: a window that asks for
@@ -38,6 +76,7 @@ function resolveDefaultWindowSize() {
 function createMainWindow(apiPort, apiToken) {
   const iconPath = resolveDesktopIconPath();
   const { width, height } = resolveDefaultWindowSize();
+  const initialTheme = readProfile(app.getPath('userData')).settings.theme;
   const window = new BrowserWindow({
     width,
     height,
@@ -45,13 +84,14 @@ function createMainWindow(apiPort, apiToken) {
     minHeight: 520,
     resizable: true,
     frame: !USE_CUSTOM_TITLE_BAR,
-    backgroundColor: '#1e1e1e',
+    backgroundColor: '#070a0d',
     title: 'probeX',
     autoHideMenuBar: true,
     icon: iconPath,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       additionalArguments: [
+        `--probex-initial-theme=${initialTheme}`,
         `--probex-api-port=${apiPort}`,
         `--probex-api-token=${apiToken || ''}`,
         `--probex-custom-titlebar=${USE_CUSTOM_TITLE_BAR ? '1' : '0'}`,
@@ -83,6 +123,10 @@ function createMainWindow(apiPort, apiToken) {
 }
 
 app.whenReady().then(() => {
+  // Before any window exists, so the default menu never gets a chance to
+  // register its accelerators on one.
+  installApplicationMenu();
+
   ipcMain.handle('dialog:showOpen', async (event, options) => {
     const window = BrowserWindow.fromWebContents(event.sender);
     return dialog.showOpenDialog(window, {
@@ -108,6 +152,50 @@ app.whenReady().then(() => {
       ],
     });
     return result;
+  });
+
+  ipcMain.handle('clipboard:readFiles', () => readClipboardFilePaths());
+  // Plain text for Edit → Paste into a field. The renderer's
+  // navigator.clipboard path needs a permission that varies by platform; the
+  // main process's clipboard has no such gate.
+  ipcMain.handle('clipboard:readText', () => clipboard.readText());
+
+  // File → Quit. Closing the window would also reach app.quit on Linux and
+  // Windows (window-all-closed), but this is the explicit exit.
+  ipcMain.handle('app:quit', () => app.quit());
+
+  // The renderer has no filesystem access of its own, but it needs to know
+  // whether a local path already exists before a download or an upload is
+  // allowed to replace it, and whether a dropped path is a directory.
+  ipcMain.handle('paths:stat', async (_event, options = {}) => {
+    const candidates = Array.isArray(options.paths) ? options.paths : [];
+    return Promise.all(candidates.map(async (value) => {
+      const filePath = String(value || '');
+      try {
+        const stats = await fs.promises.stat(filePath);
+        return { path: filePath, exists: true, isDir: stats.isDirectory() };
+      } catch {
+        return { path: filePath, exists: false, isDir: false };
+      }
+    }));
+  });
+
+  // Dragging a remote file out of the window: the OS needs a local file to
+  // copy, so the renderer stages the download first and calls this with the
+  // staged paths. `startDrag` only takes effect while the mouse is still down,
+  // which is why the renderer stages on selection as well.
+  ipcMain.handle('drag:start', (event, options = {}) => {
+    const candidates = Array.isArray(options.files) ? options.files : [];
+    const files = candidates.map(String).filter((value) => value && fs.existsSync(value));
+    if (!files.length) {
+      return { ok: false, error: 'No staged file to drag.' };
+    }
+    const iconPath = options.icon || resolveDesktopIconPath();
+    event.sender.startDrag({
+      files,
+      icon: iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty(),
+    });
+    return { ok: true, files };
   });
 
   // Window controls for the frameless Linux title bar. Each handler resolves
@@ -138,6 +226,18 @@ app.whenReady().then(() => {
   ipcMain.handle('window:isMaximized', (event) => Boolean(
     BrowserWindow.fromWebContents(event.sender)?.isMaximized(),
   ));
+
+  // View menu. These have no native role the renderer can invoke, so they go
+  // through the bridge; `toggleDevTools` matches the accelerator the hidden
+  // application menu already binds (Ctrl+Shift+I).
+  ipcMain.handle('window:toggleFullScreen', (event) => {
+    const window = BrowserWindow.fromWebContents(event.sender);
+    if (window) { window.setFullScreen(!window.isFullScreen()); }
+  });
+
+  ipcMain.handle('window:toggleDevTools', (event) => {
+    BrowserWindow.fromWebContents(event.sender)?.webContents.toggleDevTools();
+  });
 
   appServer = createAppServer({
     userDataPath: app.getPath('userData'),

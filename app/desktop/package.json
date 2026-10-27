@@ -1,6 +1,6 @@
 {
   "name": "probex",
-  "version": "0.1.35",
+  "version": "0.1.43",
   "private": true,
   "description": "Desktop shell for probeX.",
   "author": {
@@ -46,6 +46,8 @@
       "main.js",
       "preload.js",
       "renderer.js",
+      "analysis-model.js",
+      "theme.js",
       "server.js",
       "styles.css",
       "tracker-model.js",

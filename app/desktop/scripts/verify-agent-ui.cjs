@@ -89,12 +89,28 @@ const PROBE = `(async () => {
     placeholder: input.placeholder,
   };
 
-  // Phase 2, on the Analysis tab: the terminal log is the only place the [ai]
-  // prefix actually paints, and switching tabs hides the terminal -- which is
-  // why it is read here rather than in phase 1.
+  // Phase 2, on the Analysis panel: the terminal log is the only place the [ai]
+  // prefix actually paints, and the terminal lives in the workspace while the
+  // panel sits below it -- which is why it is read here rather than in phase 1.
+  // setActiveTab('analysis') is the pre-dock spelling and is kept as an alias
+  // for "open the panel", so this also proves old callers still reach it.
   window.setActiveTab('analysis');
   await paint();
+  // This window is never shown, and a renderer that is not painting gets almost
+  // no frames, so the scheduled render may not have run. Rendering explicitly
+  // puts the panel's own content under test rather than the frame clock.
+  window.renderConsole();
+  const dockEl = document.getElementById('analysis-dock');
   const consoleEl = document.getElementById('analysis-console');
+  // \`state\` is a top-level const, so it is in the global lexical scope and not on
+  // window -- a bare identifier is how another script reaches it.
+  out.dock = {
+    open: !!dockEl && !dockEl.hidden,
+    stateOpen: !!state.analysisDock.open,
+    activeMode: state.activeTab,
+    visible: !!consoleEl && consoleEl.getBoundingClientRect().height > 0,
+    consoleTab: state.activeConsoleTab,
+  };
   out.consoleTail = consoleEl ? consoleEl.textContent.split('\\n').filter(Boolean).slice(-5) : null;
 
   const card = chat.lastElementChild;

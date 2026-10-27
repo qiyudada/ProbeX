@@ -672,13 +672,17 @@ probex tool ftp delete HOST REMOTE_PATH [options]
 
 ### `probex tool sftp`
 
-支持 `ls`、`upload`、`download`、`delete` 四个子命令。
+支持 `ls`、`upload`、`download`、`delete`、`mkdir`、`rename`、`move`、`copy` 子命令。
 
 ```bash
 probex tool sftp ls HOST [options]
 probex tool sftp upload HOST LOCAL_PATH REMOTE_PATH [options]
 probex tool sftp download HOST REMOTE_PATH LOCAL_PATH [options]
 probex tool sftp delete HOST REMOTE_PATH [options]
+probex tool sftp mkdir HOST REMOTE_PATH [options]
+probex tool sftp rename HOST REMOTE_PATH NEW_PATH [options]
+probex tool sftp move HOST REMOTE_PATH NEW_PATH [options]
+probex tool sftp copy HOST REMOTE_PATH NEW_PATH [options]
 ```
 
 共享参数：
@@ -701,6 +705,26 @@ probex tool sftp delete HOST REMOTE_PATH [options]
 | `upload` | `LOCAL_PATH`、`REMOTE_PATH` |
 | `download` | `REMOTE_PATH`、`LOCAL_PATH` |
 | `delete` | `REMOTE_PATH` |
+| `mkdir` | `REMOTE_PATH` |
+| `rename` / `move` / `copy` | `REMOTE_PATH`、`NEW_PATH` |
+
+目录与多文件：
+
+| Option | Applies to | Description |
+| --- | --- | --- |
+| `--recursive`, `-r` | `upload`、`download`、`delete`、`move`、`copy` | 整个目录树一起处理 |
+| `--parents`, `-p` | `mkdir` | 连同缺失的上级目录一起创建（默认开启） |
+| `--json` | `upload`、`download`、`delete`、`mkdir`、`rename`、`move`、`copy` | 以 JSON 输出结果路径，而不是文本 |
+
+`delete --recursive` 删的是整棵目录树，不是空目录。`rename` 只在同一目录内改名，
+`move`/`copy` 可以跨目录，并且优先走当前 SSH 会话的控制 socket（`ssh -S`）上的
+`mv` / `cp`，没有会话时逐条回退到 SFTP 的 `rename` + 拷贝（`copy` 则先落到临时目录再上传）。
+
+```bash
+probex tool sftp upload 192.168.1.10 ~/firmware /tmp/fw -r --user root --json
+probex tool sftp mkdir 192.168.1.10 /var/log/probex -p
+probex tool sftp copy 192.168.1.10 /etc/config/wireless /etc/config/wireless.bak --json
+```
 
 ## SMS Utilities
 

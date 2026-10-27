@@ -58,7 +58,13 @@ function receivedWrites(receivedPath) {
 // A stand-in for `claude -p ... --output-format stream-json`. It calls the MCP
 // HTTP endpoint the way a real MCP server would, then reports the exchange in
 // the stream-json shape the app parses.
-function writeFakeAgent(dir, { tools, capturePath, fail = false } = {}) {
+//
+// `streamText` adds the token-by-token half of that shape. The measured stream
+// (Claude Code 2.1.308 with `--include-partial-messages`) opens a thinking
+// block, streams thousands of `thinking_delta`s inside it, closes it, opens a
+// text block, streams `text_delta`s, and only then sends the whole block in an
+// `assistant` event -- so the fake emits exactly that order.
+function writeFakeAgent(dir, { tools, capturePath, fail = false, streamText = '', mcpServers } = {}) {
   const cliPath = path.join(dir, 'fake-agent');
   fs.writeFileSync(cliPath, `#!/usr/bin/env node
 const fs = require('fs');
@@ -92,7 +98,27 @@ if (${fail ? 'true' : 'false'}) {
   process.exit(0);
 }
 
-out({ type: 'system', subtype: 'init', mcp_servers: [{ name: 'probex', status: 'connected' }] });
+out({ type: 'system', subtype: 'init', model: 'claude-fake', tools: ${JSON.stringify((tools || []).map((tool) => 'mcp__probex__' + tool.name))},
+  mcp_servers: ${JSON.stringify(mcpServers || [{ name: 'probex', status: 'connected' }])}, mcp_server_errors: null });
+
+const streamText = ${JSON.stringify(streamText)};
+if (streamText) {
+  const part = (event) => out({ type: 'stream_event', event });
+  // A thinking block comes first and produces no assistant event at all. Its
+  // deltas must not be mistaken for the answer.
+  part({ type: 'message_start', message: { id: 'msg_1' } });
+  part({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } });
+  part({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'let me check' } });
+  part({ type: 'content_block_stop', index: 0 });
+  part({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } });
+  for (let at = 0; at < streamText.length; at += 5) {
+    part({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: streamText.slice(at, at + 5) } });
+  }
+  part({ type: 'content_block_stop', index: 1 });
+  part({ type: 'message_delta' });
+  part({ type: 'message_stop' });
+  out({ type: 'assistant', message: { content: [{ type: 'text', text: streamText }] } });
+}
 
 const tools = ${JSON.stringify(tools || [{ name: 'serial_send', body: { text: 'AT' } }])};
 for (const tool of tools) {
@@ -395,6 +421,58 @@ test('an approved dangerous command is written after the human says yes', async 
   }
 });
 
+test('an approval may only be answered under its own agent id', async () => {
+  // The URL carries the owner, and the card is built from the broadcast event,
+  // so the two agree in the UI. This checks the server does not simply believe
+  // the path: another agent holding the request id must not be able to spend
+  // somebody else's approval. It also pins that a rejected answer leaves the
+  // request open -- a guard that settled on the way past would deny a prompt
+  // the human never actually declined.
+  const userDataPath = tempUserDataPath();
+  const bridgeDir = tempUserDataPath();
+  const { cliPath, receivedPath } = writeEchoBridge(bridgeDir);
+  const previous = process.env.PROBEX_CLI_PATH;
+  process.env.PROBEX_CLI_PATH = cliPath;
+
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  const events = [];
+  const socket = await openWebSocket(server.url, (event) => events.push(event));
+  try {
+    const session = await connectSession(server, { port: '/dev/ttyFAKE0' });
+    const pending = requestJson(server.url, 'POST', `/api/serial/${session.sessionId}/agent-exec`, {
+      agentId: 'agt_owner',
+      text: 'reboot',
+    });
+
+    await sleep(150);
+    const ask = events.find((event) => event.type === 'agent.confirm_request');
+    assert.equal(ask.agentId, 'agt_owner');
+
+    const impostor = await requestJson(server.url, 'POST', '/api/agent/agt_impostor/confirm', {
+      requestId: ask.requestId,
+      allow: true,
+    });
+    assert.deepEqual(impostor, { ok: false, reason: 'agent_mismatch' });
+    await sleep(150);
+    assert.deepEqual(receivedWrites(receivedPath), [], 'an answer under the wrong id must not write to the device');
+
+    // Still answerable by the owner: the impostor's attempt did not consume it.
+    const owner = await requestJson(server.url, 'POST', `/api/agent/${ask.agentId}/confirm`, {
+      requestId: ask.requestId,
+      allow: true,
+    });
+    assert.equal(owner.ok, true);
+    const result = await pending;
+    assert.equal(result.ok, true);
+    assert.deepEqual(receivedWrites(receivedPath)[0], Buffer.from('reboot\r\n'));
+  } finally {
+    socket.close();
+    server.stop();
+    restoreCliPath(previous);
+  }
+});
+
 test('a command spelled in hex is still checked for danger', async () => {
   const userDataPath = tempUserDataPath();
   const bridgeDir = tempUserDataPath();
@@ -543,6 +621,104 @@ test('the whole loop runs end to end and the config it hands the CLI is usable',
   }
 });
 
+test('the streamed answer is narrated block by block, not token by token', async () => {
+  const userDataPath = tempUserDataPath();
+  const bridgeDir = tempUserDataPath();
+  const agentDir = tempUserDataPath();
+  const { cliPath } = writeEchoBridge(bridgeDir, 'wlan0: ok\r\n');
+  const answer = 'wlan0 is up, and the config lives in /etc/config/wireless.';
+  const fakeAgent = writeFakeAgent(agentDir, {
+    streamText: answer,
+    tools: [{ name: 'serial_send', body: { text: 'iwconfig' } }],
+  });
+  const previous = process.env.PROBEX_CLI_PATH;
+  process.env.PROBEX_CLI_PATH = cliPath;
+
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  const events = [];
+  const socket = await openWebSocket(server.url, (event) => events.push(event));
+  try {
+    const session = await connectSession(server, { port: '/dev/ttyFAKE0' });
+    process.env.PROBEX_AGENT_CLI_PATH = fakeAgent;
+    await requestJson(server.url, 'POST', '/api/agent/run', { sessionId: session.sessionId, question: 'check wlan' });
+    await waitForEvent(events, 'agent.ended');
+
+    const ready = events.find((event) => event.type === 'agent.ready');
+    assert.equal(ready.model, 'claude-fake');
+    assert.equal(ready.toolCount, 1);
+    assert.deepEqual(ready.mcpServers, [{ name: 'probex', status: 'connected' }]);
+
+    // One text block: one start, its deltas, one end -- and no thinking text
+    // bleeding into the answer.
+    const starts = events.filter((event) => event.type === 'agent.delta_start');
+    const ends = events.filter((event) => event.type === 'agent.delta_end');
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0].index, 1);
+    assert.equal(ends.length, 1);
+    assert.equal(ends[0].index, 1);
+
+    const deltas = events.filter((event) => event.type === 'agent.delta');
+    assert.ok(deltas.length > 1, 'the answer must arrive in pieces for the human to watch it being typed');
+    assert.equal(deltas.map((event) => event.text).join(''), answer);
+    assert.equal(deltas.some((event) => /let me check/.test(event.text)), false, 'thinking is not the answer');
+
+    // The block boundary precedes the whole-message copy, because that is the
+    // order the CLI sends them in -- and a UI that settled on the copy alone
+    // would leave a stopped run blinking.
+    const order = events
+      .filter((event) => ['agent.delta_start', 'agent.delta_end', 'agent.message'].includes(event.type))
+      .map((event) => event.type);
+    assert.equal(order[0], 'agent.delta_start');
+    assert.equal(order[order.length - 1], 'agent.message');
+    assert.equal(order.filter((type) => type === 'agent.message').length, 1);
+
+    const message = events.find((event) => event.type === 'agent.message');
+    assert.equal(message.text, answer, 'the whole block, not the last delta');
+  } finally {
+    socket.close();
+    server.stop();
+    restoreCliPath(previous);
+    delete process.env.PROBEX_AGENT_CLI_PATH;
+  }
+});
+
+test('a server that never started is reported on init rather than silently skipped', async () => {
+  const userDataPath = tempUserDataPath();
+  const bridgeDir = tempUserDataPath();
+  const agentDir = tempUserDataPath();
+  const { cliPath } = writeEchoBridge(bridgeDir);
+  // Measured shape: a dynamic MCP server that fails to come up is listed as
+  // `failed` with `mcp_server_errors: null`, and the run still ends in
+  // success. Nothing else in the stream says the agent cannot reach the port.
+  const fakeAgent = writeFakeAgent(agentDir, {
+    tools: [],
+    mcpServers: [{ name: 'probex', status: 'failed', source: 'dynamic' }],
+  });
+  const previous = process.env.PROBEX_CLI_PATH;
+  process.env.PROBEX_CLI_PATH = cliPath;
+
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  const events = [];
+  const socket = await openWebSocket(server.url, (event) => events.push(event));
+  try {
+    const session = await connectSession(server, { port: '/dev/ttyFAKE0' });
+    process.env.PROBEX_AGENT_CLI_PATH = fakeAgent;
+    await requestJson(server.url, 'POST', '/api/agent/run', { sessionId: session.sessionId, question: 'q' });
+    await waitForEvent(events, 'agent.ended');
+
+    const ready = events.find((event) => event.type === 'agent.ready');
+    assert.deepEqual(ready.mcpServers, [{ name: 'probex', status: 'failed', source: 'dynamic' }]);
+    assert.equal(ready.mcpServerErrors, null, 'the error list stays empty for a failed dynamic server');
+  } finally {
+    socket.close();
+    server.stop();
+    restoreCliPath(previous);
+    delete process.env.PROBEX_AGENT_CLI_PATH;
+  }
+});
+
 test('a second agent cannot take a session another one holds', async () => {
   const userDataPath = tempUserDataPath();
   const bridgeDir = tempUserDataPath();
@@ -647,6 +823,40 @@ test('an agent that cannot start is reported as a failure, not as an empty run',
     assert.equal(ended.reason, 'failed');
     assert.equal(ended.code, 0);
     assert.match(ended.message, /失败/);
+  } finally {
+    socket.close();
+    server.stop();
+    restoreCliPath(previous);
+    delete process.env.PROBEX_AGENT_CLI_PATH;
+  }
+});
+
+test('an agent login failure explains that Claude Code needs /login', async () => {
+  const userDataPath = tempUserDataPath();
+  const bridgeDir = tempUserDataPath();
+  const agentDir = tempUserDataPath();
+  const { cliPath } = writeEchoBridge(bridgeDir);
+  const fakeAgent = path.join(agentDir, 'fake-agent-login-required');
+  fs.writeFileSync(fakeAgent, '#!/usr/bin/env node\nprocess.stderr.write("Not logged in · Please run /login\\n");\nprocess.exit(1);\n', 'utf8');
+  fs.chmodSync(fakeAgent, 0o755);
+  const previous = process.env.PROBEX_CLI_PATH;
+  process.env.PROBEX_CLI_PATH = cliPath;
+
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  const events = [];
+  const socket = await openWebSocket(server.url, (event) => events.push(event));
+  try {
+    const session = await connectSession(server, { port: '/dev/ttyFAKE0' });
+    process.env.PROBEX_AGENT_CLI_PATH = fakeAgent;
+    await requestJson(server.url, 'POST', '/api/agent/run', { sessionId: session.sessionId, question: 'x' });
+
+    const ended = await waitForEvent(events, 'agent.ended');
+    assert.equal(ended.reason, 'failed');
+    assert.equal(ended.code, 1);
+    assert.match(ended.message, /Claude Code 未登录/);
+    assert.match(ended.message, /\/login/);
+    assert.match(ended.message, /本地 AI agent/);
   } finally {
     socket.close();
     server.stop();

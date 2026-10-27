@@ -598,8 +598,8 @@ def sftp_ls(
 @sftp_app.command("upload")
 def sftp_upload(
     host: Annotated[str, typer.Argument(help="SFTP server hostname or IP")],
-    local_path: Annotated[Path, typer.Argument(help="Local file to upload")],
-    remote_path: Annotated[str, typer.Argument(help="Remote file path")],
+    local_path: Annotated[Path, typer.Argument(help="Local file or directory to upload")],
+    remote_path: Annotated[str, typer.Argument(help="Remote destination path")],
     user: Annotated[str | None, typer.Option("--user", "-u", help="SFTP username")] = None,
     password: Annotated[str | None, typer.Option("--password", help="SFTP password")] = None,
     port: Annotated[int, typer.Option(help="SFTP port")] = 22,
@@ -613,6 +613,11 @@ def sftp_upload(
             help="Enforce known-host verification.",
         ),
     ] = False,
+    recursive: Annotated[
+        bool,
+        typer.Option("--recursive", "-r", help="Upload a directory's contents into REMOTE_PATH"),
+    ] = False,
+    output_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON"),
 ) -> None:
     """Upload a local file via SFTP."""
 
@@ -622,15 +627,26 @@ def sftp_upload(
         key_filename=key_file,
         control_path=control_path,
         strict_host_key_checking=strict_host_key_checking,
-    ).upload(local_path, remote_path)
+    ).upload(local_path, remote_path, recursive=recursive)
+    if output_json:
+        console.print_json(
+            data={
+                "ok": True,
+                "protocol": "sftp",
+                "localPath": str(local_path),
+                "remotePath": remote_path,
+                "recursive": recursive,
+            }
+        )
+        return
     console.print(f"[green]Uploaded[/green] {local_path} -> sftp://{host}:{port}/{remote_path}")
 
 
 @sftp_app.command("download")
 def sftp_download(
     host: Annotated[str, typer.Argument(help="SFTP server hostname or IP")],
-    remote_path: Annotated[str, typer.Argument(help="Remote file path")],
-    local_path: Annotated[Path, typer.Argument(help="Local file path")],
+    remote_path: Annotated[str, typer.Argument(help="Remote file or directory path")],
+    local_path: Annotated[Path, typer.Argument(help="Local destination path")],
     user: Annotated[str | None, typer.Option("--user", "-u", help="SFTP username")] = None,
     password: Annotated[str | None, typer.Option("--password", help="SFTP password")] = None,
     port: Annotated[int, typer.Option(help="SFTP port")] = 22,
@@ -644,6 +660,11 @@ def sftp_download(
             help="Enforce known-host verification.",
         ),
     ] = False,
+    recursive: Annotated[
+        bool,
+        typer.Option("--recursive", "-r", help="Download a directory's contents into LOCAL_PATH"),
+    ] = False,
+    output_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON"),
 ) -> None:
     """Download a remote file via SFTP."""
 
@@ -653,7 +674,18 @@ def sftp_download(
         key_filename=key_file,
         control_path=control_path,
         strict_host_key_checking=strict_host_key_checking,
-    ).download(remote_path, local_path)
+    ).download(remote_path, local_path, recursive=recursive)
+    if output_json:
+        console.print_json(
+            data={
+                "ok": True,
+                "protocol": "sftp",
+                "remotePath": remote_path,
+                "localPath": str(local_path),
+                "recursive": recursive,
+            }
+        )
+        return
     console.print(f"[green]Downloaded[/green] sftp://{host}:{port}/{remote_path} -> {local_path}")
 
 
@@ -674,6 +706,11 @@ def sftp_delete(
             help="Enforce known-host verification.",
         ),
     ] = False,
+    recursive: Annotated[
+        bool,
+        typer.Option("--recursive", "-r", help="Delete a directory and everything in it"),
+    ] = False,
+    output_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON"),
 ) -> None:
     """Delete a remote file via SFTP."""
 
@@ -683,8 +720,168 @@ def sftp_delete(
         key_filename=key_file,
         control_path=control_path,
         strict_host_key_checking=strict_host_key_checking,
-    ).delete(remote_path)
+    ).delete(remote_path, recursive=recursive)
+    if output_json:
+        console.print_json(
+            data={"ok": True, "remotePath": remote_path, "recursive": recursive}
+        )
+        return
     console.print(f"[green]Deleted[/green] sftp://{host}:{port}/{remote_path}")
+
+
+@sftp_app.command("mkdir")
+def sftp_mkdir(
+    host: Annotated[str, typer.Argument(help="SFTP server hostname or IP")],
+    remote_path: Annotated[str, typer.Argument(help="Remote directory path to create")],
+    user: Annotated[str | None, typer.Option("--user", "-u", help="SFTP username")] = None,
+    password: Annotated[str | None, typer.Option("--password", help="SFTP password")] = None,
+    port: Annotated[int, typer.Option(help="SFTP port")] = 22,
+    timeout: Annotated[float, typer.Option(help="Connection timeout in seconds")] = 10.0,
+    key_file: Annotated[Path | None, typer.Option(help="Private key path")] = None,
+    control_path: Annotated[Path | None, typer.Option("--control-path", help="OpenSSH control socket path")] = None,
+    strict_host_key_checking: Annotated[
+        bool,
+        typer.Option(
+            "--strict-host-key-checking/--no-strict-host-key-checking",
+            help="Enforce known-host verification.",
+        ),
+    ] = False,
+    parents: Annotated[
+        bool,
+        typer.Option("--parents", "-p", help="Create missing parents and keep existing directories"),
+    ] = False,
+    output_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON"),
+) -> None:
+    """Create a remote directory via SFTP."""
+
+    SftpEngine(
+        target=_build_remote_target("sftp", host, port, user, timeout),
+        password=password,
+        key_filename=key_file,
+        control_path=control_path,
+        strict_host_key_checking=strict_host_key_checking,
+    ).mkdir(remote_path, parents=parents)
+    if output_json:
+        console.print_json(data={"ok": True, "path": remote_path, "parents": parents})
+        return
+    console.print(f"[green]Created[/green] sftp://{host}:{port}/{remote_path}")
+
+
+@sftp_app.command("rename")
+def sftp_rename(
+    host: Annotated[str, typer.Argument(help="SFTP server hostname or IP")],
+    remote_path: Annotated[str, typer.Argument(help="Remote path to rename")],
+    new_path: Annotated[str, typer.Argument(help="New remote path")],
+    user: Annotated[str | None, typer.Option("--user", "-u", help="SFTP username")] = None,
+    password: Annotated[str | None, typer.Option("--password", help="SFTP password")] = None,
+    port: Annotated[int, typer.Option(help="SFTP port")] = 22,
+    timeout: Annotated[float, typer.Option(help="Connection timeout in seconds")] = 10.0,
+    key_file: Annotated[Path | None, typer.Option(help="Private key path")] = None,
+    control_path: Annotated[Path | None, typer.Option("--control-path", help="OpenSSH control socket path")] = None,
+    strict_host_key_checking: Annotated[
+        bool,
+        typer.Option(
+            "--strict-host-key-checking/--no-strict-host-key-checking",
+            help="Enforce known-host verification.",
+        ),
+    ] = False,
+    output_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON"),
+) -> None:
+    """Rename a remote entry via SFTP (same directory, same filesystem)."""
+
+    SftpEngine(
+        target=_build_remote_target("sftp", host, port, user, timeout),
+        password=password,
+        key_filename=key_file,
+        control_path=control_path,
+        strict_host_key_checking=strict_host_key_checking,
+    ).rename(remote_path, new_path)
+    if output_json:
+        console.print_json(data={"ok": True, "fromPath": remote_path, "toPath": new_path})
+        return
+    console.print(f"[green]Renamed[/green] sftp://{host}:{port}/{remote_path} -> {new_path}")
+
+
+@sftp_app.command("move")
+def sftp_move(
+    host: Annotated[str, typer.Argument(help="SFTP server hostname or IP")],
+    remote_path: Annotated[str, typer.Argument(help="Remote path to move")],
+    new_path: Annotated[str, typer.Argument(help="Destination remote path")],
+    user: Annotated[str | None, typer.Option("--user", "-u", help="SFTP username")] = None,
+    password: Annotated[str | None, typer.Option("--password", help="SFTP password")] = None,
+    port: Annotated[int, typer.Option(help="SFTP port")] = 22,
+    timeout: Annotated[float, typer.Option(help="Connection timeout in seconds")] = 10.0,
+    key_file: Annotated[Path | None, typer.Option(help="Private key path")] = None,
+    control_path: Annotated[Path | None, typer.Option("--control-path", help="OpenSSH control socket path")] = None,
+    strict_host_key_checking: Annotated[
+        bool,
+        typer.Option(
+            "--strict-host-key-checking/--no-strict-host-key-checking",
+            help="Enforce known-host verification.",
+        ),
+    ] = False,
+    recursive: Annotated[
+        bool,
+        typer.Option("--recursive", "-r", help="Move a directory, not just a file"),
+    ] = False,
+    output_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON"),
+) -> None:
+    """Move a remote entry, including across filesystems."""
+
+    SftpEngine(
+        target=_build_remote_target("sftp", host, port, user, timeout),
+        password=password,
+        key_filename=key_file,
+        control_path=control_path,
+        strict_host_key_checking=strict_host_key_checking,
+    ).move(remote_path, new_path, recursive=recursive)
+    if output_json:
+        console.print_json(
+            data={"ok": True, "fromPath": remote_path, "toPath": new_path, "recursive": recursive}
+        )
+        return
+    console.print(f"[green]Moved[/green] sftp://{host}:{port}/{remote_path} -> {new_path}")
+
+
+@sftp_app.command("copy")
+def sftp_copy(
+    host: Annotated[str, typer.Argument(help="SFTP server hostname or IP")],
+    remote_path: Annotated[str, typer.Argument(help="Remote path to copy")],
+    new_path: Annotated[str, typer.Argument(help="Destination remote path (not a directory)")],
+    user: Annotated[str | None, typer.Option("--user", "-u", help="SFTP username")] = None,
+    password: Annotated[str | None, typer.Option("--password", help="SFTP password")] = None,
+    port: Annotated[int, typer.Option(help="SFTP port")] = 22,
+    timeout: Annotated[float, typer.Option(help="Connection timeout in seconds")] = 10.0,
+    key_file: Annotated[Path | None, typer.Option(help="Private key path")] = None,
+    control_path: Annotated[Path | None, typer.Option("--control-path", help="OpenSSH control socket path")] = None,
+    strict_host_key_checking: Annotated[
+        bool,
+        typer.Option(
+            "--strict-host-key-checking/--no-strict-host-key-checking",
+            help="Enforce known-host verification.",
+        ),
+    ] = False,
+    recursive: Annotated[
+        bool,
+        typer.Option("--recursive", "-r", help="Copy a directory, not just a file"),
+    ] = False,
+    output_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON"),
+) -> None:
+    """Copy a remote entry to another remote path."""
+
+    SftpEngine(
+        target=_build_remote_target("sftp", host, port, user, timeout),
+        password=password,
+        key_filename=key_file,
+        control_path=control_path,
+        strict_host_key_checking=strict_host_key_checking,
+    ).copy(remote_path, new_path, recursive=recursive)
+    if output_json:
+        console.print_json(
+            data={"ok": True, "fromPath": remote_path, "toPath": new_path, "recursive": recursive}
+        )
+        return
+    console.print(f"[green]Copied[/green] sftp://{host}:{port}/{remote_path} -> {new_path}")
 
 
 @sftp_app.command("cat")

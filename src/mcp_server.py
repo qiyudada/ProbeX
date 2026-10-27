@@ -542,6 +542,76 @@ def _tool_serial_capture(arguments: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
+def _tool_session_info(arguments: dict[str, Any]) -> str:
+    """Describe the live session this server is attached to.
+
+    Routed-only by design: there is no standalone equivalent, because without a
+    desktop session there is nothing to describe. Called first, it tells an
+    agent which port it is on and what state the link is in, so a later empty
+    reading can be attributed to the module rather than to a dead link.
+    """
+    del arguments
+    if _routing is None:
+        raise ToolError(
+            "session_info 只在会话路由模式下可用。当前 MCP 服务没有连接 probeX "
+            "会话，请让用户在 probeX 中生成 attach 配置后重新启动。"
+        )
+    result = _routed_post(_routed_session_path("agent-session"), {})
+    payload = {
+        "session_id": result.get("session_id") or _routing.session_id,
+        "state": result.get("state"),
+        "port": result.get("port"),
+        "baudrate": result.get("baudrate"),
+        "bytesize": result.get("bytesize"),
+        "parity": result.get("parity"),
+        "stopbits": result.get("stopbits"),
+        "flow_control": result.get("flow_control"),
+        "started_at": result.get("started_at"),
+        "last_error": result.get("last_error") or "",
+        "module_hint": result.get("module_hint") or "",
+        "log_bytes": result.get("log_bytes", 0),
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _tool_serial_read(arguments: dict[str, Any]) -> str:
+    """Read the tail of the session log probeX has already collected.
+
+    Unlike ``serial_capture`` this consumes nothing and waits for nothing: it
+    reads the app's accumulated log, so an agent can catch up on output that
+    arrived before it attached, or re-read a command's reply without sending
+    the command again.
+    """
+    if _routing is None:
+        raise ToolError(
+            "serial_read 只在会话路由模式下可用：它读取的是 probeX 会话已经收集的日志。"
+            "独立运行时请用 serial_capture 直接从串口采集。"
+        )
+    body: dict[str, Any] = {}
+    tail_bytes = _opt_int(arguments, "tail_bytes")
+    tail_lines = _opt_int(arguments, "tail_lines")
+    if tail_bytes is not None:
+        body["tailBytes"] = tail_bytes
+    if tail_lines is not None:
+        body["tailLines"] = tail_lines
+    result = _routed_post(_routed_session_path("agent-session"), body)
+
+    payload = {
+        "session_id": result.get("session_id") or _routing.session_id,
+        "port": result.get("port"),
+        "baudrate": result.get("baudrate"),
+        "state": result.get("state"),
+        "log_bytes": result.get("log_bytes", 0),
+        "tail_bytes": result.get("tail_bytes", 0),
+        "tail_lines": result.get("tail_lines", 0),
+        "truncated": bool(result.get("truncated")),
+        "tail": result.get("tail") or "",
+    }
+    if payload["state"] not in (None, "connected"):
+        payload["hint"] = "会话当前不在 connected 状态；这段日志可能不是设备的最新输出。"
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
 def _tool_log_digest(arguments: dict[str, Any]) -> str:
     capture = _resolve_capture(arguments)
     digest = purity.build_digest(
@@ -758,6 +828,8 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], str]] = {
     "usb_device_tree": _tool_usb_device_tree,
     "serial_send": _tool_serial_send,
     "serial_capture": _tool_serial_capture,
+    "session_info": _tool_session_info,
+    "serial_read": _tool_serial_read,
     "log_digest": _tool_log_digest,
     "log_slice": _tool_log_slice,
     "log_grep": _tool_log_grep,
@@ -883,6 +955,41 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "rts": {"type": "boolean", "default": False},
             },
             "required": ["port"],
+        },
+    },
+    {
+        "name": "session_info",
+        "description": (
+            "Describe the live probeX session this server is attached to: port, baud rate, "
+            "framing, connection state, when it started, and how many log bytes have been "
+            "collected. Call this first to orient yourself; it is read-only and never touches "
+            "the port. Only available when the server was started with --session-endpoint."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "serial_read",
+        "description": (
+            "Read the tail of the log probeX has already collected for this session. Unlike "
+            "serial_capture this waits for nothing and consumes nothing -- it is how you catch "
+            "up on output that arrived before you attached, or re-read a reply without sending "
+            "the command again. 'truncated' says whether earlier bytes were left out. "
+            "Only available when the server was started with --session-endpoint."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tail_bytes": {
+                    "type": "integer",
+                    "default": 16384,
+                    "description": "How many trailing bytes to return (256..1048576)",
+                },
+                "tail_lines": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Return only the last N lines (1..5000); 0 means no line limit",
+                },
+            },
         },
     },
     {
@@ -1122,6 +1229,11 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
 #: Tools whose ``port`` argument stops being the caller's choice under routing.
 _ROUTED_PORT_OPTIONAL = ("serial_send", "serial_capture")
 
+#: Tools that only make sense against a live probeX session. Listing them when
+#: standalone would advertise a capability every call then refuses, which is
+#: worse than not listing it at all.
+_ROUTED_ONLY = ("session_info", "serial_read")
+
 
 def tool_definitions() -> list[dict[str, Any]]:
     """The tool schemas for the active mode.
@@ -1135,7 +1247,7 @@ def tool_definitions() -> list[dict[str, Any]]:
     mismatch is a mistake worth reporting rather than silently redirecting.
     """
     if _routing is None:
-        return TOOL_DEFINITIONS
+        return [tool for tool in TOOL_DEFINITIONS if tool.get("name") not in _ROUTED_ONLY]
     routing = _routing
     definitions: list[dict[str, Any]] = []
     for tool in TOOL_DEFINITIONS:

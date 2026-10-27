@@ -5,7 +5,7 @@ Port the log monitoring capabilities from `src/probex_debug_tool/` (Python) into
 
 ## What Already Exists
 - **Backend** (`app-server.js`): `FAILURE_PATTERNS` array (10 patterns), `scanLogInput()` function, `POST /api/analysis/scan-log` endpoint
-- **Frontend** (`renderer.js`): `scanCurrentLog()`, `renderScanResult()`, `updateSummary()`, `captureSessionLog()`, "Export Log" button, Analysis tab with console tabs, `state.terminalText` accumulates all serial output
+- **Frontend** (`renderer.js`): `scanCurrentLog()`, `renderScanResult()`, `updateSummary()`, `captureSessionLog()`, "Export Log" button, the Analysis panel (a bottom dock, not a tab) with console tabs, `state.terminalText` accumulates all serial output
 - **HTML** (`index.html`): Analysis panel with summary card + console tabs, header overflow menu with "Export Log" / "Export AI Prompt"
 
 ## What's Missing (from Python src)
@@ -65,11 +65,11 @@ logMonitor: {
 
 **Hook point**: Call `logMonitorFeedLine(line)` from within `setTerminal()` or at the point where new lines are appended. Since the terminal text is accumulated as a single string, we need to detect new lines. The easiest hook: after `appendTerminal(decoded, false)` in `handleSocketMessage()` for `serial.data`, feed the decoded text line-by-line to the monitor.
 
-### Phase 2: Enhanced Analysis View
+### Phase 2: Enhanced Analysis Panel
 
 **Files: `index.html`, `renderer.js`, `styles.css`**
 
-Add two new console tabs to the Analysis panel: **"Monitor"** and **"Scan Results"**
+Add two new console tabs to the Analysis dock: **"Monitor"** and **"Scan Results"**
 
 Current tabs: Output | Device | AI Trace  
 New tabs: Output | Device | AI Trace | **Monitor** | **Scan**

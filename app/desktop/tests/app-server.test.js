@@ -53,6 +53,153 @@ test('profile endpoint persists sanitized desktop settings', async () => {
   }
 });
 
+test('theme settings default safely and persist every rainbow color', async () => {
+  const server = createAppServer({ userDataPath: tempUserDataPath() });
+  await server.start();
+  try {
+    assert.equal((await requestJson(server.url, 'GET', '/api/profile')).settings.theme, 'default');
+    for (const theme of ['red', 'orange', 'yellow', 'green', 'blue', 'indigo', 'violet', 'default']) {
+      const saved = await requestJson(server.url, 'POST', '/api/profile', { settings: { theme } });
+      assert.equal(saved.settings.theme, theme);
+      assert.equal((await requestJson(server.url, 'GET', '/api/profile')).settings.theme, theme);
+    }
+    for (const theme of ['unknown', '__proto__', '', 1, {}, null]) {
+      const saved = await requestJson(server.url, 'POST', '/api/profile', { settings: { theme } });
+      assert.equal(saved.settings.theme, 'default');
+    }
+  } finally {
+    server.stop();
+  }
+});
+
+test('local model settings default to loopback and reject remote endpoints', async () => {
+  const server = createAppServer({ userDataPath: tempUserDataPath() });
+  await server.start();
+  try {
+    const defaults = await requestJson(server.url, 'GET', '/api/profile');
+    assert.equal(defaults.settings.localModelBaseUrl, 'http://127.0.0.1:11434');
+    assert.equal(defaults.settings.localModelName, '');
+    assert.equal(defaults.settings.useOllamaByDefault, false);
+
+    const saved = await requestJson(server.url, 'POST', '/api/profile', {
+      settings: {
+        localModelBaseUrl: 'http://example.com:11434',
+        localModelName: 'qwen2.5:7b',
+        useOllamaByDefault: true,
+      },
+    });
+    assert.equal(saved.settings.localModelBaseUrl, 'http://127.0.0.1:11434');
+    assert.equal(saved.settings.localModelName, 'qwen2.5:7b');
+    assert.equal(saved.settings.useOllamaByDefault, true);
+  } finally {
+    server.stop();
+  }
+});
+
+test('analysis dock settings default closed at a usable height and clamp on write', async () => {
+  const server = createAppServer({ userDataPath: tempUserDataPath() });
+  await server.start();
+  try {
+    const defaults = await requestJson(server.url, 'GET', '/api/profile');
+    assert.equal(defaults.settings.analysisPanelOpen, false,
+      'the dock must not open over the terminal on a fresh profile');
+    assert.equal(defaults.settings.analysisPanelHeight, 280);
+
+    // A stale profile can carry a height from a much taller window, or a hand
+    // edit. Both ends clamp to the range the renderer can actually lay out.
+    const tall = await requestJson(server.url, 'POST', '/api/profile', {
+      settings: { analysisPanelHeight: 5000 },
+    });
+    assert.equal(tall.settings.analysisPanelHeight, 900);
+
+    const short = await requestJson(server.url, 'POST', '/api/profile', {
+      settings: { analysisPanelHeight: 10 },
+    });
+    assert.equal(short.settings.analysisPanelHeight, 140);
+
+    const junk = await requestJson(server.url, 'POST', '/api/profile', {
+      settings: { analysisPanelHeight: 'not-a-height' },
+    });
+    assert.equal(junk.settings.analysisPanelHeight, 280);
+
+    const saved = await requestJson(server.url, 'POST', '/api/profile', {
+      settings: { analysisPanelOpen: true, analysisPanelHeight: 336 },
+    });
+    assert.equal(saved.settings.analysisPanelOpen, true);
+    assert.equal(saved.settings.analysisPanelHeight, 336);
+
+    const loaded = await requestJson(server.url, 'GET', '/api/profile');
+    assert.equal(loaded.settings.analysisPanelOpen, true);
+    assert.equal(loaded.settings.analysisPanelHeight, 336);
+    assert.deepEqual(loaded, saved);
+  } finally {
+    server.stop();
+  }
+});
+
+test('terminal marker visibility defaults on and persists independently of the dock', async () => {
+  const server = createAppServer({ userDataPath: tempUserDataPath() });
+  await server.start();
+  try {
+    const defaults = await requestJson(server.url, 'GET', '/api/profile');
+    assert.equal(defaults.settings.terminalMarkersVisible, true);
+    const saved = await requestJson(server.url, 'POST', '/api/profile', {
+      settings: { ...defaults.settings, terminalMarkersVisible: false },
+    });
+    assert.equal(saved.settings.terminalMarkersVisible, false);
+    const loaded = await requestJson(server.url, 'GET', '/api/profile');
+    assert.equal(loaded.settings.terminalMarkersVisible, false);
+    assert.equal(loaded.settings.analysisPanelOpen, false);
+  } finally {
+    server.stop();
+  }
+});
+
+test('monitor profiles migrate multi-string groups into individually colored strings and preserve them on save', async () => {
+  const server = createAppServer({ userDataPath: tempUserDataPath() });
+  await server.start();
+  try {
+    const saved = await requestJson(server.url, 'POST', '/api/profile', {
+      settings: { logMonitorKeywords: [
+        { id: 'errors', name: 'Errors', patterns: ['ERROR', 'panic'], color: '#ff4d4f' },
+        { id: 'network', name: 'Network', patterns: ['CONNECT', 'timeout'], color: '#40a9ff' },
+      ] },
+    });
+    const loaded = await requestJson(server.url, 'GET', '/api/profile');
+    assert.deepEqual(loaded.settings.logMonitorKeywords, saved.settings.logMonitorKeywords);
+    assert.equal(loaded.settings.logMonitorKeywords.length, 4);
+    assert.equal(loaded.settings.logMonitorKeywords[2].id, 'network');
+    assert.deepEqual(loaded.settings.logMonitorKeywords.map((entry) => entry.patterns),
+      [['ERROR'], ['panic'], ['CONNECT'], ['timeout']]);
+    assert.equal(new Set(loaded.settings.logMonitorKeywords.map((entry) => entry.color)).size, 4);
+    const legacy = await requestJson(server.url, 'POST', '/api/profile', {
+      settings: { logMonitorKeywords: [{ text: 'ERROR', caseSensitive: true }] },
+    });
+    assert.deepEqual(legacy.settings.logMonitorKeywords[0].patterns, ['ERROR']);
+    assert.equal(legacy.settings.logMonitorKeywords[0].caseSensitive, true);
+    assert.match(legacy.settings.logMonitorKeywords[0].color, /^#[0-9a-f]{6}$/i);
+  } finally {
+    server.stop();
+  }
+});
+
+test('an unavailable Ollama runtime is returned as a successful status response', async () => {
+  const server = createAppServer({ userDataPath: tempUserDataPath() });
+  await server.start();
+  try {
+    await requestJson(server.url, 'POST', '/api/profile', {
+      settings: { localModelBaseUrl: 'http://127.0.0.1:1' },
+    });
+
+    const status = await requestJson(server.url, 'GET', '/api/ai/local/status');
+    assert.equal(status.connected, false);
+    assert.match(status.availabilityError, /Cannot reach Ollama/);
+    assert.equal(status.error, undefined, 'service availability is not an API error payload');
+  } finally {
+    server.stop();
+  }
+});
+
 test('server falls back to an available port when the default port is busy', async () => {
   const blockedPort = await getFreePort();
   const blocker = http.createServer((req, res) => res.end('busy'));
@@ -120,13 +267,99 @@ test('profile round-trips highlight style presets and explicit wholeWord:false',
   }
 });
 
+test('highlight rules distinguish unconfigured profiles from an empty list across server restarts', async () => {
+  const userDataPath = tempUserDataPath();
+  let server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const defaults = await requestJson(server.url, 'GET', '/api/profile');
+    assert.equal(Object.hasOwn(defaults.settings, 'highlightRules'), false);
+    const unconfigured = await requestJson(server.url, 'POST', '/api/profile', { settings: { fontSize: 16 } });
+    assert.equal(Object.hasOwn(unconfigured.settings, 'highlightRules'), false);
+
+    const rules = [{ text: 'PERSISTED', style: 'accent', caseSensitive: false, wholeWord: false }];
+    await requestJson(server.url, 'POST', '/api/profile', { settings: { highlightRules: rules } });
+    await server.stop();
+    server = createAppServer({ userDataPath });
+    await server.start();
+    const reloaded = await requestJson(server.url, 'GET', '/api/profile');
+    assert.deepEqual(reloaded.settings.highlightRules, rules);
+
+    await requestJson(server.url, 'POST', '/api/profile', { settings: { highlightRules: [] } });
+    await server.stop();
+    server = createAppServer({ userDataPath });
+    await server.start();
+    const empty = await requestJson(server.url, 'GET', '/api/profile');
+    assert.deepEqual(empty.settings.highlightRules, []);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('profile round-trips global auto reply and sanitizes rules', async () => {
+  // A rule is a button that types into a device, so the sanitizer is a security
+  // boundary as much as a shape check: it must not turn a missing `enabled`
+  // into an armed password rule, must not decode an escaped response on the
+  // server (the decoder lives beside the send path), and must not let a profile
+  // grow past the renderer's own cap.
+  const userDataPath = tempUserDataPath();
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const defaults = await requestJson(server.url, 'GET', '/api/profile');
+    assert.deepEqual(defaults.settings.autoReplyRules, []);
+    assert.equal(defaults.settings.autoReplyEnabled, false);
+
+    const saved = await requestJson(server.url, 'POST', '/api/profile', {
+      settings: {
+        autoReplyEnabled: true,
+        autoReplyRules: [
+          { pattern: 'login:', response: 'root\\n', isRegex: false, caseSensitive: true, delayMs: 250, enabled: true },
+          // Escapes stay escaped: decoding here would mean the renderer's own
+          // decoder ran twice and `\\\\n` typed a literal backslash-n.
+          { pattern: '  [Y/n]  ', response: 'Y\\n', delayMs: -5, enabled: false },
+          // Dropped: no pattern is a rule that can never match.
+          { pattern: '   ', response: 'x', enabled: true },
+          'not a rule',
+        ],
+      },
+    });
+    assert.deepEqual(saved.settings.autoReplyRules, [
+      { pattern: 'login:', response: 'root\\n', isRegex: false, caseSensitive: true, delayMs: 250, enabled: true },
+      { pattern: '[Y/n]', response: 'Y\\n', isRegex: false, caseSensitive: false, delayMs: 0, enabled: false },
+    ]);
+
+    const loaded = await requestJson(server.url, 'GET', '/api/profile');
+    assert.deepEqual(loaded.settings.autoReplyRules, saved.settings.autoReplyRules);
+    assert.equal(saved.settings.autoReplyEnabled, true);
+    assert.equal(loaded.settings.autoReplyEnabled, true);
+
+    // Both bounds, and strict boolean validation of the global switch.
+    const bounded = await requestJson(server.url, 'POST', '/api/profile', {
+      settings: {
+        autoReplyEnabled: 'true',
+        autoReplyRules: Array.from({ length: 80 }, (_, i) => ({
+          pattern: `p${i}`, response: 'x', delayMs: 999999, enabled: true,
+        })),
+      },
+    });
+    assert.equal(bounded.settings.autoReplyRules.length, 50);
+    assert.equal(bounded.settings.autoReplyRules[0].delayMs, 60000);
+    assert.equal(bounded.settings.autoReplyEnabled, false);
+    const disabled = await requestJson(server.url, 'GET', '/api/profile');
+    assert.equal(disabled.settings.autoReplyEnabled, false);
+  } finally {
+    server.stop();
+  }
+});
+
 test('scrollback setting is clamped to 1000-200000', async () => {
   const userDataPath = tempUserDataPath();
   const server = createAppServer({ userDataPath });
   await server.start();
   try {
     const defaults = await requestJson(server.url, 'GET', '/api/profile');
-    assert.equal(defaults.settings.scrollback, 20000);
+    assert.equal(defaults.settings.scrollback, 10000);
 
     const tooLow = await requestJson(server.url, 'POST', '/api/profile', { settings: { scrollback: 10 } });
     assert.equal(tooLow.settings.scrollback, 1000);
@@ -138,7 +371,36 @@ test('scrollback setting is clamped to 1000-200000', async () => {
     assert.equal(fractional.settings.scrollback, 4321);
 
     const junk = await requestJson(server.url, 'POST', '/api/profile', { settings: { scrollback: 'lots' } });
-    assert.equal(junk.settings.scrollback, 20000);
+    assert.equal(junk.settings.scrollback, 10000);
+  } finally {
+    server.stop();
+  }
+});
+
+test('explorerDragStageMb is clamped to 0-512, and 0 is honoured', async () => {
+  const userDataPath = tempUserDataPath();
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const defaults = await requestJson(server.url, 'GET', '/api/profile');
+    assert.equal(defaults.settings.explorerDragStageMb, 16);
+
+    // 0 turns drag-out staging off, so unlike the other numeric settings it
+    // must survive sanitizing instead of falling back to the default.
+    const off = await requestJson(server.url, 'POST', '/api/profile', { settings: { explorerDragStageMb: 0 } });
+    assert.equal(off.settings.explorerDragStageMb, 0);
+
+    const tooHigh = await requestJson(server.url, 'POST', '/api/profile', { settings: { explorerDragStageMb: 4096 } });
+    assert.equal(tooHigh.settings.explorerDragStageMb, 512);
+
+    const negative = await requestJson(server.url, 'POST', '/api/profile', { settings: { explorerDragStageMb: -8 } });
+    assert.equal(negative.settings.explorerDragStageMb, 0);
+
+    const fractional = await requestJson(server.url, 'POST', '/api/profile', { settings: { explorerDragStageMb: 7.9 } });
+    assert.equal(fractional.settings.explorerDragStageMb, 7);
+
+    const junk = await requestJson(server.url, 'POST', '/api/profile', { settings: { explorerDragStageMb: 'lots' } });
+    assert.equal(junk.settings.explorerDragStageMb, 16);
   } finally {
     server.stop();
   }
@@ -301,6 +563,7 @@ test('config export produces an probex-config bundle and import applies it', asy
     await requestJson(source.url, 'POST', '/api/profile', {
       serial: { baudrate: 921600, lineEnding: 'lf' },
       settings: {
+        theme: 'violet',
         scrollback: 50000,
         highlightRules: [{ text: 'PANIC', style: 'danger', wholeWord: true }],
       },
@@ -317,6 +580,7 @@ test('config export produces an probex-config bundle and import applies it', asy
     assert.equal(bundle.settings.webviewScrollback, 50000);
     assert.equal(bundle.settings.defaultBaudrate, 921600);
     assert.equal(bundle.settings.defaultLineEnding, 'lf');
+    assert.equal(bundle.desktop.settings.theme, 'violet');
   } finally {
     source.stop();
   }
@@ -333,6 +597,7 @@ test('config export produces an probex-config bundle and import applies it', asy
 
     assert.equal(result.profile.serial.baudrate, 921600);
     assert.equal(result.profile.settings.scrollback, 50000);
+    assert.equal(result.profile.settings.theme, 'violet');
     assert.equal(result.profile.settings.highlightRules[0].style, 'danger');
     assert.equal(result.profile.quickCommands[0].command, 'AT+CSQ');
     assert.equal(result.profile.quickCommands[0].category, 'at');
@@ -343,6 +608,7 @@ test('config export produces an probex-config bundle and import applies it', asy
     const reloaded = await requestJson(target.url, 'GET', '/api/profile');
     assert.equal(reloaded.serial.baudrate, 921600);
     assert.equal(reloaded.settings.scrollback, 50000);
+    assert.equal(reloaded.settings.theme, 'violet');
   } finally {
     target.stop();
   }
@@ -740,6 +1006,273 @@ test('transfer-file rejects a missing file', async () => {
   }
 });
 
+test('ai ask can resolve optional session context without crashing', async () => {
+  const userDataPath = tempUserDataPath();
+  const binDir = tempUserDataPath();
+  const argsLog = path.join(binDir, 'claude-args.json');
+  const stdinLog = path.join(binDir, 'claude-stdin.md');
+  const claudePath = path.join(binDir, process.platform === 'win32' ? 'claude.cmd' : 'claude');
+  fs.writeFileSync(path.join(binDir, 'fake-claude.js'), `
+const fs = require('fs');
+fs.writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));
+let input = '';
+process.stdin.on('data', (chunk) => { input += chunk.toString('utf8'); });
+process.stdin.on('end', () => {
+  fs.writeFileSync(${JSON.stringify(stdinLog)}, input);
+  process.stdout.write(JSON.stringify({ type: 'result', result: JSON.stringify({ answer: 'session context ok', commands: [], codeRefs: [], notes: '' }) }));
+});
+`, 'utf8');
+  if (process.platform === 'win32') {
+    fs.writeFileSync(claudePath, '@echo off\r\nnode "%~dp0\\fake-claude.js" %*\r\n', 'utf8');
+  } else {
+    fs.writeFileSync(claudePath, '#!/bin/sh\nexec node "$(dirname "$0")/fake-claude.js" "$@"\n', 'utf8');
+    fs.chmodSync(claudePath, 0o755);
+  }
+
+  const originalPath = process.env.PATH || '';
+  process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const { events } = await requestSse(server.url, '/api/ai/ask', {
+      question: 'what happened?',
+      sessionId: 'sess_missing_but_valid_lookup',
+      includeHwinfo: false,
+      includeLog: true,
+      tool: 'claude',
+    });
+    assert.equal(events.filter((item) => item.event === 'error').length, 0);
+    const result = events.find((item) => item.event === 'result');
+    assert.equal(result.data.answer, 'session context ok');
+    const args = JSON.parse(fs.readFileSync(argsLog, 'utf8'));
+    assert.ok(args.includes('-p'), 'Claude Code must be run in print mode');
+    assert.ok(args.includes('--input-format'), 'stdin text mode is explicit');
+    assert.ok(!args.includes('--input-file'), 'this Claude Code build does not support --input-file');
+    const stdin = fs.readFileSync(stdinLog, 'utf8');
+    assert.match(stdin, /## User Question/);
+    assert.match(stdin, /what happened\?/);
+  } finally {
+    process.env.PATH = originalPath;
+    server.stop();
+  }
+});
+
+test('ai ask explains when the local ai cli is not logged in', async () => {
+  const userDataPath = tempUserDataPath();
+  const binDir = tempUserDataPath();
+  const claudePath = path.join(binDir, process.platform === 'win32' ? 'claude.cmd' : 'claude');
+  if (process.platform === 'win32') {
+    fs.writeFileSync(claudePath, '@echo off\r\necho Not logged in · Please run /login 1>&2\r\nexit /b 1\r\n', 'utf8');
+  } else {
+    fs.writeFileSync(claudePath, '#!/bin/sh\nprintf \'Not logged in · Please run /login\\n\' >&2\nexit 1\n', 'utf8');
+    fs.chmodSync(claudePath, 0o755);
+  }
+
+  const originalPath = process.env.PATH || '';
+  process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const { events } = await requestSse(server.url, '/api/ai/ask', {
+      question: 'what happened?',
+      includeHwinfo: false,
+      includeLog: false,
+      tool: 'claude',
+    });
+    const result = events.find((item) => item.event === 'result');
+    assert.match(result.data.answer, /Claude Code 还没有完成登录/);
+    assert.match(result.data.answer, /\/login/);
+    assert.match(result.data.notes, /AI CLI/);
+    assert.equal(events.filter((item) => item.event === 'error').length, 0);
+  } finally {
+    process.env.PATH = originalPath;
+    server.stop();
+  }
+});
+
+test('ai status marks Claude unavailable when it is installed but not logged in', async () => {
+  const userDataPath = tempUserDataPath();
+  const binDir = tempUserDataPath();
+  const claudePath = path.join(binDir, process.platform === 'win32' ? 'claude.cmd' : 'claude');
+  fs.writeFileSync(path.join(binDir, 'fake-claude-auth.js'), `
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  process.stdout.write('2.1.284 (Claude Code)\\n');
+  process.exit(0);
+}
+if (args[0] === 'auth' && args[1] === 'status') {
+  process.stdout.write(JSON.stringify({ loggedIn: false, error: 'Not logged in · Please run /login' }));
+  process.exit(0);
+}
+process.exit(1);
+`, 'utf8');
+  if (process.platform === 'win32') {
+    fs.writeFileSync(claudePath, '@echo off\r\nnode "%~dp0\\fake-claude-auth.js" %*\r\n', 'utf8');
+  } else {
+    fs.writeFileSync(claudePath, '#!/bin/sh\nexec node "$(dirname "$0")/fake-claude-auth.js" "$@"\n', 'utf8');
+    fs.chmodSync(claudePath, 0o755);
+  }
+
+  const originalPath = process.env.PATH || '';
+  process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const status = await requestJson(server.url, 'GET', '/api/ai/status');
+    const claude = status.tools.find((tool) => tool.name === 'claude');
+    assert.equal(claude.version, '2.1.284 (Claude Code)');
+    assert.equal(claude.ready, false);
+    assert.match(claude.error, /Not logged in|not logged in|login/i);
+    assert.equal(status.available.includes('claude'), false);
+  } finally {
+    process.env.PATH = originalPath;
+    server.stop();
+  }
+});
+
+test('ai status force refresh bypasses the cached Claude readiness', async () => {
+  const userDataPath = tempUserDataPath();
+  const binDir = tempUserDataPath();
+  const statePath = path.join(binDir, 'logged-in.txt');
+  const claudePath = path.join(binDir, process.platform === 'win32' ? 'claude.cmd' : 'claude');
+  fs.writeFileSync(statePath, 'true', 'utf8');
+  fs.writeFileSync(path.join(binDir, 'fake-claude-cache.js'), `
+const fs = require('fs');
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  process.stdout.write('2.1.284 (Claude Code)\\n');
+  process.exit(0);
+}
+if (args[0] === 'auth' && args[1] === 'status') {
+  const loggedIn = fs.readFileSync(${JSON.stringify(statePath)}, 'utf8').trim() === 'true';
+  process.stdout.write(JSON.stringify(loggedIn ? { loggedIn: true } : { loggedIn: false, error: 'Not logged in · Please run /login' }));
+  process.exit(0);
+}
+process.exit(1);
+`, 'utf8');
+  if (process.platform === 'win32') {
+    fs.writeFileSync(claudePath, '@echo off\r\nnode "%~dp0\\fake-claude-cache.js" %*\r\n', 'utf8');
+  } else {
+    fs.writeFileSync(claudePath, '#!/bin/sh\nexec node "$(dirname "$0")/fake-claude-cache.js" "$@"\n', 'utf8');
+    fs.chmodSync(claudePath, 0o755);
+  }
+
+  const originalPath = process.env.PATH || '';
+  process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const ready = await requestJson(server.url, 'GET', '/api/ai/status?force=1');
+    assert.equal(ready.tools.find((tool) => tool.name === 'claude').ready, true);
+
+    fs.writeFileSync(statePath, 'false', 'utf8');
+    const cached = await requestJson(server.url, 'GET', '/api/ai/status');
+    assert.equal(cached.tools.find((tool) => tool.name === 'claude').ready, true, 'plain status can still use the warm cache');
+
+    const refreshed = await requestJson(server.url, 'GET', '/api/ai/status?force=1');
+    assert.equal(refreshed.tools.find((tool) => tool.name === 'claude').ready, false);
+    assert.match(refreshed.tools.find((tool) => tool.name === 'claude').error, /login/i);
+  } finally {
+    process.env.PATH = originalPath;
+    server.stop();
+  }
+});
+
+test('Ollama status, model pull, local chat, and model deletion use the configured local endpoint', async () => {
+  const userDataPath = tempUserDataPath();
+  let chatRequest = null;
+  let deletedName = '';
+  const ollama = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/api/tags') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ models: [{ name: 'qwen2.5:7b', size: 5_000_000_000 }] }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/api/version') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ version: '0.6.0' }));
+      return;
+    }
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const payload = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      if (req.method === 'POST' && req.url === '/api/pull') {
+        assert.equal(payload.name, 'qwen2.5:7b');
+        res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        res.end('{"status":"pulling manifest"}\n{"status":"success","completed":100,"total":100}\n');
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/chat') {
+        chatRequest = payload;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          message: {
+            role: 'assistant',
+            content: JSON.stringify({ answer: 'Local response', commands: [], codeRefs: [], notes: 'offline' }),
+          },
+          done: true,
+        }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/delete') {
+        deletedName = payload.name;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await listen(ollama, 0);
+  const address = ollama.address();
+  const ollamaUrl = `http://127.0.0.1:${address.port}`;
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    await requestJson(server.url, 'POST', '/api/profile', {
+      settings: {
+        localModelBaseUrl: ollamaUrl,
+        localModelName: 'qwen2.5:7b',
+        useOllamaByDefault: true,
+      },
+    });
+
+    const localStatus = await requestJson(server.url, 'GET', '/api/ai/local/status');
+    assert.equal(localStatus.connected, true);
+    assert.equal(localStatus.version, '0.6.0');
+    assert.equal(localStatus.models[0].name, 'qwen2.5:7b');
+
+    const providers = await requestJson(server.url, 'GET', '/api/ai/status');
+    assert.equal(providers.default, 'ollama');
+    assert.equal(providers.tools.find((tool) => tool.name === 'ollama').ready, true);
+
+    const pull = await requestSse(server.url, '/api/ai/local/pull', { name: 'qwen2.5:7b' });
+    assert.ok(pull.events.some((event) => event.event === 'progress' && event.data.status === 'pulling manifest'));
+    assert.deepEqual(pull.events.at(-1), { event: 'done', data: { ok: true, name: 'qwen2.5:7b' } });
+
+    const ask = await requestSse(server.url, '/api/ai/ask', {
+      question: 'Explain this log',
+      tool: 'ollama',
+      includeHwinfo: false,
+      includeLog: false,
+    });
+    const result = ask.events.find((event) => event.event === 'result');
+    assert.equal(result.data.answer, 'Local response');
+    assert.equal(chatRequest.model, 'qwen2.5:7b');
+    assert.equal(chatRequest.format, 'json');
+    assert.match(chatRequest.messages[0].content, /Explain this log/);
+
+    const removed = await requestJson(server.url, 'DELETE', '/api/ai/local/models', { name: 'qwen2.5:7b' });
+    assert.equal(removed.ok, true);
+    assert.equal(deletedName, 'qwen2.5:7b');
+  } finally {
+    server.stop();
+    await new Promise((resolve) => ollama.close(resolve));
+  }
+});
+
 function requestSse(baseUrl, pathname, body) {
   return new Promise((resolve, reject) => {
     const data = body ? JSON.stringify(body) : '';
@@ -824,10 +1357,109 @@ test('capabilities report failure scan support', async () => {
     const capabilities = await requestJson(server.url, 'GET', '/api/capabilities');
     assert.equal(capabilities.analysis.supportsFailureScan, true);
     assert.equal(capabilities.serial.supportsScriptRun, true);
+    assert.equal(capabilities.iperf3.jsonReport, true);
   } finally {
     server.stop();
   }
 });
+
+test('iperf run invokes iperf3 with JSON output and returns a normalized report', async () => {
+  const userDataPath = tempUserDataPath();
+  const binDir = tempUserDataPath();
+  const argsLog = path.join(binDir, 'iperf3-args.json');
+  const iperfPath = path.join(binDir, 'iperf3');
+  const sample = sampleIperfJson();
+  fs.writeFileSync(iperfPath, `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  process.stdout.write('iperf 3.22\\n');
+  process.exit(0);
+}
+fs.writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args));
+process.stdout.write(JSON.stringify(${JSON.stringify(sample)}));
+`, 'utf8');
+  fs.chmodSync(iperfPath, 0o755);
+
+  const originalPath = process.env.PATH || '';
+  process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const status = await requestJson(server.url, 'GET', '/api/iperf/status');
+    assert.equal(status.available, true);
+    assert.equal(status.version, 'iperf 3.22');
+
+    const result = await requestJson(server.url, 'POST', '/api/iperf/run', {
+      host: '192.0.2.10',
+      port: 5202,
+      protocol: 'udp',
+      duration: 5,
+      interval: 1,
+      parallel: 2,
+      bitrate: '20M',
+      reverse: true,
+      title: 'lab-test',
+    });
+    const args = JSON.parse(fs.readFileSync(argsLog, 'utf8'));
+    assert.deepEqual(args, ['-c', '192.0.2.10', '-J', '-p', '5202', '-i', '1', '-t', '5', '-P', '2', '-b', '20M', '-u', '-R', '-T', 'lab-test']);
+    assert.equal(result.ok, true);
+    assert.equal(result.analysis.protocol, 'UDP');
+    assert.equal(result.analysis.primary.lostPercent, 2.5);
+    assert.match(result.report, /UDP packet loss is 2\.50%/);
+    assert.match(result.report, /Jitter: 1\.23 ms/);
+  } finally {
+    process.env.PATH = originalPath;
+    server.stop();
+  }
+});
+
+test('iperf report accepts pasted JSON and writes markdown when requested', async () => {
+  const userDataPath = tempUserDataPath();
+  const outputDir = tempUserDataPath();
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const result = await requestJson(server.url, 'POST', '/api/iperf/report', {
+      rawJson: JSON.stringify(sampleIperfJson()),
+      outputDir,
+      metadata: { title: 'Queued iperf capture' },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.analysis.primary.bitsPerSecond, 8000000);
+    assert.ok(result.saved.outputPath.startsWith(outputDir));
+    const report = fs.readFileSync(result.saved.outputPath, 'utf8');
+    assert.match(report, /^# Queued iperf capture/);
+    assert.match(report, /Packets: 1000, lost 25 \(2\.50%\)/);
+    assert.match(report, /Per-interval Throughput/);
+  } finally {
+    server.stop();
+  }
+});
+
+function sampleIperfJson() {
+  return {
+    start: {
+      version: 'iperf 3.22',
+      timestamp: { time: 'Wed, 30 Sep 2026 12:00:00 GMT' },
+      test_start: {
+        protocol: 'UDP',
+        remote_host: '192.0.2.10',
+        server_port: 5202,
+        duration: 5,
+        num_streams: 2,
+        reverse: 1,
+      },
+    },
+    intervals: [
+      { sum: { start: 0, end: 1, seconds: 1, bytes: 1000000, bits_per_second: 8000000, jitter_ms: 0.4, lost_packets: 2, packets: 200, lost_percent: 1 } },
+      { sum: { start: 1, end: 2, seconds: 1, bytes: 750000, bits_per_second: 6000000, jitter_ms: 1.23, lost_packets: 7, packets: 200, lost_percent: 3.5 } },
+    ],
+    end: {
+      sum: { seconds: 5, bytes: 5000000, bits_per_second: 8000000, jitter_ms: 1.23, lost_packets: 25, packets: 1000, lost_percent: 2.5 },
+    },
+  };
+}
 
 test('scan-log returns matched events for known failure patterns', async () => {
   const userDataPath = tempUserDataPath();
@@ -1088,6 +1720,177 @@ process.stdout.write(JSON.stringify({ path: '.', entries: [{ path: './data', isD
       process.env.PROBEX_CLI_PATH = originalCliPath;
     }
     server.stop();
+  }
+});
+
+test('sftp entry routes forward the verb, the recursive flag, and parsed paths', async () => {
+  const userDataPath = tempUserDataPath();
+  const scriptDir = tempUserDataPath();
+  const argsLog = path.join(scriptDir, 'args.log');
+  const cliPath = path.join(scriptDir, 'fake-probex');
+  // The entry routes read the CLI's `--json` payload back, so the fake answers
+  // per verb and the assertions below cover both the argv and the response.
+  fs.writeFileSync(cliPath, `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args) + '\\n');
+const verb = args[2];
+const payloads = {
+  mkdir: { ok: true, path: args[4], parents: args.includes('--parents') },
+  rename: { ok: true, fromPath: args[4], toPath: args[5] },
+  move: { ok: true, fromPath: args[4], toPath: args[5] },
+  copy: { ok: true, fromPath: args[4], toPath: args[5] },
+};
+process.stdout.write(JSON.stringify(payloads[verb] || { ok: true }));
+`, 'utf8');
+  fs.chmodSync(cliPath, 0o755);
+
+  const previousCliPath = process.env.PROBEX_CLI_PATH;
+  process.env.PROBEX_CLI_PATH = cliPath;
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const made = await requestJson(server.url, 'POST', '/api/sftp/mkdir', {
+      host: '127.0.0.1',
+      remotePath: '/srv/logs',
+    });
+    assert.equal(made.path, '/srv/logs');
+    // The desktop's "New Folder" always wants mkdir -p semantics.
+    assert.equal(made.parents, true);
+
+    const flat = await requestJson(server.url, 'POST', '/api/sftp/mkdir', {
+      host: '127.0.0.1',
+      remotePath: '/srv/logs',
+      parents: false,
+    });
+    assert.equal(flat.parents, false);
+
+    const renamed = await requestJson(server.url, 'POST', '/api/sftp/rename', {
+      host: '127.0.0.1',
+      remotePath: '/srv/a.log',
+      newPath: '/srv/b.log',
+    });
+    assert.deepEqual(
+      { fromPath: renamed.fromPath, toPath: renamed.toPath },
+      { fromPath: '/srv/a.log', toPath: '/srv/b.log' },
+    );
+
+    await requestJson(server.url, 'POST', '/api/sftp/move', {
+      host: '127.0.0.1',
+      remotePath: '/srv/logs',
+      newPath: '/mnt/logs',
+      recursive: true,
+    });
+
+    await requestJson(server.url, 'POST', '/api/sftp/copy', {
+      host: '127.0.0.1',
+      remotePath: '/srv/logs',
+      newPath: '/mnt/logs',
+      recursive: true,
+    });
+
+    await requestJson(server.url, 'POST', '/api/sftp/delete', {
+      host: '127.0.0.1',
+      remotePath: '/srv/logs',
+      recursive: true,
+    });
+
+    await requestJson(server.url, 'POST', '/api/sftp/upload', {
+      host: '127.0.0.1',
+      localPath: '/tmp/logs',
+      remotePath: '/srv/logs',
+      recursive: true,
+    });
+
+    await requestJson(server.url, 'POST', '/api/sftp/download', {
+      host: '127.0.0.1',
+      remotePath: '/srv/logs',
+      localPath: '/tmp/logs',
+      recursive: true,
+    });
+
+    const calls = readArgsLog(argsLog);
+    assert.deepEqual(calls.map((args) => args.slice(0, 3)), [
+      ['tool', 'sftp', 'mkdir'],
+      ['tool', 'sftp', 'mkdir'],
+      ['tool', 'sftp', 'rename'],
+      ['tool', 'sftp', 'move'],
+      ['tool', 'sftp', 'copy'],
+      ['tool', 'sftp', 'delete'],
+      ['tool', 'sftp', 'upload'],
+      ['tool', 'sftp', 'download'],
+    ]);
+    assert.ok(calls[0].includes('--parents'), 'the default mkdir keeps -p semantics');
+    assert.ok(!calls[1].includes('--parents'), 'parents: false must not create parents');
+    // A rename stays inside one directory, so it never carries the tree flag.
+    assert.ok(!calls[2].includes('--recursive'));
+    for (const call of calls.slice(3)) {
+      assert.ok(call.includes('--recursive'), `${call[2]} must pass --recursive`);
+    }
+    assert.ok(calls[3].includes('/mnt/logs'), 'destination must reach the CLI');
+
+    await assert.rejects(
+      requestJson(server.url, 'POST', '/api/sftp/mkdir', { host: '127.0.0.1' }),
+      /Missing required field: remotePath/,
+    );
+  } finally {
+    server.stop();
+    if (previousCliPath === undefined) {
+      delete process.env.PROBEX_CLI_PATH;
+    } else {
+      process.env.PROBEX_CLI_PATH = previousCliPath;
+    }
+  }
+});
+
+test('sftp stage downloads each dragged entry to its own local path', async () => {
+  const userDataPath = tempUserDataPath();
+  const scriptDir = tempUserDataPath();
+  const argsLog = path.join(scriptDir, 'args.log');
+  const cliPath = path.join(scriptDir, 'fake-probex');
+  fs.writeFileSync(cliPath, `#!/usr/bin/env node
+const fs = require('fs');
+fs.appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.stdout.write('Downloaded');
+`, 'utf8');
+  fs.chmodSync(cliPath, 0o755);
+
+  const previousCliPath = process.env.PROBEX_CLI_PATH;
+  process.env.PROBEX_CLI_PATH = cliPath;
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  let stageDir = '';
+  try {
+    const staged = await requestJson(server.url, 'POST', '/api/sftp/stage', {
+      host: '127.0.0.1',
+      items: [
+        { remotePath: '/srv/logs/diag.log', isDir: false },
+        { remotePath: '/srv/other/diag.log', isDir: false },
+        { remotePath: '/srv/logs/archive', isDir: true },
+      ],
+    });
+    stageDir = staged.stageDir;
+    assert.equal(staged.localPaths.length, 3);
+    // Same basename twice: a drag must not drop one of the two files.
+    assert.equal(path.basename(staged.localPaths[0]), 'diag.log');
+    assert.notEqual(staged.localPaths[0], staged.localPaths[1]);
+    assert.ok(staged.localPaths.every((value) => path.dirname(value) === stageDir));
+    assert.equal(path.basename(staged.localPaths[2]), 'archive');
+
+    const calls = readArgsLog(argsLog);
+    assert.equal(calls.length, 3);
+    assert.ok(calls[2].includes('--recursive'), 'a staged directory downloads as a tree');
+    assert.ok(!calls[0].includes('--recursive'), 'a staged file downloads on its own');
+  } finally {
+    server.stop();
+    if (stageDir) {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    }
+    if (previousCliPath === undefined) {
+      delete process.env.PROBEX_CLI_PATH;
+    } else {
+      process.env.PROBEX_CLI_PATH = previousCliPath;
+    }
   }
 });
 

@@ -39,6 +39,14 @@ const PROBE = `(async () => {
     return { checks: ['renderer booted'], fail: ['renderer never reached xtermReady'], metrics: {} };
   }
 
+  // The app boots onto the Home start view now, so the startup terminal sits
+  // hidden until something selects it — and a hidden terminal reports neither
+  // columns nor row heights. Move to it the way the rail does before measuring.
+  if (typeof setActiveTab === 'function' && state.activeTab !== 'terminal') {
+    setActiveTab('terminal');
+    await wait(250);
+  }
+
   const input = document.getElementById('setting-terminal-font-size');
   const minus = document.getElementById('terminal-font-minus');
   const plus = document.getElementById('terminal-font-plus');
@@ -222,6 +230,90 @@ const PROBE = `(async () => {
   check('a profile fontSize is restored to the terminal', size() === 18, String(size()));
   check('a restored fontSize is mirrored into the input', !!input && input.value === '18',
     input ? input.value : 'no input');
+
+  // The gutter can only line up with the terminal it numbers, and connecting to
+  // a port hands the panel to that port's own terminal -- every session gets one
+  // in the same host, and the terminal the panel booted with stays first in the
+  // DOM while a session's is on screen. So the check above ("the row height grew
+  // with the font", measured off the document's first .xterm-rows, which is that
+  // hidden element) passed while the gutter in a connected app kept the previous
+  // font's row height and drifted a full row every row down, in both directions.
+  // Measure the numbers against the rows they claim to number.
+  const session = createSessionTerminal('__align__', 'FAKE');
+  check('a session terminal was created for the alignment test', !!session);
+  if (session) {
+    activateSessionTerminal('__align__');
+    await wait(250);
+
+    // The gutter repaints from a rAF, and this window is never shown: the
+    // renderer stops being serviced, so no frame arrives to run it (measured --
+    // a rAF chain ticks once in 900ms here, against ~60/s shown). So the check
+    // drives the entry point the frame would, which keeps the measurement
+    // itself -- what the panel hands the gutter -- under test without depending
+    // on a display. That a font change *schedules* that repaint is fitAllTerminals'
+    // job and is visible in the source; what broke was the number it measured.
+    const repaint = () => { renderLiveLineNumbers(); };
+
+    const alignment = () => {
+      const active = activeTerminalForJump();
+      const rowsEl = active && active.element ? active.element.querySelector('.xterm-rows') : null;
+      const cells = document.getElementById('xterm-line-numbers').children;
+      const rows = rowsEl ? rowsEl.children : [];
+      let drift = 0;
+      const n = Math.min(cells.length, rows.length);
+      for (let i = 0; i < n; i += 1) {
+        const d = cells[i].getBoundingClientRect().top - rows[i].getBoundingClientRect().top;
+        if (Math.abs(d) > Math.abs(drift)) { drift = d; }
+      }
+      const height = (el) => (el ? Math.round(el.getBoundingClientRect().height * 100) / 100 : -1);
+      return {
+        numbers: cells.length,
+        rows: rows.length,
+        drift: Math.round(drift * 100) / 100,
+        rowH: height(rows[0]),
+        gutterH: height(cells[0]),
+      };
+    };
+
+    applyTerminalZoomAction('reset');
+    await wait(200);
+    repaint();
+    const base = alignment();
+    check('a session terminal is numbered row for row',
+      base.numbers === base.rows && base.rows > 0,
+      base.numbers + ' numbers for ' + base.rows + ' rows');
+
+    const steps = ['=', '=', '=', '-', '-', '-'];
+    const samples = [];
+    for (const key of steps) {
+      sendKey(key, ctrl);
+      await wait(150);
+      repaint();
+      samples.push(alignment());
+    }
+
+    samples.forEach((sample, index) => {
+      check('after Ctrl+' + steps[index] + ' the session numbers stay on their rows',
+        sample.numbers === sample.rows && sample.drift === 0
+          && Math.abs(sample.gutterH - sample.rowH) < 0.01,
+        'numbers ' + sample.numbers + '/' + sample.rows
+          + ', gutter ' + sample.gutterH + 'px vs row ' + sample.rowH + 'px'
+          + ', drift ' + sample.drift);
+    });
+
+    // Without this the six checks above would also pass on a gutter frozen at
+    // the size the test started from.
+    const heights = new Set(samples.map((sample) => sample.rowH));
+    check('the zoom moved the session rows under the numbers', heights.size >= 3,
+      Array.from(heights).join(' / '));
+
+    activateSessionTerminal('');
+    await wait(250);
+    if (session.slot && session.slot.parentNode) { session.slot.parentNode.removeChild(session.slot); }
+    terminalMap.delete('__align__');
+    applyTerminalZoomAction('reset');
+    await wait(200);
+  }
 
   // The key hook is xterm's public API, so a guard that quietly failed to find
   // it would make every check above pass while the terminal sent control bytes

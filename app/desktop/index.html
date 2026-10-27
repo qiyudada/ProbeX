@@ -13,6 +13,7 @@
       document.documentElement.classList.add('has-custom-titlebar');
     }
   </script>
+  <script src="./theme.js"></script>
   <link rel="stylesheet" href="./node_modules/@xterm/xterm/css/xterm.css">
   <link rel="stylesheet" href="./styles.css">
 </head>
@@ -30,13 +31,22 @@
            come from upstream at full bleed (2..22) and are scaled to match; the
            stroke is thickened to 1/0.9 so the scale does not also thin the line. -->
       <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <!-- The start view's rail button: a roof over the workspace's own frame,
+           so "home" reads as the shell rather than as a house pictogram. -->
+      <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10.5 9-7.5 9 7.5"/><path d="M5.5 9v12h13V9"/><path d="M10 21v-6h4v6"/></symbol>
       <symbol id="i-square" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/></symbol>
       <symbol id="i-restore" viewBox="0 0 24 24"><rect x="3" y="8" width="13" height="13" rx="2"/><path d="M8 8V5.5A2.5 2.5 0 0 1 10.5 3h8A2.5 2.5 0 0 1 21 5.5v8a2.5 2.5 0 0 1-2.5 2.5H16"/></symbol>
       <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
       <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
       <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
       <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
       <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></symbol>
+      <!-- The command box's glyph. A magnifier beside "Type a command…" reads
+           as the search field it opens; the terminal glyph is taken by the
+           Terminal mode in the rail. -->
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
       <symbol id="i-console" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 2.5 2.5L7 15"/><path d="M12.5 15H17"/></symbol>
       <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></symbol>
       <symbol id="i-folder" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></g></symbol>
@@ -76,21 +86,42 @@
       <symbol id="i-scan" viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2"/><path d="M16 4h2a2 2 0 0 1 2 2v2"/><path d="M20 16v2a2 2 0 0 1-2 2h-2"/><path d="M8 20H6a2 2 0 0 1-2-2v-2"/></symbol>
       <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5.2l3.4 1.9"/></symbol>
       <symbol id="i-radio" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.2 19.1 19.1"/></g></symbol>
+      <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1"/></symbol>
       <!-- The USB trident, for the device-tree mode. Drawn here rather than
            reusing i-link/i-activity because the rail is scanned by shape. -->
       <symbol id="i-usb" viewBox="0 0 24 24"><path d="M12 21V3"/><path d="m8 7 4-4 4 4"/><path d="M12 14H7.5A3.5 3.5 0 0 1 4 10.5V8"/><circle cx="4" cy="6" r="2"/><path d="M12 17h4.5A3.5 3.5 0 0 0 20 13.5V12"/><rect x="18" y="8" width="4" height="4"/></symbol>
     </svg>
   <div class="app-root" data-platform="linux">
     <nav class="system-menu" aria-label="Application menu">
-      <div class="menu-items">
-        <span>File</span>
-        <span>Edit</span>
-        <span>View</span>
-        <span>Terminal</span>
-        <span>Navigate</span>
-        <span>Help</span>
+      <!-- Real menus, not labels: each trigger opens the popup below, which the
+           renderer fills from buildAppMenuModel(). The bar draws its own menus
+           because the Linux window is frameless (see main.js); the native
+           Electron menu still exists for its accelerators, but it is never
+           visible here. -->
+      <div class="menu-items" id="app-menu-bar" role="menubar" aria-label="Main menu">
+        <!-- The app's own mark at the head of the row. The frameless window has
+             no OS title text and the drawn title was dropped for the command
+             palette, so this is what identifies the window. Decorative: the
+             triggers beside it carry the accessible names. -->
+        <img src="./assets/app-icon.png" alt="" aria-hidden="true" draggable="false" class="app-menu-mark">
+        <button type="button" class="app-menu-trigger" data-app-menu="file" role="menuitem" aria-haspopup="menu" aria-expanded="false">File</button>
+        <button type="button" class="app-menu-trigger" data-app-menu="edit" role="menuitem" aria-haspopup="menu" aria-expanded="false">Edit</button>
+        <button type="button" class="app-menu-trigger" data-app-menu="view" role="menuitem" aria-haspopup="menu" aria-expanded="false">View</button>
+        <button type="button" class="app-menu-trigger" data-app-menu="terminal" role="menuitem" aria-haspopup="menu" aria-expanded="false">Terminal</button>
+        <button type="button" class="app-menu-trigger" data-app-menu="navigate" role="menuitem" aria-haspopup="menu" aria-expanded="false">Navigate</button>
+        <button type="button" class="app-menu-trigger" data-app-menu="help" role="menuitem" aria-haspopup="menu" aria-expanded="false">Help</button>
       </div>
-      <strong>probeX</strong>
+      <!-- The command palette now lives where the window title used to. The
+           title bar is already on screen, so the entry costs no workspace
+           height, and the drawn title text was repeating both the window
+           manager's own title and the brand row it replaced. The button is
+           shaped like the field it opens; clicking it raises the palette with
+           the input focused. -->
+      <button type="button" id="open-command-palette" class="titlebar-command" title="Command Palette">
+        <svg class="icon"><use href="#i-search"/></svg>
+        <span class="titlebar-command-label">Type a command…</span>
+        <span class="titlebar-command-key" id="palette-key-hint"></span>
+      </button>
       <div class="window-dots">
         <button type="button" class="window-dot" data-window-action="minimize"
                 title="Minimize" aria-label="Minimize"><svg class="icon"><use href="#i-minus"/></svg></button>
@@ -99,31 +130,21 @@
         <button type="button" class="window-dot window-dot-close" data-window-action="close"
                 title="Close" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button>
       </div>
+      <!-- Out of the grid flow (position: absolute), so it does not create a
+           fourth column. One popup is shared: opening another menu re-renders
+           it under that trigger instead of leaving stale menus behind. -->
+      <div id="app-menu-popup" class="app-menu-popup hidden" role="menu" aria-label="Application menu"></div>
     </nav>
-
-    <header class="top-bar">
-      <div class="top-brand">
-        <div class="brand-mark">
-          <img src="./assets/app-icon.png" alt="probeX icon" class="brand-mark-img">
-        </div>
-        <div class="brand-title">probeX</div>
-      </div>
-      <div class="port-leds" id="port-leds" title="Serial port indicators"></div>
-      <div class="top-actions">
-        <button id="open-command-palette" class="toolbar-btn palette-bar-btn" title="Command Palette (Ctrl+P)"><svg class="icon"><use href="#i-terminal"/></svg></button>
-      </div>
-    </header>
 
     <div class="app-shell">
       <aside class="activity-rail" aria-label="Workspace navigation">
+        <button class="rail-btn" data-rail-action="home" title="Home"><svg class="icon"><use href="#i-home"/></svg></button>
         <button class="rail-btn" data-rail-action="sessions" title="Sessions"><svg class="icon"><use href="#i-list"/></svg></button>
         <button class="rail-btn is-active" data-rail-action="terminal" title="Terminal"><svg class="icon"><use href="#i-terminal"/></svg></button>
         <button class="rail-btn" data-rail-action="explorer" title="Explorer"><svg class="icon"><use href="#i-folder"/></svg></button>
-        <button class="rail-btn" data-rail-action="analysis" title="Analysis"><svg class="icon"><use href="#i-activity"/></svg></button>
-        <button class="rail-btn" data-rail-action="sms-pdu" title="SMS PDU"><svg class="icon"><use href="#i-message"/></svg></button>
-        <button class="rail-btn" data-rail-action="file-xfer" title="File Transfer"><svg class="icon"><use href="#i-arrow-up-down"/></svg></button>
+        <button class="rail-btn" data-rail-action="analysis" title="Analysis panel"><svg class="icon"><use href="#i-activity"/></svg></button>
         <button class="rail-btn" data-rail-action="editor" title="Editor"><svg class="icon"><use href="#i-pencil"/></svg></button>
-        <button class="rail-btn" data-rail-action="usb-tree" title="USB Device Tree"><svg class="icon"><use href="#i-usb"/></svg></button>
+        <button class="rail-btn" data-rail-action="tools" title="Tools" aria-controls="tools-drawer"><svg class="icon"><use href="#i-grid"/></svg></button>
         <button class="rail-btn" data-rail-action="settings" title="Settings"><svg class="icon"><use href="#i-settings"/></svg></button>
         <span class="rail-spacer"></span>
         <button id="collapse-sidebar-btn" class="rail-btn rail-collapse-btn" title="Collapse sidebar"><svg class="icon"><use href="#i-chevron-left"/></svg></button>
@@ -149,20 +170,10 @@
             </div>
             <div class="block-body">
               <input id="explorer-path" class="compact-input explorer-path-input" type="text" value="." placeholder="/home/saikia">
-              <details class="explorer-auth-fold">
-                <summary>Fallback SFTP Auth</summary>
-                <div class="explorer-auth-row">
-                  <input id="explorer-password" class="compact-input" type="password" placeholder="SFTP password">
-                  <input id="explorer-key-file" class="compact-input" type="text" placeholder="Key file">
-                </div>
-              </details>
-              <div id="explorer-tree" class="explorer-tree" aria-label="Remote file explorer">
+              <div id="explorer-tree" class="explorer-tree" aria-label="Remote file explorer" tabindex="0" role="tree">
                 <div class="explorer-empty">Use an active SSH session, then refresh.</div>
               </div>
-              <div class="explorer-actions">
-                <button id="explorer-upload" class="action-btn action-small" type="button">Upload</button>
-                <button id="explorer-download" class="action-btn action-small" type="button">Download</button>
-              </div>
+              <div id="explorer-status" class="explorer-status" aria-live="polite"></div>
             </div>
           </section>
 
@@ -219,8 +230,8 @@
           </div>
           <div class="block-body">
           <div class="log-monitor-add-row">
-            <input id="log-monitor-keyword-input" class="compact-input log-monitor-input" type="text" placeholder="Keyword(s), comma separated…">
-            <button id="log-monitor-add-btn" class="action-btn action-small log-monitor-add-btn" title="Add keyword">+ Add</button>
+            <input id="log-monitor-keyword-input" class="compact-input log-monitor-input" type="text" placeholder="String to monitor" aria-label="String to monitor">
+            <button id="log-monitor-add-btn" class="action-btn action-small log-monitor-add-btn" title="Add string with its own color">+ Add</button>
           </div>
           <div class="log-monitor-options-row">
             <label class="log-monitor-opt">
@@ -238,7 +249,7 @@
             </label>
           </div>
           <div id="log-monitor-keyword-list" class="log-monitor-keyword-list">
-            <div class="empty-note">No keywords. Add keywords above to start tracking.</div>
+            <div class="empty-note">Add strings to start tracking. Each string gets its own color.</div>
           </div>
           <div id="log-monitor-stats" class="log-monitor-stats hidden">
             <div class="log-monitor-stat-row">
@@ -268,6 +279,33 @@
           <input id="config-file-input" type="file" accept=".json,application/json" hidden>
           </div>
         </section>
+
+        <section id="sidebar-auto-reply" class="sidebar-block is-collapsed">
+          <div class="block-head">
+            <span class="section-label">Auto Reply</span>
+            <span class="block-head-actions">
+              <button class="icon-btn sidebar-collapse-btn" data-collapse-block="sidebar-auto-reply" title="Collapse section"><svg class="icon"><use href="#i-chevron-down"/></svg></button>
+            </span>
+          </div>
+          <div class="block-body">
+          <label class="auto-reply-master">
+            <input id="auto-reply-enabled" type="checkbox">
+            Enable globally
+          </label>
+          <div class="auto-reply-note">Applies to the active session and is remembered across sessions and restarts. Responses may contain passwords; untick to stop sending.</div>
+          <div id="auto-reply-sidebar-rules" class="auto-reply-rule-list">
+            <div class="empty-note">No rules. Configure prompt responses in Settings.</div>
+          </div>
+          <div class="auto-reply-stats-row">
+            <span id="auto-reply-status" class="auto-reply-status auto-reply-status-idle">Off</span>
+            <span class="auto-reply-sent"><span class="auto-reply-sent-label">Sent</span> <span id="auto-reply-sent-count" class="auto-reply-sent-value">0</span></span>
+          </div>
+          <div id="auto-reply-last" class="auto-reply-last hidden"></div>
+          <div class="auto-reply-actions-row">
+            <button id="auto-reply-manage" class="action-btn action-small action-neutral">Manage Rules in Settings</button>
+          </div>
+          </div>
+        </section>
       </aside>
 
       <aside class="session-drawer hidden" id="session-drawer" aria-label="Session browser">
@@ -285,6 +323,24 @@
           <div id="drawer-recent-list" class="session-list"></div>
         </div>
       </aside>
+      <!-- The Tools page: the sidebar's third occupant beside the block menu and
+           the session drawer, opened by the rail's Tools button. Each card
+           keeps data-rail-action, so it runs through the rail's own handler
+           and lights itself while its tool is the workspace mode. -->
+      <aside class="session-drawer tools-drawer hidden" id="tools-drawer" aria-label="Tools">
+        <div class="drawer-head">
+          <span class="section-label">Tools</span>
+          <span class="drawer-head-actions">
+            <button id="tools-drawer-close" class="icon-btn" title="Close tools panel"><svg class="icon"><use href="#i-x"/></svg></button>
+          </span>
+        </div>
+        <div class="drawer-body tools-list">
+          <button class="tool-card" data-rail-action="iperf"><svg class="icon"><use href="#i-radio"/></svg><span class="tool-card-text"><span class="tool-card-title">iPerf3</span><span class="tool-card-desc">Bandwidth tests and reports</span></span></button>
+          <button class="tool-card" data-rail-action="sms-pdu"><svg class="icon"><use href="#i-message"/></svg><span class="tool-card-text"><span class="tool-card-title">SMS PDU</span><span class="tool-card-desc">Encode / decode per 3GPP TS 23.040</span></span></button>
+          <button class="tool-card" data-rail-action="file-xfer"><svg class="icon"><use href="#i-arrow-up-down"/></svg><span class="tool-card-text"><span class="tool-card-title">File Transfer</span><span class="tool-card-desc">FTP / SFTP file operations</span></span></button>
+          <button class="tool-card" data-rail-action="usb-tree"><svg class="icon"><use href="#i-usb"/></svg><span class="tool-card-text"><span class="tool-card-title">USB Device Tree</span><span class="tool-card-desc">Topology, interfaces and serial roles</span></span></button>
+        </div>
+      </aside>
       </div><!-- /.sidebar-column -->
 
       <div class="sidebar-resize-handle" id="sidebar-resize-handle" title="Drag to resize sidebar"></div>
@@ -292,7 +348,7 @@
       <!-- data-active-tab starts on the mode the app opens in, so the matching
            .header-context-group is visible on first paint instead of waiting
            for setActiveTab to run at the end of boot. -->
-      <main class="workspace" data-active-tab="terminal">
+      <main class="workspace" data-active-tab="home">
         <header class="workspace-header">
           <!-- One box for the whole workspace, and the only one on this line:
                the active mode's name, then whatever that mode contributes.
@@ -305,6 +361,13 @@
                The ids are unchanged from when these lived in the panels' own
                head rows, so the renderer's lookups still resolve. -->
           <div class="header-context" id="header-context">
+            <!-- Home: the start view owns no header controls; the copy beside
+                 the name is the whole of what it contributes. -->
+            <div class="header-context-group" data-context="home">
+              <span class="header-mode-name">Home</span>
+              <span class="info-copy info-copy-sm">Quick navigation — pick a workspace or resume a session</span>
+            </div>
+
             <!-- Terminal: live session + the log actions that act on it. -->
             <div class="header-context-group" data-context="terminal">
               <span class="header-mode-name">Terminal</span>
@@ -323,11 +386,13 @@
               </span>
             </div>
 
-            <!-- The three modes that own no header controls: the name is the
-                 whole of what they contribute, and the box is what says which
-                 mode the workspace is on. -->
-            <div class="header-context-group" data-context="analysis">
-              <span class="header-mode-name">Analysis</span>
+            <!-- The modes that own no header controls: the name is the whole
+                 of what they contribute, and the box is what says which mode
+                 the workspace is on. Analysis has no group here: it is a
+                 bottom dock that shares the workspace with every mode. -->
+            <div class="header-context-group" data-context="iperf">
+              <span class="header-mode-name">iPerf3</span>
+              <span class="info-copy info-copy-sm" id="iperf-head-status">Not checked</span>
             </div>
 
             <div class="header-context-group" data-context="sms-pdu">
@@ -360,6 +425,11 @@
           </div>
 
           <div class="header-toolbar" id="header-toolbar">
+            <!-- Windows and macOS keep the native frame, so there is no drawn
+                 title bar to host the command box. This is the same trigger,
+                 icon-sized, for those builds; on Linux the title-bar box is
+                 already there and CSS keeps this button out of the row. -->
+            <button id="header-command-palette" class="icon-btn header-palette-btn" title="Command Palette"><svg class="icon"><use href="#i-search"/></svg></button>
             <span class="at-status-pill" id="at-status-pill" title="AT Panel Off">AT<span class="at-dot"></span></span>
 
             <button id="decode-toggle" class="icon-btn has-label" title="Toggle numeral decode (hover/select)"><svg class="icon"><use href="#i-swap"/></svg>Decode</button>
@@ -372,6 +442,7 @@
                 <button id="header-export-log" class="menu-item">Export Log</button>
                 <button id="header-export-ai-prompt" class="menu-item">Export AI Prompt</button>
                 <button id="header-focus-analysis" class="menu-item">Focus Analysis</button>
+                <button id="header-toggle-analysis" class="menu-item">Toggle Analysis Panel</button>
                 <button id="header-toggle-ai-panel" class="menu-item">Toggle AI Panel</button>
               </div>
             </div>
@@ -381,13 +452,127 @@
         </header>
 
         <section class="main-panel">
-          <section class="panel is-active" data-panel="terminal">
+          <!-- The quick-navigation start view. The app opens here instead of on
+               a bare terminal: the workspaces, the live ports and the recent
+               sessions are each one click away, and the view steps aside as
+               soon as a session connects or a mode is picked. It is a mode
+               like any other — a [data-panel] reached through setActiveTab —
+               so the rail, the Navigate menu and the palette all land on it
+               without a second mechanism. The lists are repainted from state
+               whenever they change (see renderHomeView), never polled. -->
+          <section class="panel is-active" data-panel="home">
+            <div class="home-stage">
+              <header class="home-brand">
+                <img src="./assets/app-icon.png" alt="" aria-hidden="true" draggable="false" class="home-mark">
+                <div class="home-brand-text">
+                  <div class="home-title-row">
+                    <span class="home-title">probeX</span>
+                    <span class="home-version" id="home-version">v—</span>
+                  </div>
+                  <div class="home-tagline">The serial debug console for module bring-up: terminal, log capture, failure-pattern scanning and AT helpers.</div>
+                </div>
+              </header>
+
+              <div class="home-cards">
+                <button type="button" class="home-card home-card-primary" id="home-new-session">
+                  <span class="home-card-icon"><svg class="icon"><use href="#i-plus"/></svg></span>
+                  <span class="home-card-title">New session</span>
+                  <span class="home-card-sub">Serial · SSH · Telnet · RDP</span>
+                </button>
+                <button type="button" class="home-card" id="home-assistant-card" title="Open the probeX Assistant panel">
+                  <span class="home-card-icon"><svg class="icon"><use href="#i-zap"/></svg></span>
+                  <span class="home-card-title">probeX Assistant</span>
+                  <span class="home-card-sub"><span class="home-status-dot" id="home-assistant-dot"></span><span id="home-assistant-status">Checking…</span></span>
+                </button>
+                <button type="button" class="home-card" id="home-ports-card" title="Rescan serial ports">
+                  <span class="home-card-icon"><svg class="icon"><use href="#i-usb"/></svg></span>
+                  <span class="home-card-title">Serial ports</span>
+                  <span class="home-card-sub"><span class="home-status-dot" id="home-ports-dot"></span><span id="home-ports-status">Scanning…</span></span>
+                </button>
+              </div>
+
+              <div class="home-columns">
+                <section class="home-panel">
+                  <div class="home-panel-head">
+                    <span class="home-panel-title">Quick navigation</span>
+                    <span class="home-panel-note">Every workspace, one click</span>
+                  </div>
+                  <div class="home-nav-list" id="home-nav-list">
+                    <button type="button" class="home-nav-row" data-home-nav="terminal">
+                      <svg class="icon"><use href="#i-console"/></svg>
+                      <span class="home-nav-label">Terminal</span>
+                      <span class="home-nav-tag">live console</span>
+                    </button>
+                    <button type="button" class="home-nav-row" data-home-nav="explorer">
+                      <svg class="icon"><use href="#i-folder"/></svg>
+                      <span class="home-nav-label">Explorer</span>
+                      <span class="home-nav-tag">remote SFTP tree</span>
+                    </button>
+                    <button type="button" class="home-nav-row" data-home-nav="analysis">
+                      <svg class="icon"><use href="#i-activity"/></svg>
+                      <span class="home-nav-label">Analysis</span>
+                      <span class="home-nav-tag">log scan dock</span>
+                    </button>
+                    <button type="button" class="home-nav-row" data-home-nav="iperf">
+                      <svg class="icon"><use href="#i-radio"/></svg>
+                      <span class="home-nav-label">iPerf3</span>
+                      <span class="home-nav-tag">throughput</span>
+                    </button>
+                    <button type="button" class="home-nav-row" data-home-nav="sms-pdu">
+                      <svg class="icon"><use href="#i-message"/></svg>
+                      <span class="home-nav-label">SMS PDU</span>
+                      <span class="home-nav-tag">3GPP TS 23.040</span>
+                    </button>
+                    <button type="button" class="home-nav-row" data-home-nav="file-xfer">
+                      <svg class="icon"><use href="#i-arrow-up-down"/></svg>
+                      <span class="home-nav-label">File Transfer</span>
+                      <span class="home-nav-tag">FTP / SFTP</span>
+                    </button>
+                    <button type="button" class="home-nav-row" data-home-nav="editor">
+                      <svg class="icon"><use href="#i-pencil"/></svg>
+                      <span class="home-nav-label">Editor</span>
+                      <span class="home-nav-tag">remote text</span>
+                    </button>
+                    <button type="button" class="home-nav-row" data-home-nav="usb-tree">
+                      <svg class="icon"><use href="#i-usb"/></svg>
+                      <span class="home-nav-label">USB Tree</span>
+                      <span class="home-nav-tag">topology</span>
+                    </button>
+                  </div>
+                </section>
+
+                <section class="home-panel">
+                  <div class="home-panel-head">
+                    <span class="home-panel-title">Sessions</span>
+                    <span class="home-panel-note" id="home-recent-note">Recent</span>
+                  </div>
+                  <!-- Repainted by renderHomeView from state.recentSessions;
+                       the markup here is only the first paint. -->
+                  <div class="home-nav-list" id="home-recent-list">
+                    <div class="home-empty">No recent sessions. Connect a device and it will be waiting here next time.</div>
+                  </div>
+                  <div class="home-panel-foot">
+                    <button type="button" class="home-link-btn" id="home-open-drawer">Browse sessions…</button>
+                  </div>
+                </section>
+              </div>
+
+              <footer class="home-footer">
+                <button type="button" class="home-link-btn" id="home-settings-link">Settings</button>
+                <button type="button" class="home-link-btn" id="home-about-link">About probeX</button>
+                <span class="home-footer-spacer"></span>
+                <button type="button" class="home-link-btn" id="home-shortcuts-link">Keyboard shortcuts</button>
+              </footer>
+            </div>
+          </section>
+
+          <section class="panel" data-panel="terminal">
             <div class="terminal-stage">
               <div class="terminal-live-panel">
                 <div class="terminal-live-body">
                   <pre id="xterm-line-numbers" class="xterm-line-numbers" aria-hidden="true"></pre>
-                  <div id="xterm-host" class="xterm-host">
-                    <div id="track-rail" class="track-rail hidden" aria-hidden="true"></div>
+                  <div id="xterm-host" class="xterm-host has-markers">
+                    <div id="track-rail" class="track-rail hidden" role="group" aria-label="Log Monitor markers" aria-hidden="true"></div>
                     <div id="line-jump-marker" class="line-jump-marker hidden" aria-hidden="true"></div>
                     <!-- Go to line: floated over the terminal's top-left corner,
                          anchored to the host so it needs no coordinate math. -->
@@ -397,6 +582,16 @@
                       <span id="line-jump-range" class="line-jump-range"></span>
                       <button id="line-jump-go" class="line-jump-btn is-primary" type="button">Jump</button>
                       <button id="line-jump-close" class="line-jump-btn" type="button" title="Close (Esc)"><svg class="icon"><use href="#i-x"/></svg></button>
+                    </div>
+                    <!-- Find in terminal: same anchoring trick as the go-to-line
+                         bar above -- it floats over the host, so it needs no
+                         coordinate math and cannot drift out of the panel. -->
+                    <div id="find-bar" class="find-bar hidden" role="dialog" aria-label="Find in terminal">
+                      <input id="find-input" class="find-input" type="text" autocomplete="off" spellcheck="false" placeholder="Find in terminal…" aria-label="Search text" />
+                      <span id="find-status" class="find-status" aria-live="polite">0/0</span>
+                      <button id="find-prev" class="find-btn" type="button" title="Previous match (Shift+Enter)"><svg class="icon"><use href="#i-chevron-up"/></svg></button>
+                      <button id="find-next" class="find-btn" type="button" title="Next match (Enter)"><svg class="icon"><use href="#i-chevron-down"/></svg></button>
+                      <button id="find-close" class="find-btn" type="button" title="Close (Esc)"><svg class="icon"><use href="#i-x"/></svg></button>
                     </div>
                   </div>
                   <div id="decode-popup" class="hidden">
@@ -467,18 +662,88 @@
             </div>
           </section>
 
-          <section class="panel" data-panel="analysis">
-            <div id="analysis-summary" class="summary-card"></div>
-            <div class="analysis-stack">
-              <div class="console-tabs">
-                <button class="console-tab is-active" data-console-tab="output">Output</button>
-                <button class="console-tab" data-console-tab="device">Device</button>
-                <button class="console-tab" data-console-tab="ai">AI Trace</button>
-                <button class="console-tab" data-console-tab="monitor">Monitor</button>
-                <button class="console-tab" data-console-tab="scan">Scan</button>
+          <section class="panel" data-panel="iperf">
+            <div class="iperf-stage">
+              <div class="iperf-grid">
+                <div class="iperf-card">
+                  <div class="file-xfer-card-head">
+                    <span class="section-label">Run iperf3</span>
+                    <span id="iperf-status" class="info-copy info-copy-sm">Checking…</span>
+                  </div>
+                  <div class="file-xfer-card-body">
+                    <div class="ns-config-row">
+                      <label class="ns-field ns-field-wide">
+                        <span class="ns-field-label">Server Host</span>
+                        <input id="iperf-host" class="compact-input" type="text" placeholder="192.168.1.10">
+                      </label>
+                      <label class="ns-field">
+                        <span class="ns-field-label">Port</span>
+                        <input id="iperf-port" class="compact-input" type="number" value="5201" min="1" max="65535">
+                      </label>
+                    </div>
+                    <div class="ns-config-row">
+                      <label class="ns-field">
+                        <span class="ns-field-label">Protocol</span>
+                        <select id="iperf-protocol" class="compact-select">
+                          <option value="tcp">TCP</option>
+                          <option value="udp">UDP</option>
+                          <option value="sctp">SCTP</option>
+                        </select>
+                      </label>
+                      <label class="ns-field">
+                        <span class="ns-field-label">Duration (s)</span>
+                        <input id="iperf-duration" class="compact-input" type="number" value="10" min="1" max="86400">
+                      </label>
+                      <label class="ns-field">
+                        <span class="ns-field-label">Interval (s)</span>
+                        <input id="iperf-interval" class="compact-input" type="number" value="1" min="0" step="0.5">
+                      </label>
+                    </div>
+                    <div class="ns-config-row">
+                      <label class="ns-field">
+                        <span class="ns-field-label">Parallel</span>
+                        <input id="iperf-parallel" class="compact-input" type="number" value="1" min="1" max="256">
+                      </label>
+                      <label class="ns-field">
+                        <span class="ns-field-label">UDP Bitrate</span>
+                        <input id="iperf-bitrate" class="compact-input" type="text" value="10M" placeholder="10M">
+                      </label>
+                      <label class="ns-field">
+                        <span class="ns-field-label">Omit (s)</span>
+                        <input id="iperf-omit" class="compact-input" type="number" value="0" min="0">
+                      </label>
+                    </div>
+                    <div class="iperf-options-row">
+                      <label class="toggle-label"><input id="iperf-reverse" type="checkbox"> Reverse</label>
+                      <label class="toggle-label"><input id="iperf-bidir" type="checkbox"> Bidirectional</label>
+                      <label class="toggle-label"><input id="iperf-zerocopy" type="checkbox"> Zero-copy</label>
+                    </div>
+                    <div class="iperf-actions-row">
+                      <button id="iperf-run-btn" class="action-btn action-primary">Run Test</button>
+                      <button id="iperf-status-btn" class="action-btn action-small action-neutral">Check iperf3</button>
+                      <button id="iperf-copy-report" class="action-btn action-small action-neutral" disabled>Copy Report</button>
+                      <button id="iperf-download-report" class="action-btn action-small action-neutral" disabled>Download Report</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="iperf-card">
+                  <div class="file-xfer-card-head">
+                    <span class="section-label">Paste JSON → Report</span>
+                    <span class="info-copy info-copy-sm">Uses iperf3 -J output</span>
+                  </div>
+                  <div class="file-xfer-card-body">
+                    <textarea id="iperf-json-input" class="script-input iperf-json-input" rows="10" placeholder="Paste iperf3 JSON output here…"></textarea>
+                    <div class="iperf-actions-row">
+                      <button id="iperf-parse-json" class="action-btn action-primary">Generate Report</button>
+                      <button id="iperf-clear" class="action-btn action-small action-neutral">Clear</button>
+                    </div>
+                  </div>
+                </div>
               </div>
-              <pre class="terminal-viewport terminal-secondary" id="analysis-console"></pre>
-              <div id="analysis-detail" class="analysis-detail hidden"></div>
+              <div class="iperf-results-grid">
+                <div class="summary-card iperf-summary" id="iperf-summary">Run a test or paste JSON to generate a bandwidth report.</div>
+                <pre id="iperf-report" class="iperf-report hidden"></pre>
+              </div>
             </div>
           </section>
 
@@ -764,9 +1029,107 @@
             </div>
           </section>
         </section>
+
+        <!-- The Analysis dock. A bottom panel in the VS Code sense rather than
+             a mode: it shares the column with whatever panel is on screen, so
+             the log keeps scrolling behind it while you read the scan that
+             flagged it. The dock and the handle above it are two grid rows of
+             .workspace; both are hidden while it is closed, so the workspace
+             is exactly what it was before this existed. `data-analysis-dock`
+             marks it for CSS and the probe scripts; it deliberately is NOT a
+             [data-panel], because .panel:not(.is-active) would hide it in
+             every mode. -->
+        <div id="analysis-dock-resize" class="analysis-dock-resize" role="separator"
+             aria-orientation="horizontal" aria-label="Resize analysis panel"
+             aria-controls="analysis-dock" aria-valuemin="140" aria-valuemax="900" aria-valuenow="280"
+             title="Drag to resize · drag down to close · double-click to maximize" hidden></div>
+        <div id="analysis-dock" class="analysis-dock" data-analysis-dock="analysis" hidden>
+          <div class="analysis-dock-head">
+            <!-- A real tab pattern: one tab in the tab order (roving tabindex),
+                 Arrow/Home/End move between them, aria-selected names the view
+                 the panel below is showing. setConsoleTab is the single writer
+                 of all three, so the roles cannot describe a state the panel is
+                 not in. -->
+            <div class="console-tabs" role="tablist" aria-label="Analysis views">
+              <button id="console-tab-problems" class="console-tab" data-console-tab="problems" role="tab" aria-selected="false" aria-controls="analysis-dock-body" tabindex="-1">Problems<span id="analysis-badge-problems" class="console-tab-badge hidden">0</span></button>
+              <button id="console-tab-markers" class="console-tab" data-console-tab="markers" role="tab" aria-selected="false" aria-controls="analysis-dock-body" tabindex="-1">Markers<span id="analysis-badge-markers" class="console-tab-badge hidden">0</span></button>
+              <button id="console-tab-filter" class="console-tab" data-console-tab="filter" role="tab" aria-selected="false" aria-controls="analysis-dock-body" tabindex="-1">Filter</button>
+              <button id="console-tab-output" class="console-tab is-active" data-console-tab="output" role="tab" aria-selected="true" aria-controls="analysis-dock-body" tabindex="0">Events</button>
+              <button id="console-tab-ai" class="console-tab" data-console-tab="ai" role="tab" aria-selected="false" aria-controls="analysis-dock-body" tabindex="-1">AI Trace</button>
+            </div>
+            <!-- Compact workspace status beside the view tabs. -->
+            <div id="analysis-summary" class="summary-card analysis-dock-summary"></div>
+            <div class="analysis-dock-actions">
+              <button id="analysis-dock-maximize" class="icon-btn" title="Maximize panel"><svg class="icon"><use href="#i-square"/></svg></button>
+              <button id="analysis-dock-close" class="icon-btn" title="Close panel"><svg class="icon"><use href="#i-x"/></svg></button>
+            </div>
+          </div>
+          <!-- One panel for five views: the text console, the rendered detail
+               view (Problems, Markers) and the filter view share the track and
+               swap via .hidden, so a tabpanel per tab would be three boxes where
+               there is one. labelledby moves with the selected tab instead. -->
+          <div id="analysis-dock-body" class="analysis-dock-body" role="tabpanel" aria-labelledby="console-tab-output">
+            <pre class="terminal-viewport" id="analysis-console" tabindex="0"></pre>
+            <div id="analysis-detail" class="analysis-detail hidden"></div>
+            <div id="events-toolbar" class="analysis-filter-bar hidden" role="group" aria-label="Application events">
+              <input id="events-search" class="analysis-filter-input" type="search" placeholder="Search events..."
+                     aria-label="Search events" autocomplete="off" spellcheck="false">
+              <select id="events-level" class="analysis-filter-chip" aria-label="Event level">
+                <option value="">All levels</option>
+                <option value="INFO">Info</option>
+                <option value="WARN">Warning</option>
+                <option value="ERROR">Error</option>
+              </select>
+              <select id="events-session" class="analysis-filter-chip" aria-label="Event session">
+                <option value="all">All sessions</option>
+                <option value="current">Current session</option>
+              </select>
+              <button id="events-follow" class="analysis-filter-chip" type="button" aria-pressed="true" title="Follow newest events">Following</button>
+              <button id="events-copy" class="analysis-filter-chip" type="button">Copy</button>
+              <button id="events-export" class="analysis-filter-chip" type="button">Export</button>
+              <button id="events-clear" class="analysis-filter-chip" type="button">Clear</button>
+              <span id="events-count" class="analysis-filter-count" role="status">0 events</span>
+            </div>
+            <div id="analysis-search-bar" class="analysis-filter-bar hidden" role="group" aria-label="Search analysis">
+              <input id="analysis-search-input" class="analysis-filter-input" type="search"
+                     placeholder="Search name or log text..." aria-label="Search problems and markers"
+                     autocomplete="off" spellcheck="false">
+              <select id="analysis-problem-source" class="analysis-filter-chip" aria-label="Problem source">
+                <option value="problems">Live terminal</option>
+                <option value="scan">Last scan</option>
+              </select>
+              <select id="analysis-severity" class="analysis-filter-chip" aria-label="Problem severity">
+                <option value="">All severities</option>
+                <option value="Critical">Critical</option>
+                <option value="High">High</option>
+                <option value="Medium">Medium</option>
+                <option value="Low">Low</option>
+              </select>
+            </div>
+            <!-- The filter bar is static markup, not part of the rendered
+                 detail view: re-rendering the list on every keystroke must not
+                 take the caret out of the input. The Filter view shows this bar
+                 and puts its results in #analysis-detail below. -->
+            <div id="analysis-filter-bar" class="analysis-filter-bar hidden" role="group" aria-label="Filter output">
+              <input id="analysis-filter-input" class="analysis-filter-input" type="text"
+                     placeholder='Filter output — word, ⊇exclude, "phrase"' aria-label="Filter output"
+                     autocomplete="off" spellcheck="false">
+              <button id="analysis-filter-case" class="analysis-filter-chip" type="button"
+                      aria-pressed="false" title="Match case">Aa</button>
+              <button id="analysis-filter-regex" class="analysis-filter-chip" type="button"
+                      aria-pressed="false" title="Regular expression">✱</button>
+              <button id="analysis-filter-enabled" class="analysis-filter-chip analysis-filter-power" type="button"
+                      aria-pressed="false" title="Turn the filter on or off"><span id="analysis-filter-state">Off</span></button>
+              <span id="analysis-filter-count" class="analysis-filter-count">0 matches · 0 lines</span>
+            </div>
+          </div>
+        </div>
       </main>
 
       <aside id="ai-assistant-panel" class="ai-assistant-panel is-collapsed">
+        <div id="ai-panel-resize-handle" class="ai-panel-resize-handle" role="separator"
+             aria-orientation="vertical" aria-label="Resize assistant panel" tabindex="0"
+             title="Drag to resize assistant panel (double-click to reset)"></div>
         <div class="ai-panel-head">
           <span class="section-label">probeX Assistant</span>
           <div class="ai-panel-head-actions">
@@ -775,6 +1138,9 @@
               <option value="codex">Codex</option>
               <option value="copilot">Copilot</option>
             </select>
+            <!-- Hands a scoped token to an agent running outside probeX. The
+                 modal is the only place that token is ever shown. -->
+            <button id="mcp-attach-open" class="icon-btn has-label" type="button" title="Attach an external MCP agent to the current session">MCP</button>
             <button id="toggle-console" class="icon-btn" title="Collapse/Expand AI panel"><svg class="icon"><use href="#i-chevron-right"/></svg></button>
           </div>
         </div>
@@ -815,9 +1181,11 @@
 
     <footer class="status-bar" aria-label="Runtime status">
       <span class="status-item" id="footer-runtime"><span class="status-dot"></span>probeX</span>
-      <span class="status-item" id="footer-session"><span class="status-dot"></span>No session</span>
+      <span class="status-item status-session state-idle" id="footer-session"><span class="status-dot"></span><span class="status-session-text">No session</span></span>
       <span class="status-spacer"></span>
-      <span class="status-item" id="footer-markers">Markers 0</span>
+      <button id="footer-markers" class="status-item status-markers-btn" type="button"
+              aria-controls="track-rail" aria-pressed="true"
+              title="Hide terminal markers (0 Log Monitor hits)">Markers 0</button>
       <span class="status-item" id="footer-mode">Text</span>
       <span class="status-item" id="footer-platform">Linux</span>
       <!-- Filled from window.probexDesktop.appVersion on boot; never hardcode. -->
@@ -833,210 +1201,619 @@
     </div>
 
     <div id="settings-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-label="Settings">
-      <div class="settings-window">
+      <div class="settings-window settings-window-wide">
+        <div class="settings-window-head settings-head-bar">
+          <div class="settings-head-brand">
+            <svg class="icon settings-head-mark"><use href="#i-settings"/></svg>
+            <span class="settings-window-title">Settings</span>
+          </div>
+          <div class="settings-head-tools">
+            <label class="settings-search">
+              <svg class="icon"><use href="#i-search"/></svg>
+              <input id="settings-search-input" type="search" placeholder="Search settings" spellcheck="false" aria-label="Search settings">
+            </label>
+            <span class="settings-esc-chip" aria-hidden="true">ESC</span>
+            <button id="settings-modal-close" class="icon-btn" title="Close Settings"><svg class="icon"><use href="#i-x"/></svg></button>
+          </div>
+        </div>
+        <div class="settings-shell">
+          <nav id="settings-nav" class="settings-nav" aria-label="Settings sections">
+            <div class="settings-nav-label">Settings sections</div>
+            <button class="settings-nav-item is-active" type="button" data-settings-section="terminal" aria-current="true"><svg class="icon"><use href="#i-terminal"/></svg><span>Terminal</span></button>
+            <button class="settings-nav-item" type="button" data-settings-section="appearance"><svg class="icon"><use href="#i-settings"/></svg><span>Appearance</span></button>
+            <button class="settings-nav-item" type="button" data-settings-section="connection"><svg class="icon"><use href="#i-link"/></svg><span>Connection</span></button>
+            <button class="settings-nav-item" type="button" data-settings-section="files"><svg class="icon"><use href="#i-folder"/></svg><span>Files &amp; Export</span></button>
+            <button class="settings-nav-item" type="button" data-settings-section="monitor"><svg class="icon"><use href="#i-activity"/></svg><span>Log Monitor</span></button>
+            <button class="settings-nav-item" type="button" data-settings-section="ai"><svg class="icon"><use href="#i-zap"/></svg><span>AI &amp; MCP</span></button>
+            <button class="settings-nav-item" type="button" data-settings-section="advanced"><svg class="icon"><use href="#i-settings"/></svg><span>Advanced</span></button>
+          </nav>
+          <div id="settings-content" class="settings-content">
+            <div id="settings-empty-note" class="empty-note settings-empty-note hidden"></div>
+
+            <section class="settings-section is-active" data-settings-section="terminal">
+              <div class="settings-group settings-card" data-settings-group="terminal-display">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-terminal-display">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Terminal Display</span>
+                  </button>
+                </div>
+                <div id="settings-group-terminal-display" class="settings-group-body">
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <label for="setting-terminal-markers-visible" class="settings-row-title">Show terminal markers</label>
+                      <div id="setting-terminal-markers-description" class="settings-row-desc">Show manual marks and Log Monitor hits in the terminal's right-side marker rail. On by default. Changes apply immediately and are remembered for next launch; the status bar's Markers button controls the same setting.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="setting-terminal-markers-visible" type="checkbox" checked aria-describedby="setting-terminal-markers-description">
+                    </div>
+                  </div>
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Font size (px)</div>
+                      <div class="settings-row-desc">Text size of the serial terminal, in pixels (8–32). Only the terminal text scales — the sidebar, composer and dialogs keep their size. <strong>Ctrl</strong> + <strong>+</strong> zooms in, <strong>Ctrl</strong> + <strong>−</strong> zooms out, <strong>Ctrl</strong> + <strong>0</strong> restores the default; every open terminal updates immediately.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <div class="settings-card-head-actions">
+                        <button id="terminal-font-minus" class="action-btn action-small" type="button" title="Zoom terminal text out">A−</button>
+                        <button id="terminal-font-plus" class="action-btn action-small" type="button" title="Zoom terminal text in">A+</button>
+                        <input id="setting-terminal-font-size" class="compact-input" type="number" value="12" min="8" max="32" step="1">
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-group settings-card" data-settings-group="auto-reply">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-auto-reply">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Auto Reply</span>
+                  </button>
+                </div>
+                <div id="settings-group-auto-reply" class="settings-group-body">
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <label for="setting-auto-reply-enabled" class="settings-row-title">Enable Auto Reply globally</label>
+                      <div id="setting-auto-reply-description" class="settings-row-desc">Automatically answer matching prompts on the active session. Changes apply immediately and are remembered across sessions and restarts; the sidebar controls the same switch. You can enable this before adding rules. Responses may contain passwords and will be sent automatically when enabled.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="setting-auto-reply-enabled" type="checkbox" aria-describedby="setting-auto-reply-description">
+                    </div>
+                  </div>
+                  <div class="settings-block auto-reply-editor">
+                    <div class="settings-row-title">Custom prompt responses</div>
+                    <div class="settings-row-desc">For example, match <code>login:</code> and send your username, then match <code>Password:</code> and send your password. Tick Press Enter to submit the text, or leave the response empty to press Enter only. Plain text matching ignores case by default. Rules and responses are saved in your local profile, including passwords.</div>
+                    <div id="setting-auto-reply-status" class="auto-reply-note" role="status"></div>
+                    <div id="auto-reply-rule-list" class="auto-reply-rule-list">
+                      <div class="empty-note">No rules. Add one below or load the defaults.</div>
+                    </div>
+                    <label class="auto-reply-field" for="auto-reply-pattern-input">
+                      <span>When output contains</span>
+                      <input id="auto-reply-pattern-input" class="compact-input auto-reply-input" type="text" placeholder="e.g. login:" autocomplete="off" spellcheck="false">
+                    </label>
+                    <label class="auto-reply-field" for="auto-reply-response-input">
+                      <span>Send text</span>
+                      <input id="auto-reply-response-input" class="compact-input auto-reply-input" type="text" placeholder="Your text, or empty for Enter only" autocomplete="off" spellcheck="false" aria-describedby="auto-reply-response-help">
+                    </label>
+                    <div id="auto-reply-response-help" class="settings-row-desc">Escapes: <code>\n</code> or <code>\r</code> = Enter, <code>\t</code> = Tab, <code>\\</code> = backslash.</div>
+                    <div class="auto-reply-options-row">
+                      <label class="auto-reply-opt"><input id="auto-reply-press-enter" type="checkbox" checked> Press Enter</label>
+                      <label class="auto-reply-opt" title="Treat the pattern as a regular expression"><input id="auto-reply-is-regex" type="checkbox"> Regex</label>
+                      <label class="auto-reply-opt" title="Match the pattern case-sensitively"><input id="auto-reply-case-sensitive" type="checkbox"> Case sensitive</label>
+                      <label class="auto-reply-opt">
+                        <span>Delay</span>
+                        <input id="auto-reply-delay-input" class="compact-input auto-reply-delay" type="number" value="0" min="0" max="60000" step="50">
+                        <span>ms</span>
+                      </label>
+                    </div>
+                    <div id="auto-reply-editor-error" class="auto-reply-editor-error hidden" role="alert"></div>
+                    <div class="auto-reply-actions-row">
+                      <button id="auto-reply-add-btn" class="action-btn action-small" type="button">+ Add Rule</button>
+                      <button id="auto-reply-cancel-edit" class="action-btn action-small action-neutral hidden" type="button">Cancel Edit</button>
+                      <button id="auto-reply-clear" class="action-btn action-small action-neutral" type="button">Clear All</button>
+                      <button id="auto-reply-defaults-btn" class="action-btn action-small action-neutral" type="button">Load Defaults</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-group settings-card" data-settings-group="terminal-buffer">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-terminal-buffer">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Terminal Buffer</span>
+                  </button>
+                </div>
+                <div id="settings-group-terminal-buffer" class="settings-group-body">
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div id="setting-scrollback-label" class="settings-row-title">Scrollback</div>
+                      <div id="setting-scrollback-description" class="settings-row-desc">About <span id="setting-scrollback-memory">70</span> MB per terminal (estimate; varies with terminal width and content). Applies to new and open terminals immediately. Export long logs to a file.</div>
+                    </div>
+                    <div class="settings-row-control settings-scrollback-control">
+                      <input id="setting-scrollback" type="range" value="10000" min="1000" max="200000" step="1" aria-labelledby="setting-scrollback-label" aria-describedby="setting-scrollback-description" aria-valuetext="10,000 lines">
+                      <output id="setting-scrollback-lines" for="setting-scrollback">10,000 lines</output>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div id="highlight-rules-card" class="settings-group settings-card is-collapsed">
+                <div class="settings-group-head-row">
+                  <button id="highlight-rules-head" class="settings-group-head" type="button" aria-expanded="false" aria-controls="highlight-rules-body">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Highlight Rules<span id="highlight-rules-count" class="settings-card-count">0</span></span>
+                  </button>
+                  <div class="settings-card-head-actions">
+                    <button id="highlight-add-rule" class="action-btn action-small" type="button">+ Add Rule</button>
+                    <button id="highlight-collapse-btn" class="icon-btn settings-collapse-btn" type="button" title="Expand section" aria-expanded="false" aria-controls="highlight-rules-body"><svg class="icon"><use href="#i-chevron-down"/></svg></button>
+                  </div>
+                </div>
+                <div id="highlight-rules-body" class="settings-group-body">
+                  <div class="settings-block">
+                    <div class="settings-row-desc">Define text patterns to color in the terminal. Rules are matched in order; first match wins.</div>
+                    <div id="highlight-rules-list" class="highlight-rules-list">
+                      <div class="empty-note">No custom highlight rules. Click "+ Add Rule" to create one.</div>
+                    </div>
+                    <div class="info-copy">Changes take effect immediately. Rules are saved with your profile.</div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="settings-section" data-settings-section="appearance">
+              <div class="settings-group settings-card" data-settings-group="appearance-theme">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-appearance-theme">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Color Theme</span>
+                  </button>
+                </div>
+                <div id="settings-group-appearance-theme" class="settings-group-body">
+                  <div class="settings-block">
+                    <div id="setting-theme-description" class="settings-row-desc">Choose a rainbow color for the entire workspace. Changes apply immediately and are saved with your profile. Warning, error and terminal ANSI colors stay unchanged.</div>
+                    <fieldset id="setting-theme-choices" class="theme-choices" aria-describedby="setting-theme-description">
+                      <legend class="settings-row-title">App theme</legend>
+                      <label class="theme-choice"><input type="radio" name="app-theme" value="default" checked><span class="theme-swatch" data-theme-color="default"></span><span>Default</span></label>
+                      <label class="theme-choice"><input type="radio" name="app-theme" value="red"><span class="theme-swatch" data-theme-color="red"></span><span>Red</span></label>
+                      <label class="theme-choice"><input type="radio" name="app-theme" value="orange"><span class="theme-swatch" data-theme-color="orange"></span><span>Orange</span></label>
+                      <label class="theme-choice"><input type="radio" name="app-theme" value="yellow"><span class="theme-swatch" data-theme-color="yellow"></span><span>Yellow</span></label>
+                      <label class="theme-choice"><input type="radio" name="app-theme" value="green"><span class="theme-swatch" data-theme-color="green"></span><span>Green</span></label>
+                      <label class="theme-choice"><input type="radio" name="app-theme" value="blue"><span class="theme-swatch" data-theme-color="blue"></span><span>Blue</span></label>
+                      <label class="theme-choice"><input type="radio" name="app-theme" value="indigo"><span class="theme-swatch" data-theme-color="indigo"></span><span>Indigo</span></label>
+                      <label class="theme-choice"><input type="radio" name="app-theme" value="violet"><span class="theme-swatch" data-theme-color="violet"></span><span>Violet</span></label>
+                    </fieldset>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="settings-section" data-settings-section="connection">
+              <div class="settings-group settings-card" data-settings-group="reconnect">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-reconnect">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Reconnect</span>
+                  </button>
+                </div>
+                <div id="settings-group-reconnect" class="settings-group-body">
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Auto reconnect on failure</div>
+                      <div class="settings-row-desc">Reconnect automatically when the serial connection drops unexpectedly.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="setting-auto-reconnect" type="checkbox" checked>
+                    </div>
+                  </div>
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Delay (ms)</div>
+                      <div class="settings-row-desc">Wait between reconnect attempts.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="setting-reconnect-delay" class="compact-input" type="number" value="2200" min="250" step="100">
+                    </div>
+                  </div>
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Max attempts</div>
+                      <div class="settings-row-desc">Give up after this many failed attempts in a row.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="setting-reconnect-attempts" class="compact-input" type="number" value="5" min="1" max="30">
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-group settings-card" data-settings-group="at-panel">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-at-panel">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">AT Panel</span>
+                  </button>
+                </div>
+                <div id="settings-group-at-panel" class="settings-group-body">
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Auto open AT panel for AT ports</div>
+                      <div class="settings-row-desc">Control automatic AT workflow behavior: open the composer whenever an AT port connects.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="setting-auto-open-at-panel" type="checkbox">
+                    </div>
+                  </div>
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Show AT panel now</div>
+                      <div class="settings-row-desc">Instantly show or hide the AT command composer at the bottom of terminal view.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="setting-at-panel-visible" type="checkbox">
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="settings-section" data-settings-section="files">
+              <div class="settings-group settings-card" data-settings-group="file-explorer">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-file-explorer">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">File Explorer</span>
+                  </button>
+                </div>
+                <div id="settings-group-file-explorer" class="settings-group-body">
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Drag-out cap (MB per file)</div>
+                      <div class="settings-row-desc">Size cap for the local copies the explorer keeps ready to drag out to the desktop. Copies are fetched when a selection is made, so a large value means large downloads for every click. Set 0 to switch drag-out off — Download still works. Inside the window, dragging a file onto a folder moves it, and <strong>Ctrl</strong> copies it.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="setting-explorer-drag-stage-mb" class="compact-input" type="number" value="16" min="0" max="512" step="4">
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-group settings-card" data-settings-group="export">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-export">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Export</span>
+                  </button>
+                </div>
+                <div id="settings-group-export" class="settings-group-body">
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Export path</div>
+                      <div class="settings-row-desc">Choose where logs are written when exporting from terminal and analysis views. Leave empty to use the default exports directory.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="export-dir-input" class="compact-input settings-wide-input" type="text" placeholder="Export path (optional)">
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-group settings-card" data-settings-group="editor">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-editor">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Editor Preferences</span>
+                  </button>
+                  <div class="settings-card-head-actions">
+                    <button id="editor-detect-btn" class="action-btn action-small" type="button">Detect Available Editors</button>
+                  </div>
+                </div>
+                <div id="settings-group-editor" class="settings-group-body">
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Default editor</div>
+                      <div class="settings-row-desc">Choose the external editor used to open files on this machine.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <select id="editor-default-select" class="compact-select">
+                        <option value="">Auto (first available)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Custom editor path</div>
+                      <div class="settings-row-desc">Overrides the selection above when set.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="editor-custom-path" class="compact-input settings-wide-input" type="text" placeholder="/usr/bin/vim" spellcheck="false">
+                    </div>
+                  </div>
+                  <div class="settings-block">
+                    <div class="editor-test-row">
+                      <button id="editor-test-btn" class="action-btn action-small" type="button">Test</button>
+                      <span id="editor-test-status" class="editor-test-status"></span>
+                    </div>
+                    <div id="editor-availability-list" class="editor-availability-list">
+                      <div class="empty-note">Click "Detect Available Editors" to scan this system.</div>
+                    </div>
+                    <div class="info-copy">Terminal editors open in a new terminal window; GUI editors run detached.</div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="settings-section" data-settings-section="monitor">
+              <div class="settings-group settings-card" data-settings-group="keyword-tracker">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-keyword-tracker">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Keyword Tracker</span>
+                  </button>
+                </div>
+                <div id="settings-group-keyword-tracker" class="settings-group-body">
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Window size (lines)</div>
+                      <div class="settings-row-desc">Default context window for the Log Monitor keyword tracker, in lines before and after each hit (1–500).</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="setting-track-window" class="compact-input" type="number" value="10" min="1" max="500" step="1">
+                    </div>
+                  </div>
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Report directory</div>
+                      <div class="settings-row-desc">Writes markdown reports straight to this directory instead of prompting. Supports <code>~</code>, absolute paths, or paths relative to the project root. Leave empty to always prompt.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="setting-track-report-dir" class="compact-input settings-wide-input" type="text" placeholder="~/probex-reports" spellcheck="false">
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="settings-section" data-settings-section="ai">
+              <div class="settings-group settings-card" data-settings-group="local-models">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-local-models">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Local Models · Ollama</span>
+                  </button>
+                </div>
+                <div id="settings-group-local-models" class="settings-group-body">
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Local endpoint</div>
+                      <div class="settings-row-desc">Connect a local Ollama runtime. Ollama and model files are installed separately from probeX.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="setting-local-model-endpoint" class="compact-input settings-wide-input" type="url" value="http://127.0.0.1:11434" spellcheck="false">
+                    </div>
+                  </div>
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Ollama status</div>
+                      <div class="settings-row-desc">Reachability of the endpoint above and the models it reports.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <span id="local-model-status" class="editor-test-status" aria-live="polite">Ollama status not checked.</span>
+                      <button id="local-model-refresh" class="action-btn action-small" type="button">Refresh</button>
+                    </div>
+                  </div>
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Downloaded model</div>
+                      <div class="settings-row-desc">Choose which model probeX Assistant uses.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <select id="setting-local-model-name" class="compact-select">
+                        <option value="">No local models detected</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Assistant default</div>
+                      <div class="settings-row-desc">Use the selected local model as the Assistant default.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="setting-local-model-default" type="checkbox">
+                    </div>
+                  </div>
+                  <div class="settings-block">
+                    <div class="local-model-pull-row">
+                      <input id="local-model-pull-name" class="compact-input" type="text" value="qwen2.5:7b" placeholder="e.g. qwen2.5:7b" spellcheck="false" aria-label="Model to download">
+                      <button id="local-model-pull" class="action-btn action-small" type="button">Download model</button>
+                      <button id="local-model-delete" class="action-btn action-small" type="button" disabled>Delete selected</button>
+                    </div>
+                    <progress id="local-model-progress" class="local-model-progress" max="100" value="0" hidden></progress>
+                    <div id="local-model-progress-label" class="info-copy" aria-live="polite">Model downloads can be several gigabytes. Downloads are started only when you request them.</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-group settings-card" data-settings-group="mcp-server">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-mcp-server">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">MCP Server</span>
+                  </button>
+                  <div class="settings-card-head-actions">
+                    <button id="mcp-copy-btn" class="action-btn action-small" type="button">Copy .mcp.json</button>
+                    <button id="mcp-write-btn" class="action-btn action-small" type="button">Write .mcp.json</button>
+                  </div>
+                </div>
+                <div id="settings-group-mcp-server" class="settings-group-body">
+                  <div class="settings-block">
+                    <div class="settings-row-desc">Expose this tool to AI assistants over the Model Context Protocol (stdio JSON-RPC). Tools: serial_list_ports, serial_send, ssh_exec, scan_log, skill_search.</div>
+                    <div id="mcp-command" class="info-copy mcp-command">Resolving MCP server…</div>
+                    <textarea id="mcp-snippet" class="script-input mcp-snippet" readonly spellcheck="false" aria-label="MCP config snippet"></textarea>
+                    <span id="mcp-status" class="editor-test-status"></span>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="settings-section" data-settings-section="advanced">
+              <div class="settings-group settings-card" data-settings-group="data-directory">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-data-directory">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Data Directory</span>
+                  </button>
+                  <div class="settings-card-head-actions">
+                    <button id="open-data-dir-btn" class="action-btn action-small" type="button">Open Data Directory</button>
+                    <button id="open-exports-dir-btn" class="action-btn action-small" type="button">Open Exports</button>
+                  </div>
+                </div>
+                <div id="settings-group-data-directory" class="settings-group-body">
+                  <div class="settings-block">
+                    <div class="settings-row-desc">Where profiles, exports, backups and recent sessions are stored.</div>
+                    <div id="data-dir-path" class="info-copy">—</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-group settings-card" data-settings-group="config-backup">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-config-backup">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Config Backup</span>
+                  </button>
+                  <div class="settings-card-head-actions">
+                    <button id="config-export-btn" class="action-btn action-small" type="button">Export Config</button>
+                    <button id="config-import-btn" class="action-btn action-small" type="button">Import Config</button>
+                  </div>
+                </div>
+                <div id="settings-group-config-backup" class="settings-group-body">
+                  <div class="settings-block">
+                    <div class="settings-row-desc">Export or import quick commands, highlight rules and serial defaults. A snapshot of the current config is saved before an import.</div>
+                    <span id="config-io-status" class="editor-test-status"></span>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Help → Keyboard Shortcuts. The list is built from the same APP_SHORTCUTS
+         table the key handler reads, so it cannot advertise a key the app does
+         not actually bind. -->
+    <div id="shortcuts-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts">
+      <div class="settings-window info-window">
         <div class="settings-window-head">
           <div>
-            <span class="section-label">Settings</span>
-            <div class="settings-window-title">Runtime Preferences</div>
+            <span class="section-label">Help</span>
+            <div class="settings-window-title">Keyboard Shortcuts</div>
           </div>
-          <button id="settings-modal-close" class="icon-btn" title="Close Settings"><svg class="icon"><use href="#i-x"/></svg></button>
+          <button id="shortcuts-modal-close" class="icon-btn" title="Close Keyboard Shortcuts"><svg class="icon"><use href="#i-x"/></svg></button>
         </div>
-        <div class="summary-card settings-page-card">
-          <div class="summary-row"><span class="summary-key">Scope</span><span class="summary-value">Desktop App</span></div>
-          <div id="settings-save-status" class="settings-save-status" aria-live="polite">Profile sync status: idle</div>
+        <div id="shortcuts-list" class="shortcut-list"></div>
+      </div>
+    </div>
+
+    <!-- Help → About probeX. No version string is written here: the renderer
+         fills it from window.probexDesktop.appVersion (see preload.js). -->
+    <div id="about-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-label="About probeX">
+      <div class="settings-window info-window about-window">
+        <div class="settings-window-head">
+          <div>
+            <span class="section-label">Help</span>
+            <div class="settings-window-title">About probeX</div>
+          </div>
+          <button id="about-modal-close" class="icon-btn" title="Close About"><svg class="icon"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="about-body">
+          <img src="./assets/app-icon.png" alt="" class="about-mark">
+          <div class="about-name">probeX</div>
+          <div class="about-version">Version <span id="about-version">—</span></div>
+          <p class="about-desc">Serial debug console for module bring-up: terminal, log capture, failure-pattern scanning and AT command helpers.</p>
+          <dl class="about-meta">
+            <div><dt>Platform</dt><dd id="about-platform">—</dd></div>
+            <div><dt>Electron</dt><dd id="about-electron">—</dd></div>
+            <div><dt>Chromium</dt><dd id="about-chromium">—</dd></div>
+          </dl>
+        </div>
+      </div>
+    </div>
+
+    <!-- External MCP agent attach. The scoped token is minted by the server,
+         written to a 0600 config, and shown here once. Read-only by default;
+         switching to write still leaves dangerous commands behind the same
+         approval card the in-app agent uses. -->
+    <div id="mcp-attach-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-label="Attach External MCP Agent">
+      <div class="settings-window mcp-attach-window">
+        <div class="settings-window-head">
+          <div>
+            <span class="section-label">probeX Assistant</span>
+            <div class="settings-window-title">Attach External MCP Agent</div>
+          </div>
+          <button id="mcp-attach-close" class="icon-btn" title="Close"><svg class="icon"><use href="#i-x"/></svg></button>
         </div>
         <div class="settings-page-stack">
-          <div class="settings-layout">
-            <section class="settings-card">
-              <h3 class="settings-card-title">Input Behavior</h3>
-              <p class="settings-card-desc">Control automatic AT workflow behavior.</p>
-              <div class="settings-card-body">
-                <label class="toggle-label"><input id="setting-auto-open-at-panel" type="checkbox"> Auto open AT panel for AT ports</label>
-              </div>
-            </section>
-
-            <section class="settings-card">
-              <h3 class="settings-card-title">AT Panel</h3>
-              <p class="settings-card-desc">Instantly show or hide the AT command composer at the bottom of terminal view.</p>
-              <div class="settings-card-body">
-                <label class="toggle-label"><input id="setting-at-panel-visible" type="checkbox"> Show AT panel now</label>
-              </div>
-            </section>
-
-            <section class="settings-card settings-card-wide">
-              <h3 class="settings-card-title">Reconnect</h3>
-              <p class="settings-card-desc">Auto-reconnect behavior when the serial connection drops unexpectedly.</p>
-              <div class="settings-card-body">
-                <label class="toggle-label"><input id="setting-auto-reconnect" type="checkbox" checked> Auto reconnect on failure</label>
+          <section class="settings-card">
+            <h3 class="settings-card-title">1 · Session and access</h3>
+            <p class="settings-card-desc">The agent gets its own scoped token for one live serial session — not the app's master token. Read-only can observe and read the log; read + write also sends commands, with dangerous ones still held for your approval. The token dies when you detach or close the session.</p>
+            <div class="settings-card-body">
+              <div id="mcp-attach-session" class="info-copy">No serial session connected.</div>
+              <div class="mcp-attach-form">
                 <label class="inline-input">
-                  <span>Delay (ms)</span>
-                  <input id="setting-reconnect-delay" class="compact-input" type="number" value="2200" min="250" step="100">
-                </label>
-                <label class="inline-input">
-                  <span>Max attempts</span>
-                  <input id="setting-reconnect-attempts" class="compact-input" type="number" value="5" min="1" max="30">
-                </label>
-              </div>
-            </section>
-
-            <section class="settings-card settings-card-wide">
-              <h3 class="settings-card-title">Export</h3>
-              <p class="settings-card-desc">Choose where logs are written when exporting from terminal and analysis views.</p>
-              <div class="settings-card-body">
-                <input id="export-dir-input" class="compact-input" type="text" placeholder="Export path (optional)">
-                <div class="info-copy">Leave empty to use the default exports directory.</div>
-              </div>
-            </section>
-
-            <section class="settings-card settings-card-wide">
-              <div class="settings-card-head-row">
-                <div>
-                  <h3 class="settings-card-title">Terminal Display</h3>
-                  <p class="settings-card-desc">Text size of the serial terminal, in pixels (8–32). Only the terminal text scales — the sidebar, composer and dialogs keep their size.</p>
-                </div>
-                <div class="settings-card-head-actions">
-                  <button id="terminal-font-minus" class="action-btn action-small" type="button" title="Zoom terminal text out">A−</button>
-                  <button id="terminal-font-plus" class="action-btn action-small" type="button" title="Zoom terminal text in">A+</button>
-                </div>
-              </div>
-              <div class="settings-card-body">
-                <label class="inline-input">
-                  <span>Font size (px)</span>
-                  <input id="setting-terminal-font-size" class="compact-input" type="number" value="12" min="8" max="32" step="1">
-                </label>
-                <div class="info-copy"><strong>Ctrl</strong> + <strong>+</strong> zooms in, <strong>Ctrl</strong> + <strong>−</strong> zooms out, <strong>Ctrl</strong> + <strong>0</strong> restores the default. Applies to every open terminal immediately.</div>
-              </div>
-            </section>
-
-            <section class="settings-card settings-card-wide">
-              <h3 class="settings-card-title">Terminal Buffer</h3>
-              <p class="settings-card-desc">History lines retained per terminal for long serial logs. Clamped to 1000–200000; values above ~100000 use a lot of memory, so prefer exporting a log file.</p>
-              <div class="settings-card-body">
-                <label class="inline-input">
-                  <span>Scrollback lines</span>
-                  <input id="setting-scrollback" class="compact-input" type="number" value="20000" min="1000" max="200000" step="1000">
-                </label>
-                <div class="info-copy">Applies to new terminals and the current one immediately.</div>
-              </div>
-            </section>
-
-            <section class="settings-card settings-card-wide">
-              <h3 class="settings-card-title">Keyword Tracker</h3>
-              <p class="settings-card-desc">Default context window for the Log Monitor keyword tracker, in lines before and after each hit (1–500). "Report dir" writes markdown reports straight to the directory below instead of prompting.</p>
-              <div class="settings-card-body">
-                <label class="inline-input">
-                  <span>Window size (lines)</span>
-                  <input id="setting-track-window" class="compact-input" type="number" value="10" min="1" max="500" step="1">
-                </label>
-                <label class="inline-input">
-                  <span>Report directory</span>
-                  <input id="setting-track-report-dir" class="compact-input" type="text" placeholder="~/probex-reports" spellcheck="false">
-                </label>
-                <div class="info-copy">Supports <code>~</code>, absolute paths, or paths relative to the project root. Leave empty to always prompt.</div>
-              </div>
-            </section>
-
-            <section class="settings-card settings-card-wide">
-              <div class="settings-card-head-row">
-                <div>
-                  <h3 class="settings-card-title">MCP Server</h3>
-                  <p class="settings-card-desc">Expose this tool to AI assistants over the Model Context Protocol (stdio JSON-RPC). Tools: serial_list_ports, serial_send, ssh_exec, scan_log, skill_search.</p>
-                </div>
-                <div class="settings-card-head-actions">
-                  <button id="mcp-copy-btn" class="action-btn action-small" type="button">Copy .mcp.json</button>
-                  <button id="mcp-write-btn" class="action-btn action-small" type="button">Write .mcp.json</button>
-                </div>
-              </div>
-              <div class="settings-card-body">
-                <div id="mcp-command" class="info-copy mcp-command">Resolving MCP server…</div>
-                <textarea id="mcp-snippet" class="script-input mcp-snippet" readonly spellcheck="false" aria-label="MCP config snippet"></textarea>
-                <span id="mcp-status" class="editor-test-status"></span>
-              </div>
-            </section>
-
-            <section class="settings-card settings-card-wide">
-              <div class="settings-card-head-row">
-                <div>
-                  <h3 class="settings-card-title">Data Directory</h3>
-                  <p class="settings-card-desc">Where profiles, exports, backups and recent sessions are stored.</p>
-                </div>
-                <div class="settings-card-head-actions">
-                  <button id="open-data-dir-btn" class="action-btn action-small" type="button">Open Data Directory</button>
-                  <button id="open-exports-dir-btn" class="action-btn action-small" type="button">Open Exports</button>
-                </div>
-              </div>
-              <div class="settings-card-body">
-                <div id="data-dir-path" class="info-copy">—</div>
-              </div>
-            </section>
-
-            <section class="settings-card settings-card-wide">
-              <div class="settings-card-head-row">
-                <div>
-                  <h3 class="settings-card-title">Config Backup</h3>
-                  <p class="settings-card-desc">Export or import quick commands, highlight rules and serial defaults. A snapshot of the current config is saved before an import.</p>
-                </div>
-                <div class="settings-card-head-actions">
-                  <button id="config-export-btn" class="action-btn action-small" type="button">Export Config</button>
-                  <button id="config-import-btn" class="action-btn action-small" type="button">Import Config</button>
-                </div>
-              </div>
-              <div class="settings-card-body">
-                <span id="config-io-status" class="editor-test-status"></span>
-              </div>
-            </section>
-
-            <section class="settings-card settings-card-wide">
-              <div class="settings-card-head-row">
-                <div>
-                  <h3 class="settings-card-title">Editor Preferences</h3>
-                  <p class="settings-card-desc">Choose the external editor used to open files on this machine.</p>
-                </div>
-                <button id="editor-detect-btn" class="action-btn action-small" type="button">Detect Available Editors</button>
-              </div>
-              <div class="settings-card-body">
-                <label class="inline-input">
-                  <span>Default editor</span>
-                  <select id="editor-default-select" class="compact-select">
-                    <option value="">Auto (first available)</option>
+                  <span>Access</span>
+                  <select id="mcp-attach-mode" class="compact-select">
+                    <option value="read">Read-only</option>
+                    <option value="write">Read + write</option>
                   </select>
                 </label>
                 <label class="inline-input">
-                  <span>Custom editor path</span>
-                  <input id="editor-custom-path" class="compact-input" type="text" placeholder="/usr/bin/vim" spellcheck="false">
+                  <span>Label</span>
+                  <input id="mcp-attach-label" class="compact-input" type="text" placeholder="Claude Code · desk" maxlength="80">
                 </label>
-                <div class="editor-test-row">
-                  <button id="editor-test-btn" class="action-btn action-small" type="button">Test</button>
-                  <span id="editor-test-status" class="editor-test-status"></span>
-                </div>
-                <div id="editor-availability-list" class="editor-availability-list">
-                  <div class="empty-note">Click "Detect Available Editors" to scan this system.</div>
-                </div>
-                <div class="info-copy" style="margin-top:8px">Terminal editors open in a new terminal window; GUI editors run detached.</div>
+                <label class="inline-input">
+                  <span>Valid for (minutes)</span>
+                  <input id="mcp-attach-ttl" class="compact-input" type="number" value="120" min="5" max="1440" step="5">
+                </label>
+                <button id="mcp-attach-create" class="action-btn action-small" type="button">Generate config</button>
               </div>
-            </section>
+              <span id="mcp-attach-status" class="editor-test-status"></span>
+            </div>
+          </section>
 
-            <section id="highlight-rules-card" class="settings-card settings-card-full is-collapsed">
-              <div class="settings-card-head-row">
-                <div class="settings-card-head-main">
-                  <h3 class="settings-card-title">
-                    <button id="highlight-rules-head" class="settings-card-title-btn" type="button" aria-expanded="false" aria-controls="highlight-rules-body">Highlight Rules<span id="highlight-rules-count" class="settings-card-count">0</span></button>
-                  </h3>
-                  <p class="settings-card-desc">Define text patterns to color in the terminal. Rules are matched in order; first match wins.</p>
-                </div>
-                <div class="settings-card-head-actions">
-                  <button id="highlight-add-rule" class="action-btn action-small" type="button">+ Add Rule</button>
-                  <button id="highlight-collapse-btn" class="icon-btn settings-collapse-btn" type="button" title="Expand section" aria-expanded="false" aria-controls="highlight-rules-body"><svg class="icon"><use href="#i-chevron-down"/></svg></button>
-                </div>
+          <section class="settings-card">
+            <div class="settings-card-head-row">
+              <div>
+                <h3 class="settings-card-title">2 · Run the agent</h3>
+                <p class="settings-card-desc">Run this in the external agent's shell. The token travels in the config's environment, never in the command line where <code>ps</code> would show it.</p>
               </div>
-              <div id="highlight-rules-body" class="settings-card-body">
-                <div id="highlight-rules-list" class="highlight-rules-list">
-                  <div class="empty-note">No custom highlight rules. Click "+ Add Rule" to create one.</div>
-                </div>
-                <div class="info-copy" style="margin-top:8px">Changes take effect immediately. Rules are saved with your profile.</div>
+              <div class="settings-card-head-actions">
+                <button id="mcp-attach-copy-command" class="action-btn action-small" type="button">Copy command</button>
+                <button id="mcp-attach-copy-json" class="action-btn action-small" type="button">Copy JSON</button>
               </div>
-            </section>
-          </div>
+            </div>
+            <div class="settings-card-body">
+              <textarea id="mcp-attach-command" class="script-input mcp-snippet" readonly spellcheck="false" aria-label="External agent command"></textarea>
+              <textarea id="mcp-attach-config" class="script-input mcp-snippet hidden" readonly spellcheck="false" aria-label="Generated MCP config JSON"></textarea>
+            </div>
+          </section>
+
+          <section class="settings-card">
+            <div class="settings-card-head-row">
+              <div>
+                <h3 class="settings-card-title">Active attachments</h3>
+                <p class="settings-card-desc">Detaching revokes the token immediately and deletes its config file.</p>
+              </div>
+              <div class="settings-card-head-actions">
+                <button id="mcp-attach-refresh" class="action-btn action-small" type="button">Refresh</button>
+              </div>
+            </div>
+            <div class="settings-card-body">
+              <div id="mcp-attach-list" class="mcp-attach-list"></div>
+            </div>
+          </section>
         </div>
       </div>
     </div>
@@ -1312,6 +2089,7 @@
 
     <!-- Terminal line numbers: right-click menu -->
     <div id="line-context-menu" class="line-context-menu hidden" role="menu"></div>
+    <div id="session-context-menu" class="file-context-menu hidden" role="menu"></div>
 
     <!-- Quick Commands: parameter fill modal -->
     <div id="qc-param-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-label="Fill Parameters">
@@ -1327,6 +2105,27 @@
         <div class="ns-footer">
           <button id="qc-param-cancel" class="toolbar-btn">Cancel</button>
           <button id="qc-param-send" class="action-btn action-primary">Send</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Explorer: single-line input modal (Electron has no window.prompt) -->
+    <div id="explorer-input-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-label="Explorer input">
+      <div class="settings-window" style="width:min(400px, calc(100vw - 32px))">
+        <div class="settings-window-head">
+          <div>
+            <span id="explorer-input-label" class="section-label">New Folder</span>
+            <div id="explorer-input-title" class="settings-window-title">Name</div>
+          </div>
+          <button id="explorer-input-close" class="icon-btn" title="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="explorer-input-body">
+          <input id="explorer-input-field" class="compact-input" type="text" spellcheck="false" autocomplete="off">
+          <div id="explorer-input-error" class="explorer-input-error"></div>
+        </div>
+        <div class="ns-footer">
+          <button id="explorer-input-cancel" class="toolbar-btn">Cancel</button>
+          <button id="explorer-input-confirm" class="action-btn action-primary">Create</button>
         </div>
       </div>
     </div>
@@ -1403,6 +2202,7 @@
   <script src="./node_modules/@xterm/xterm/lib/xterm.js"></script>
   <script src="./node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
   <script src="./tracker-model.js"></script>
+  <script src="./analysis-model.js"></script>
   <script src="./renderer.js"></script>
 </body>
 </html>

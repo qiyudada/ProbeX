@@ -5,6 +5,7 @@ const http = require('http');
 const os = require('os');
 const path = require('path');
 const { URL } = require('url');
+const { normalizeStrings } = require('./tracker-model.js');
 // Single source of truth for the app version — see scripts/bump-version.mjs.
 const APP_VERSION = require('./package.json').version;
 let nodePty = null;
@@ -19,9 +20,21 @@ const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const PROFILE_FILE = 'desktop-profile.json';
 const RECENT_SESSIONS_FILE = 'recent-sessions.json';
 const API_TOKEN_FILE = 'api-token';
+// External MCP attachments: a scoped token bound to one live session, handed to
+// an agent running outside probeX. Deliberately not the master API token -- an
+// external agent must never be able to reach another session, the profile, or
+// the port list.
+const MCP_ATTACHMENT_DIR = 'mcp';
+const MCP_ATTACHMENT_DEFAULT_TTL_MS = 2 * 60 * 60 * 1000;
+const MCP_ATTACHMENT_MIN_TTL_MS = 5 * 60 * 1000;
+const MCP_ATTACHMENT_MAX_TTL_MS = 24 * 60 * 60 * 1000;
+const MCP_ATTACHMENT_TAIL_DEFAULT_BYTES = 16 * 1024;
+const MCP_ATTACHMENT_TAIL_MAX_BYTES = 1024 * 1024;
+const MCP_ATTACHMENT_TAIL_MAX_LINES = 5000;
 const DEFAULT_SCRIPT_DELAY_MS = 200;
 const MAX_RECENT_SESSIONS = 20;
 const PORT_TREE_CACHE_TTL_MS = 30_000;
+const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
 // Matches the extension's bridge send: 1 KiB per chunk.
 const SERIAL_FILE_CHUNK_SIZE = 1024;
 const MIN_WEBVIEW_SCROLLBACK = 1000;
@@ -36,11 +49,25 @@ const HIGHLIGHT_STYLE_NAMES = ['danger', 'warning', 'success', 'info', 'accent',
 // that bundles users already exported keep importing -- the marker is the only part of
 // the format that changed.
 const CONFIG_BUNDLE_KINDS = ['probex-config', 'ai-serial-config'];
-const DEFAULT_WEBVIEW_SCROLLBACK = 20000;
+const DEFAULT_WEBVIEW_SCROLLBACK = 10000;
 const MAX_WEBVIEW_SCROLLBACK = 200000;
 const MIN_WEBVIEW_FONT_SIZE = 8;
 const MAX_WEBVIEW_FONT_SIZE = 32;
 const DEFAULT_WEBVIEW_FONT_SIZE = 12;
+// Per-file cap on the drag-out staging copies the explorer keeps; 0 disables
+// staging without disabling the Download action.
+const DEFAULT_EXPLORER_DRAG_STAGE_MB = 16;
+const MAX_EXPLORER_DRAG_STAGE_MB = 512;
+// The Analysis dock remembers whether it was open and how tall it was. The
+// renderer clamps again against the window, because 900px is taller than a
+// small laptop's workspace; this range only keeps a hand-edited profile sane.
+const DEFAULT_ANALYSIS_DOCK_HEIGHT = 280;
+const MIN_ANALYSIS_DOCK_HEIGHT = 140;
+const MAX_ANALYSIS_DOCK_HEIGHT = 900;
+// Auto Reply is a list of prompt/response pairs; the cap matches the renderer's
+// so a profile hand-edited past it does not grow the sidebar without bound.
+const AUTO_REPLY_MAX_RULES = 50;
+const AUTO_REPLY_MAX_DELAY_MS = 60000;
 
 // ── External editor integration ───────────────────────────────────────
 
@@ -79,78 +106,7 @@ const editorDetectionCache = {
   platform: process.platform,
 };
 
-const FAILURE_PATTERNS = [
-  {
-    patternId: 'kernel_panic',
-    name: 'Kernel Panic',
-    severity: 'Critical',
-    regex: /kernel panic|panic\s*:\s*|oops:/i,
-    hint: '保留 panic 前后日志、确认复现步骤，并提交完整串口日志。',
-  },
-  {
-    patternId: 'reboot_loop',
-    name: 'Reboot Loop',
-    severity: 'High',
-    regex: /rebooting|resetting system|watchdog/i,
-    hint: '检查供电、看门狗、启动阶段重复位置，并截取连续两次重启日志。',
-  },
-  {
-    patternId: 'out_of_memory',
-    name: 'Out Of Memory',
-    severity: 'High',
-    regex: /out of memory|oom-killer|allocation failed/i,
-    hint: '记录内存水位、进程列表和触发操作，必要时扩大问题时间窗。',
-  },
-  {
-    patternId: 'modem_crash',
-    name: 'MODEM Crash',
-    severity: 'Critical',
-    regex: /modem crash|cp crash|subsys.*restart/i,
-    hint: '保留 crash 前后日志，确认 SIM/网络状态和最近 AT/API 操作。',
-  },
-  {
-    patternId: 'registration_fail',
-    name: 'Network Registration Failure',
-    severity: 'Medium',
-    regex: /\+creg:\s*\d,\s*(0|2|3)|\+cgreg:\s*\d,\s*(0|2|3)/i,
-    hint: '检查 SIM、天线、信号强度、运营商和 APN 配置。',
-  },
-  {
-    patternId: 'at_timeout',
-    name: 'AT Timeout',
-    severity: 'Medium',
-    regex: /at.*timeout|command timeout|no response/i,
-    hint: '确认命令发送换行、端口是否正确、模块是否忙或处于异常状态。',
-  },
-  {
-    patternId: 'ssh_auth_failed',
-    name: 'SSH Authentication Failed',
-    severity: 'High',
-    regex: /authentication failed|permission denied \(publickey|password\)/i,
-    hint: '确认 SSH 用户名、密码/私钥、目标主机开放端口，以及主机指纹策略。',
-  },
-  {
-    patternId: 'telnet_login_failed',
-    name: 'Telnet Login Failed',
-    severity: 'High',
-    regex: /login incorrect|authentication failed|telnet.*timeout/i,
-    hint: '确认 Telnet 账号密码、提示符配置以及服务端是否启用 Telnet 登录。',
-  },
-  {
-    patternId: 'ftp_permission_denied',
-    name: 'FTP Permission Denied',
-    severity: 'Medium',
-    regex: /\b550\b|(?:ftp|sftp).*(?:permission denied|login incorrect)|(?:permission denied|login incorrect).*(?:ftp|sftp)/i,
-    hint: '确认 FTP/SFTP 账号目录权限、目标路径是否存在，以及服务端是否允许对应操作。',
-  },
-  {
-    patternId: 'rdp_connection_failed',
-    name: 'RDP Connection Failed',
-    severity: 'High',
-    regex: /rdp.*failed|nla.*failed|credssp|required|mstsc.*error/i,
-    hint: '确认 RDP 端口连通性、NLA/CredSSP 配置、账号权限以及本地客户端是否已安装。',
-  },
-];
+const { FAILURE_PATTERNS } = require('./analysis-model.js');
 
 // ── Recent sessions persistence (module level) ────────────────────────
 
@@ -271,6 +227,9 @@ function createAppServer(options = {}) {
   // rather than module-level so one server's pending prompt can never be
   // answered by another's UI.
   const agentApprovals = new Map();
+  // External agent attachments, keyed by attachId. Each holds a scoped token
+  // for exactly one session; the token is never the master API token.
+  const agentAttachments = new Map();
   // One entry per (repo, resources, enrich) combination so the fast and
   // enriched passes don't evict each other on every refresh.
   const portTreeCache = { entries: new Map(), inflight: new Map() };
@@ -302,6 +261,7 @@ function createAppServer(options = {}) {
         openPath,
         agents,
         agentApprovals,
+        agentAttachments,
         // Read at request time, not at boot: `activePort` may have moved to a
         // fallback port after the preferred one was taken.
         endpoint: `http://127.0.0.1:${activePort}`,
@@ -359,9 +319,20 @@ function createAppServer(options = {}) {
       agents.clear();
       for (const entry of agentApprovals.values()) {
         clearTimeout(entry.timer);
-        entry.deny();
+        entry.deny('server_stopped');
       }
       agentApprovals.clear();
+      // External attachments die with the app: their MCP configs carry tokens
+      // that must not outlive the server that honoured them.
+      for (const attachment of Array.from(agentAttachments.values())) {
+        removeAgentAttachment({
+          attachments: agentAttachments,
+          sockets,
+          approvals: agentApprovals,
+          attachId: attachment.attachId,
+          reason: 'server_stopped',
+        });
+      }
       for (const session of sessions.values()) {
         stopSession(session);
       }
@@ -425,8 +396,151 @@ function presentedToken(req) {
   return '';
 }
 
+// ── External agent attachments ────────────────────────────────────────
+//
+// An attachment is how an agent outside probeX -- Claude Code, Codex, anything
+// that speaks MCP -- drives a session the app already holds. It gets its own
+// token, bound to one session and one capability level, instead of the master
+// token the UI holds. Detaching is therefore a real revocation: the token stops
+// matching anything, without disturbing the human's own access.
+
+function newAttachmentId() {
+  return `atc_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function newAttachmentToken() {
+  return `atk_${crypto.randomBytes(32).toString('base64url')}`;
+}
+
+function publicAttachment(attachment) {
+  return {
+    attachId: attachment.attachId,
+    sessionId: attachment.sessionId,
+    mode: attachment.mode,
+    label: attachment.label,
+    createdAt: attachment.createdAt,
+    expiresAt: attachment.expiresAt,
+    lastUsedAt: attachment.lastUsedAt,
+    toolCalls: attachment.toolCalls,
+    configPath: attachment.configPath,
+    command: buildMcpAttachCommand(attachment.configPath),
+  };
+}
+
+function buildMcpAttachCommand(configPath) {
+  // The quoted path is the only variable part. --strict-mcp-config keeps the
+  // agent from silently picking up the project's own .mcp.json, and the tool
+  // allowlist makes an accidental tool name a refusal rather than a prompt the
+  // headless agent cannot answer.
+  return `claude --mcp-config "${configPath}" --strict-mcp-config --allowedTools "mcp__probex__*"`;
+}
+
+// The app's attachment vocabulary, in the words the approval path reports. A
+// denial caused by the attachment going away is not "a human refused", and the
+// agent reading the tool result has to be able to tell the two apart.
+const ATTACHMENT_APPROVAL_REASONS = {
+  expired: 'attachment_expired',
+  detached: 'attachment_detached',
+  server_stopped: 'server_stopped',
+  session_closed: 'attachment_detached',
+  config_missing: 'attachment_detached',
+};
+
+// Expired attachments are removed instead of merely ignored: the config file on
+// disk still contains a token, and a token that no longer authorizes anything
+// is clutter that looks like a live credential.
+function pruneExpiredAgentAttachments({ attachments, sockets, approvals, now = Date.now() }) {
+  for (const attachment of Array.from(attachments.values())) {
+    if (Date.parse(attachment.expiresAt) <= now) {
+      removeAgentAttachment({
+        attachments,
+        sockets,
+        approvals,
+        attachId: attachment.attachId,
+        reason: 'expired',
+      });
+    }
+  }
+}
+
+function findAgentAttachment(attachments, presented, approvals) {
+  if (typeof presented !== 'string' || !presented) {
+    return null;
+  }
+  // Expiry is checked before matching so a token that just aged out reads as
+  // "not authorized", never as "authorized but detached".
+  pruneExpiredAgentAttachments({ attachments, approvals });
+  for (const attachment of attachments.values()) {
+    if (tokenMatches(attachment.token, presented)) {
+      return attachment;
+    }
+  }
+  return null;
+}
+
+function attachmentAllowsRoute(attachment, method, pathname) {
+  if (method !== 'POST') {
+    return false;
+  }
+  const match = pathname.match(/^\/api\/serial\/([^/]+)\/(agent-exec|agent-capture|agent-session)$/);
+  if (!match) {
+    return false;
+  }
+  if (decodeURIComponent(match[1]) !== attachment.sessionId) {
+    return false;
+  }
+  // Read-only attachments can observe and ask what the session is; they cannot
+  // put bytes on the wire.
+  if (match[2] === 'agent-exec' && attachment.mode !== 'write') {
+    return false;
+  }
+  return true;
+}
+
+function touchAgentAttachment(attachment) {
+  attachment.lastUsedAt = new Date().toISOString();
+  attachment.toolCalls += 1;
+}
+
+function removeAgentAttachment({ attachments, sockets, approvals, attachId, reason = 'detached' }) {
+  const attachment = attachments.get(attachId);
+  if (!attachment) {
+    return false;
+  }
+  attachments.delete(attachId);
+  // An attachment's pending approval dies with it. The token that asked for it
+  // is no longer accepted, so the card can never be answered honestly again --
+  // and the MCP call waiting behind it must be released rather than left to its
+  // own timeout. `attachId` is the agent id the attachment used in `agent-exec`.
+  releaseAgentApprovals({
+    approvals,
+    sockets,
+    agentId: attachId,
+    sessionId: attachment.sessionId,
+    reason: ATTACHMENT_APPROVAL_REASONS[reason] || 'attachment_detached',
+  });
+  fs.promises.unlink(attachment.configPath).catch(() => {});
+  if (sockets) {
+    broadcast(sockets, {
+      type: 'agent.detached',
+      attachId,
+      sessionId: attachment.sessionId,
+      reason,
+    });
+  }
+  return true;
+}
+
+function detachSessionAttachments({ attachments, sockets, approvals, sessionId, reason = 'session_closed' }) {
+  for (const attachment of Array.from(attachments.values())) {
+    if (attachment.sessionId === sessionId) {
+      removeAgentAttachment({ attachments, sockets, approvals, attachId: attachment.attachId, reason });
+    }
+  }
+}
+
 async function routeRequest(state) {
-  const { req, res, repoRoot, userDataPath, resourcesPath, sessions, contexts, sockets, portTreeCache, usbTreeCache, apiToken, agents, agentApprovals, endpoint } = state;
+  const { req, res, repoRoot, userDataPath, resourcesPath, sessions, contexts, sockets, portTreeCache, usbTreeCache, apiToken, agents, agentApprovals, agentAttachments, endpoint } = state;
   const openPath = state.openPath || openPathWithOs;
   const url = new URL(req.url || '/', 'http://127.0.0.1');
   const method = req.method || 'GET';
@@ -437,7 +551,14 @@ async function routeRequest(state) {
     return;
   }
 
-  const authorized = tokenMatches(apiToken, presentedToken(req));
+  const presented = presentedToken(req);
+  const isMaster = tokenMatches(apiToken, presented);
+  // An attach token is checked only when the master token did not match. It is
+  // never accepted on its own for anything except the three session routes
+  // below -- in particular not for /api/sessions, the profile, or the
+  // WebSocket upgrade.
+  const attachment = isMaster ? null : findAgentAttachment(agentAttachments, presented, agentApprovals);
+  const authorized = isMaster || Boolean(attachment);
 
   if (method === 'GET' && url.pathname === '/api/health') {
     const cli = cliCommand(repoRoot, resourcesPath);
@@ -458,8 +579,10 @@ async function routeRequest(state) {
     // Anything describing *this machine* -- paths, counts, ports -- is withheld
     // until the caller proves it is allowed to ask, since a stray web page can
     // reach this and would otherwise learn the repo layout and data directory.
+    // An attach token is not the master token either: it gets the minimal
+    // payload too, so a leaked attachment cannot map the host.
     const { ok, appName, version } = full;
-    sendJson(res, 200, authorized ? full : { ok, appName, version });
+    sendJson(res, 200, isMaster ? full : { ok, appName, version });
     return;
   }
 
@@ -469,6 +592,18 @@ async function routeRequest(state) {
       'Missing or invalid x-probex-token. This API drives real hardware and is not open to local callers that cannot present the token.'
     ));
     return;
+  }
+
+  if (attachment) {
+    // Scope is checked before the route body runs, so an attach token cannot
+    // reach a route that happens to parse before its own auth check would.
+    if (!attachmentAllowsRoute(attachment, method, url.pathname)) {
+      sendJson(res, 403, errorPayload(
+        'ATTACH_SCOPE',
+        `Attachment ${attachment.attachId} is limited to ${attachment.mode === 'write' ? 'read/write' : 'read-only'} access on session ${attachment.sessionId}.`
+      ));
+      return;
+    }
   }
 
   if (method === 'GET' && url.pathname === '/api/capabilities') {
@@ -485,7 +620,42 @@ async function routeRequest(state) {
       rdp: { supported: true, externalClient: true },
       ftp: { supported: true },
       sftp: { supported: true },
+      iperf3: { supported: true, jsonReport: true, client: true, serverOneOff: true },
     });
+    return;
+  }
+
+  // ── iperf3 throughput testing / reporting ───────────────────────────
+  // iperf3's documented integration seam is `-J` JSON output. The app keeps the
+  // measurement engine external and focuses on safe argv construction, result
+  // normalization and report generation from that JSON.
+  if (method === 'GET' && url.pathname === '/api/iperf/status') {
+    sendJson(res, 200, iperfStatus());
+    return;
+  }
+
+  if (method === 'POST' && url.pathname === '/api/iperf/run') {
+    const body = await readJsonBody(req);
+    const result = await runIperf3(body);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (method === 'POST' && url.pathname === '/api/iperf/report') {
+    const body = await readJsonBody(req);
+    const payload = typeof body.rawJson === 'string' && body.rawJson.trim()
+      ? JSON.parse(body.rawJson)
+      : body.result;
+    if (!payload || typeof payload !== 'object') {
+      sendJson(res, 400, errorPayload('BAD_REQUEST', 'result or rawJson is required'));
+      return;
+    }
+    const analysis = analyzeIperfJson(payload);
+    const report = buildIperfReport({ analysis, raw: payload, metadata: body.metadata || {} });
+    const saved = body.outputPath || body.outputDir
+      ? writeIperfReport(report, body, userDataPath)
+      : null;
+    sendJson(res, 200, { ok: true, analysis, report, saved });
     return;
   }
 
@@ -573,6 +743,142 @@ async function routeRequest(state) {
     };
     fs.writeFileSync(target, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
     sendJson(res, 200, { ok: true, path: target, snippet: JSON.stringify(merged, null, 2) });
+    return;
+  }
+
+  // ── External MCP attach ─────────────────────────────────────────────
+  // Hands an outside agent a scoped token plus a ready-to-run MCP config for
+  // one live session. Master-token only: an attachment can never mint another
+  // attachment, so the scope cannot be widened by the agent itself.
+  if (method === 'GET' && url.pathname === '/api/mcp/attachments') {
+    pruneExpiredAgentAttachments({ attachments: agentAttachments, sockets, approvals: agentApprovals });
+    const attachments = Array.from(agentAttachments.values()).map((attachment) => {
+      const session = sessions.get(attachment.sessionId);
+      return {
+        ...publicAttachment(attachment),
+        sessionState: session ? session.state : 'missing',
+      };
+    });
+    sendJson(res, 200, { attachments });
+    return;
+  }
+
+  if (method === 'POST' && url.pathname === '/api/mcp/attach') {
+    const body = await readJsonBody(req);
+    const sessionId = String(body.sessionId || '');
+    const session = sessions.get(sessionId);
+    if (!session) {
+      throw new HttpError(404, 'SESSION_NOT_FOUND', `Session not found: ${sessionId}`);
+    }
+    if (session.type !== 'serial') {
+      throw new HttpError(400, 'ATTACH_UNSUPPORTED_SESSION', `External MCP attach currently supports serial sessions only (session is "${session.type}")`);
+    }
+    if (session.state !== 'connected') {
+      throw new HttpError(409, 'SESSION_NOT_CONNECTED', `Session ${sessionId} is not connected (state: ${session.state})`);
+    }
+    const mode = body.mode === 'write' ? 'write' : 'read';
+    const label = String(body.label || '').trim().slice(0, 80) || 'external agent';
+    const ttlMinutes = agentClampInt(
+      body.ttlMinutes,
+      MCP_ATTACHMENT_MIN_TTL_MS / 60000,
+      MCP_ATTACHMENT_MAX_TTL_MS / 60000,
+      MCP_ATTACHMENT_DEFAULT_TTL_MS / 60000,
+    );
+
+    pruneExpiredAgentAttachments({ attachments: agentAttachments, sockets, approvals: agentApprovals });
+
+    for (const agent of agents.values()) {
+      if (agent.sessionId === sessionId) {
+        throw new HttpError(409, 'SESSION_BUSY', `An internal agent task (${agent.agentId}) already holds this session; stop it before attaching an external agent`);
+      }
+    }
+    if (mode === 'write') {
+      for (const existing of agentAttachments.values()) {
+        if (existing.sessionId === sessionId && existing.mode === 'write') {
+          throw new HttpError(409, 'ATTACH_EXISTS', `Attachment ${existing.attachId} already has write access to this session; detach it first`);
+        }
+      }
+    }
+
+    const attachId = newAttachmentId();
+    const token = newAttachmentToken();
+    const { configPath, config } = writeRoutedMcpConfig({
+      repoRoot,
+      resourcesPath,
+      userDataPath,
+      fileStem: `attach_${attachId}`,
+      agentId: attachId,
+      session,
+      endpoint,
+      token,
+    });
+
+    const now = Date.now();
+    const attachment = {
+      attachId,
+      sessionId,
+      mode,
+      label,
+      token,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlMinutes * 60000).toISOString(),
+      lastUsedAt: null,
+      toolCalls: 0,
+      configPath,
+    };
+    agentAttachments.set(attachId, attachment);
+
+    broadcast(sockets, {
+      type: 'agent.attached',
+      attachId,
+      sessionId,
+      mode,
+      label,
+      expiresAt: attachment.expiresAt,
+    });
+    sendJson(res, 201, {
+      ok: true,
+      attachment: publicAttachment(attachment),
+      config,
+      configPath,
+      command: buildMcpAttachCommand(configPath),
+      // Shown once so the operator can paste it into the agent's config. It is
+      // already in the config file on disk; this saves a second read.
+      token,
+    });
+    return;
+  }
+
+  const attachConfigMatch = url.pathname.match(/^\/api\/mcp\/attach\/([^/]+)\/config$/);
+  if (method === 'GET' && attachConfigMatch) {
+    pruneExpiredAgentAttachments({ attachments: agentAttachments, sockets, approvals: agentApprovals });
+    const attachment = agentAttachments.get(attachConfigMatch[1]);
+    if (!attachment) {
+      throw new HttpError(404, 'ATTACH_NOT_FOUND', 'Unknown or expired attachment');
+    }
+    let config;
+    try {
+      config = JSON.parse(fs.readFileSync(attachment.configPath, 'utf8'));
+    } catch (error) {
+      removeAgentAttachment({ attachments: agentAttachments, sockets, approvals: agentApprovals, attachId: attachment.attachId, reason: 'config_missing' });
+      throw new HttpError(410, 'ATTACH_CONFIG_MISSING', `Attachment config is no longer readable (${error.message}); the attachment was detached`);
+    }
+    sendJson(res, 200, {
+      ok: true,
+      attachment: publicAttachment(attachment),
+      config,
+      command: buildMcpAttachCommand(attachment.configPath),
+    });
+    return;
+  }
+
+  const attachMatch = url.pathname.match(/^\/api\/mcp\/attach\/([^/]+)$/);
+  if (method === 'DELETE' && attachMatch) {
+    const attachId = attachMatch[1];
+    if (!removeAgentAttachment({ attachments: agentAttachments, sockets, approvals: agentApprovals, attachId })) {
+      throw new HttpError(404, 'ATTACH_NOT_FOUND', `Unknown attachment: ${attachId}`);
+    }
+    sendJson(res, 200, { ok: true });
     return;
   }
 
@@ -689,6 +995,13 @@ async function routeRequest(state) {
     }
     stopSession(session);
     sessions.delete(sessionId);
+    detachSessionAttachments({
+      attachments: agentAttachments,
+      sockets,
+      approvals: agentApprovals,
+      sessionId,
+      reason: 'session_deleted',
+    });
     // Also remove from recent sessions so it doesn't reappear in the recent list
     removeRecentSession(userDataPath, {
       type: session.type,
@@ -752,6 +1065,17 @@ async function routeRequest(state) {
   if (method === 'POST' && agentExecMatch) {
     const session = getSessionOrThrow(sessions, agentExecMatch[1]);
     const body = await readJsonBody(req);
+    if (attachment) {
+      // The attachment's own id is the only agent id it may write under. An
+      // attach token that names somebody else's task would otherwise be able
+      // to make its writes look like another agent's in the UI.
+      const claimed = String(body.agentId || '');
+      if (claimed && claimed !== attachment.attachId) {
+        throw new HttpError(403, 'ATTACH_AGENT_MISMATCH', `Attachment ${attachment.attachId} may only act as itself, not as ${claimed}`);
+      }
+      body.agentId = attachment.attachId;
+      touchAgentAttachment(attachment);
+    }
     const result = await agentExec({ session, body, sockets, approvals: agentApprovals });
     sendJson(res, 200, result);
     return;
@@ -761,8 +1085,26 @@ async function routeRequest(state) {
   if (method === 'POST' && agentCaptureMatch) {
     const session = getSessionOrThrow(sessions, agentCaptureMatch[1]);
     const body = await readJsonBody(req);
+    if (attachment) {
+      touchAgentAttachment(attachment);
+    }
     const result = await agentCapture({ session, body });
     sendJson(res, 200, result);
+    return;
+  }
+
+  // Session metadata plus a tail of what the device has already said. The MCP
+  // `session_info` / `serial_read` tools both come through here, so an attached
+  // agent can orient itself without opening the port and destroying the
+  // session's byte stream.
+  const agentSessionMatch = url.pathname.match(/^\/api\/serial\/([^/]+)\/agent-session$/);
+  if (method === 'POST' && agentSessionMatch) {
+    const session = getSessionOrThrow(sessions, agentSessionMatch[1]);
+    const body = await readJsonBody(req);
+    if (attachment) {
+      touchAgentAttachment(attachment);
+    }
+    sendJson(res, 200, agentSessionInfo(session, body));
     return;
   }
 
@@ -775,6 +1117,8 @@ async function routeRequest(state) {
       sessions,
       sockets,
       agents,
+      agentAttachments,
+      approvals: agentApprovals,
       endpoint,
       token: apiToken,
       body,
@@ -809,6 +1153,7 @@ async function routeRequest(state) {
   if (method === 'POST' && agentConfirmMatch) {
     const body = await readJsonBody(req);
     const requestId = String(body.requestId || '');
+    const pathAgentId = decodeURIComponent(agentConfirmMatch[1]);
     const entry = agentApprovals.get(requestId);
     if (!entry) {
       // Already answered, timed out, or never existed. Not an error the caller
@@ -816,12 +1161,31 @@ async function routeRequest(state) {
       sendJson(res, 200, { ok: false, reason: 'unknown_or_expired_request' });
       return;
     }
-    if (body.allow === true) {
-      entry.allow();
-    } else {
-      entry.deny();
+    // The approval belongs to one owner: a card answered under a different
+    // agent's URL must not write to the port. That comparison is the whole
+    // check. A pending entry cannot outlive its owner: every teardown -- an
+    // agent task exiting or failing to spawn, an attachment detaching or
+    // expiring, the server stopping -- settles and deletes the entry through
+    // `releaseAgentApprovals` in the same tick it drops the owner, so an entry
+    // that is still in the map is one its owner may still answer. Requiring
+    // the id to also be live in `agents` or `agentAttachments` would instead
+    // reject the direct API caller -- `agent-exec` with the master token and a
+    // caller-chosen agent id, which is never registered with either map -- and
+    // leave its request waiting out the full approval timeout before denying a
+    // prompt the human already answered.
+    if (entry.agentId !== pathAgentId) {
+      sendJson(res, 200, { ok: false, reason: 'agent_mismatch' });
+      return;
     }
-    sendJson(res, 200, { ok: true, allowed: body.allow === true });
+    // The answer is reported back rather than assumed: the verdict could have
+    // been settled by a teardown between the guard above and this call, and the
+    // card must not claim it decided something it did not.
+    const outcome = body.allow === true ? entry.allow() : entry.deny();
+    if (!outcome) {
+      sendJson(res, 200, { ok: false, reason: 'unknown_or_expired_request' });
+      return;
+    }
+    sendJson(res, 200, { ok: true, allowed: outcome.allowed, reason: outcome.reason });
     return;
   }
 
@@ -969,6 +1333,12 @@ async function routeRequest(state) {
     const session = getSessionOrThrow(sessions, disconnectMatch[1]);
     stopSession(session);
     sessions.delete(session.sessionId);
+    detachSessionAttachments({
+      attachments: agentAttachments,
+      sockets,
+      approvals: agentApprovals,
+      sessionId: session.sessionId,
+    });
     broadcast(sockets, { type: 'session.state', sessionId: session.sessionId, state: 'disconnected' });
     sendJson(res, 200, { ok: true });
     return;
@@ -1147,12 +1517,65 @@ async function routeRequest(state) {
 
   // ── AI Assistant ─────────────────────────────────────────────────────
   if (method === 'GET' && url.pathname === '/api/ai/status') {
-    sendJson(res, 200, getAiToolStatus());
+    const cliStatus = getAiToolStatus({ force: url.searchParams.get('force') === '1' });
+    const settings = readProfile(userDataPath).settings;
+    const localStatus = await getOllamaStatus(settings);
+    const selectedModelReady = localStatus.connected
+      && localStatus.models.some((model) => model.name === settings.localModelName);
+    const localTool = {
+      name: 'ollama',
+      version: localStatus.version || '',
+      ready: selectedModelReady,
+      error: selectedModelReady ? null : (localStatus.availabilityError || (localStatus.connected
+        ? 'Select or pull a local model in Settings.'
+        : 'Ollama is not available. Configure it in Settings.')),
+    };
+    const tools = [...cliStatus.tools, localTool];
+    const available = tools.filter((tool) => tool.ready).map((tool) => tool.name);
+    sendJson(res, 200, {
+      ...cliStatus,
+      tools,
+      available,
+      default: settings.useOllamaByDefault && selectedModelReady ? 'ollama' : cliStatus.default,
+    });
+    return;
+  }
+
+  if (method === 'GET' && url.pathname === '/api/ai/local/status') {
+    sendJson(res, 200, await getOllamaStatus(readProfile(userDataPath).settings));
+    return;
+  }
+
+  if (method === 'POST' && url.pathname === '/api/ai/local/pull') {
+    await handleOllamaPull(req, res, userDataPath);
+    return;
+  }
+
+  if (method === 'DELETE' && url.pathname === '/api/ai/local/models') {
+    let body;
+    try {
+      body = await readJsonBody(req);
+      const name = validateOllamaModelName(body.name);
+      const baseUrl = getOllamaBaseUrl(readProfile(userDataPath).settings);
+      const response = await fetch(`${baseUrl}/api/delete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name }),
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!response.ok) {
+        throw new Error(`Ollama returned ${response.status}: ${(await response.text()).slice(0, 1000)}`);
+      }
+      sendJson(res, 200, { ok: true, name });
+    } catch (error) {
+      const status = error instanceof HttpError ? error.status : 502;
+      sendJson(res, status, errorPayload(error.code || 'OLLAMA_DELETE_FAILED', error.message));
+    }
     return;
   }
 
   if (method === 'POST' && url.pathname === '/api/ai/ask') {
-    handleAiAsk(req, res, repoRoot, resourcesPath, userDataPath);
+    handleAiAsk(req, res, repoRoot, resourcesPath, userDataPath, sessions);
     return;
   }
 
@@ -1232,6 +1655,12 @@ async function routeRequest(state) {
     }
     stopSession(session);
     sessions.delete(session.sessionId);
+    detachSessionAttachments({
+      attachments: agentAttachments,
+      sockets,
+      approvals: agentApprovals,
+      sessionId: session.sessionId,
+    });
     broadcast(sockets, { type: 'session.state', sessionId: session.sessionId, state: 'disconnected' });
     sendJson(res, 200, { ok: true });
     return;
@@ -1266,6 +1695,12 @@ async function routeRequest(state) {
     if (session.type !== 'telnet') { sendJson(res, 400, errorPayload('BAD_REQUEST', 'Not a Telnet session')); return; }
     stopSession(session);
     sessions.delete(session.sessionId);
+    detachSessionAttachments({
+      attachments: agentAttachments,
+      sockets,
+      approvals: agentApprovals,
+      sessionId: session.sessionId,
+    });
     broadcast(sockets, { type: 'session.state', sessionId: session.sessionId, state: 'disconnected' });
     sendJson(res, 200, { ok: true });
     return;
@@ -1347,6 +1782,41 @@ async function routeRequest(state) {
   if (method === 'POST' && url.pathname === '/api/sftp/write') {
     const body = await readJsonBody(req);
     const result = await sftpWrite(repoRoot, resourcesPath, body, sessions);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (method === 'POST' && url.pathname === '/api/sftp/mkdir') {
+    const body = await readJsonBody(req);
+    const result = await sftpMkdir(repoRoot, resourcesPath, body, sessions);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (method === 'POST' && url.pathname === '/api/sftp/rename') {
+    const body = await readJsonBody(req);
+    const result = await sftpRename(repoRoot, resourcesPath, body, sessions);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (method === 'POST' && url.pathname === '/api/sftp/move') {
+    const body = await readJsonBody(req);
+    const result = await sftpMove(repoRoot, resourcesPath, body, sessions);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (method === 'POST' && url.pathname === '/api/sftp/copy') {
+    const body = await readJsonBody(req);
+    const result = await sftpCopy(repoRoot, resourcesPath, body, sessions);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (method === 'POST' && url.pathname === '/api/sftp/stage') {
+    const body = await readJsonBody(req);
+    const result = await sftpStage(repoRoot, resourcesPath, body, sessions);
     sendJson(res, 200, result);
     return;
   }
@@ -1940,33 +2410,391 @@ async function buildPrompt(repoRoot, resourcesPath, userDataPath, body) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// iperf3 — safe execution, JSON normalization and Markdown reporting
+// ═══════════════════════════════════════════════════════════════════════════
+
+function iperfStatus() {
+  const executable = findExecutable('iperf3');
+  if (!executable) {
+    return {
+      available: false,
+      executable: '',
+      version: '',
+      message: 'iperf3 executable was not found in PATH. Install iperf3 and retry.',
+    };
+  }
+  let version = '';
+  try {
+    version = cp.execFileSync(executable, ['--version'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).split(/\r?\n/)[0].trim();
+  } catch (error) {
+    version = error.message;
+  }
+  return { available: true, executable, version, message: '' };
+}
+
+function runIperf3(body) {
+  const executable = findExecutable('iperf3');
+  if (!executable) {
+    throw new HttpError(422, 'IPERF3_NOT_FOUND', 'iperf3 executable was not found in PATH. Install iperf3 first.');
+  }
+  const args = iperfArgs(body);
+  const timeout = iperfTimeoutMs(body);
+  return new Promise((resolve, reject) => {
+    cp.execFile(executable, args, {
+      windowsHide: true,
+      timeout,
+      maxBuffer: 64 * 1024 * 1024,
+      env: { ...process.env, NO_COLOR: '1' },
+    }, (error, stdout, stderr) => {
+      const rawOutput = String(stdout || '').trim();
+      let parsed = null;
+      try {
+        parsed = rawOutput ? JSON.parse(rawOutput) : null;
+      } catch (parseError) {
+        reject(new HttpError(502, 'IPERF3_BAD_JSON', `iperf3 did not return valid JSON: ${parseError.message}`));
+        return;
+      }
+      const analysis = parsed ? analyzeIperfJson(parsed) : null;
+      const report = parsed ? buildIperfReport({ analysis, raw: parsed, metadata: body.metadata || {} }) : '';
+      if (error && !parsed) {
+        reject(new HttpError(502, 'IPERF3_FAILED', stripAnsi(stderr || error.message)));
+        return;
+      }
+      resolve({
+        ok: !error,
+        command: executable,
+        args,
+        exitCode: error && typeof error.code === 'number' ? error.code : 0,
+        stderr: stripAnsi(stderr || ''),
+        result: parsed,
+        analysis,
+        report,
+      });
+    });
+  });
+}
+
+function iperfArgs(body) {
+  const mode = String(body.mode || 'client').toLowerCase();
+  const args = [];
+  if (mode === 'server') {
+    args.push('-s');
+    if (body.oneOff !== false) args.push('-1');
+  } else {
+    args.push('-c', requiredString(body.host, 'host'));
+  }
+  args.push('-J');
+  addPositiveIntegerOption(args, '-p', body.port, 1, 65535);
+  addPositiveNumberOption(args, '-i', body.interval, 0, 3600);
+  if (mode !== 'server') {
+    addPositiveNumberOption(args, '-t', body.duration, 1, 86400);
+    addPositiveNumberOption(args, '-O', body.omit, 0, 3600);
+    addPositiveIntegerOption(args, '-P', body.parallel, 1, 256);
+    addSizeOption(args, '-b', body.bitrate);
+    addSizeOption(args, '-l', body.length);
+    addSizeOption(args, '-w', body.window);
+    addPositiveIntegerOption(args, '--connect-timeout', body.connectTimeoutMs, 1, 600000);
+    if (body.protocol === 'udp') args.push('-u');
+    if (body.protocol === 'sctp') args.push('--sctp');
+    if (body.reverse === true) args.push('-R');
+    if (body.bidir === true) args.push('--bidir');
+    if (body.zerocopy === true) args.push('-Z');
+    if (body.noDelay === true) args.push('-N');
+    if (body.getServerOutput === true) args.push('--get-server-output');
+  }
+  addSafeTextOption(args, '-B', body.bind);
+  addSafeTextOption(args, '-T', body.title);
+  addSafeTextOption(args, '--extra-data', body.extraData);
+  return args;
+}
+
+function addPositiveIntegerOption(args, flag, value, min, max) {
+  if (value === undefined || value === null || value === '') return;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < min || number > max) {
+    throw new HttpError(400, 'BAD_REQUEST', `${flag} must be an integer in [${min}, ${max}]`);
+  }
+  args.push(flag, String(number));
+}
+
+function addPositiveNumberOption(args, flag, value, min, max) {
+  if (value === undefined || value === null || value === '') return;
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < min || number > max) {
+    throw new HttpError(400, 'BAD_REQUEST', `${flag} must be a number in [${min}, ${max}]`);
+  }
+  args.push(flag, String(number));
+}
+
+function addSizeOption(args, flag, value) {
+  if (value === undefined || value === null || value === '') return;
+  const text = String(value).trim();
+  if (!/^\d+(?:\.\d+)?[kKmMgGtT]?$/.test(text)) {
+    throw new HttpError(400, 'BAD_REQUEST', `${flag} must be a number with optional K/M/G/T suffix`);
+  }
+  args.push(flag, text);
+}
+
+function addSafeTextOption(args, flag, value) {
+  if (value === undefined || value === null || value === '') return;
+  const text = String(value).trim();
+  if (text.length > 256 || /[\u0000-\u001f]/.test(text)) {
+    throw new HttpError(400, 'BAD_REQUEST', `${flag} contains unsupported characters`);
+  }
+  args.push(flag, text);
+}
+
+function iperfTimeoutMs(body) {
+  const seconds = Number(body.duration || 10) + Number(body.omit || 0) + 20;
+  return Math.min(900000, Math.max(15000, Math.ceil(seconds * 1000)));
+}
+
+function analyzeIperfJson(raw) {
+  const intervals = Array.isArray(raw.intervals) ? raw.intervals.map(normalizeIperfInterval).filter(Boolean) : [];
+  const end = raw.end && typeof raw.end === 'object' ? raw.end : {};
+  const start = raw.start && typeof raw.start === 'object' ? raw.start : {};
+  const testStart = start.test_start || {};
+  const summaries = extractIperfSummary(end);
+  const primary = choosePrimaryIperfSummary(summaries);
+  const bitrateSeries = intervals.map((item) => item.bitsPerSecond).filter((value) => Number.isFinite(value));
+  return {
+    version: String(start.version || ''),
+    systemInfo: String(start.system_info || ''),
+    timestamp: start.timestamp || {},
+    protocol: String(testStart.protocol || '').toUpperCase() || inferIperfProtocol(primary),
+    remoteHost: String(testStart.remote_host || ''),
+    port: Number(testStart.server_port || testStart.port || 0) || 0,
+    durationSeconds: Number(testStart.duration || primary.seconds || 0) || 0,
+    reverse: testStart.reverse === 1 || testStart.reverse === true,
+    bidirectional: testStart.bidir === 1 || testStart.bidir === true,
+    parallel: Number(testStart.num_streams || 1) || 1,
+    primary,
+    summaries,
+    intervals,
+    intervalStats: summarizeSeries(bitrateSeries),
+    findings: iperfFindings(primary, intervals),
+    serverOutputText: String(raw.server_output_text || ''),
+    error: raw.error ? String(raw.error) : '',
+  };
+}
+
+function normalizeIperfInterval(interval) {
+  const sum = interval && interval.sum ? interval.sum : null;
+  if (!sum) return null;
+  return {
+    start: Number(sum.start || 0),
+    end: Number(sum.end || 0),
+    seconds: Number(sum.seconds || 0),
+    bytes: Number(sum.bytes || 0),
+    bitsPerSecond: Number(sum.bits_per_second || 0),
+    retransmits: Number(sum.retransmits || 0),
+    jitterMs: Number(sum.jitter_ms || 0),
+    lostPackets: Number(sum.lost_packets || 0),
+    packets: Number(sum.packets || 0),
+    lostPercent: Number(sum.lost_percent || 0),
+    omitted: sum.omitted === true,
+  };
+}
+
+function extractIperfSummary(end) {
+  const candidates = [
+    ['sum', end.sum],
+    ['sum_sent', end.sum_sent],
+    ['sum_received', end.sum_received],
+    ['sum_bidir_reverse', end.sum_bidir_reverse],
+  ];
+  return candidates.filter(([, value]) => value && typeof value === 'object').map(([name, value]) => ({
+    name,
+    sender: value.sender === true,
+    receiver: value.receiver === true,
+    seconds: Number(value.seconds || 0),
+    bytes: Number(value.bytes || 0),
+    bitsPerSecond: Number(value.bits_per_second || 0),
+    retransmits: Number(value.retransmits || 0),
+    jitterMs: Number(value.jitter_ms || 0),
+    lostPackets: Number(value.lost_packets || 0),
+    packets: Number(value.packets || 0),
+    lostPercent: Number(value.lost_percent || 0),
+    omitted: value.omitted === true,
+  }));
+}
+
+function choosePrimaryIperfSummary(summaries) {
+  return summaries.find((item) => item.name === 'sum_received')
+    || summaries.find((item) => item.name === 'sum')
+    || summaries.find((item) => item.receiver)
+    || summaries[0]
+    || { name: 'none', seconds: 0, bytes: 0, bitsPerSecond: 0, retransmits: 0, lostPercent: 0, jitterMs: 0, lostPackets: 0, packets: 0 };
+}
+
+function inferIperfProtocol(summary) {
+  return Number(summary.packets || 0) > 0 || Number(summary.jitterMs || 0) > 0 ? 'UDP' : 'TCP';
+}
+
+function summarizeSeries(values) {
+  if (!values.length) return { min: 0, max: 0, avg: 0, count: 0 };
+  const sum = values.reduce((acc, value) => acc + value, 0);
+  return { min: Math.min(...values), max: Math.max(...values), avg: sum / values.length, count: values.length };
+}
+
+function iperfFindings(primary, intervals) {
+  const findings = [];
+  if (primary.lostPercent > 1) findings.push(`UDP packet loss is ${formatPercent(primary.lostPercent)}, above the 1% warning threshold.`);
+  if (primary.retransmits > 0) findings.push(`TCP retransmits observed: ${primary.retransmits}. Check congestion, errors, window sizing, or path quality.`);
+  const stats = summarizeSeries(intervals.map((item) => item.bitsPerSecond).filter((value) => value > 0));
+  if (stats.avg > 0 && stats.min > 0 && stats.min < stats.avg * 0.7) {
+    findings.push('Throughput has interval dips below 70% of the average; inspect per-interval data for instability.');
+  }
+  if (!findings.length) findings.push('No obvious loss/retransmit anomaly found in the iperf summary.');
+  return findings;
+}
+
+function buildIperfReport({ analysis, raw, metadata = {} }) {
+  const lines = [];
+  const title = String(metadata.title || raw?.start?.test_start?.title || 'iperf3 Report').trim() || 'iperf3 Report';
+  lines.push(`# ${title}`);
+  lines.push('');
+  lines.push(`Generated: ${new Date().toISOString()}`);
+  if (analysis.timestamp?.time) lines.push(`Test time: ${analysis.timestamp.time}`);
+  if (analysis.version) lines.push(`iperf3: ${analysis.version}`);
+  lines.push('');
+  lines.push('## Summary');
+  lines.push('');
+  lines.push(`- Protocol: ${analysis.protocol || 'Unknown'}`);
+  if (analysis.remoteHost) lines.push(`- Remote: ${analysis.remoteHost}${analysis.port ? `:${analysis.port}` : ''}`);
+  lines.push(`- Direction: ${analysis.bidirectional ? 'Bidirectional' : (analysis.reverse ? 'Reverse (server → client)' : 'Client → server')}`);
+  lines.push(`- Parallel streams: ${analysis.parallel}`);
+  lines.push(`- Duration: ${formatSeconds(analysis.durationSeconds || analysis.primary.seconds)}`);
+  lines.push(`- Transfer: ${formatBytes(analysis.primary.bytes)}`);
+  lines.push(`- Bitrate: ${formatBits(analysis.primary.bitsPerSecond)}`);
+  if (analysis.primary.retransmits) lines.push(`- Retransmits: ${analysis.primary.retransmits}`);
+  if (analysis.primary.packets) lines.push(`- Packets: ${analysis.primary.packets}, lost ${analysis.primary.lostPackets} (${formatPercent(analysis.primary.lostPercent)})`);
+  if (analysis.primary.jitterMs) lines.push(`- Jitter: ${formatMs(analysis.primary.jitterMs)}`);
+  lines.push('');
+  lines.push('## Findings');
+  lines.push('');
+  analysis.findings.forEach((finding) => lines.push(`- ${finding}`));
+  lines.push('');
+  if (analysis.intervals.length) {
+    lines.push('## Per-interval Throughput');
+    lines.push('');
+    lines.push('| Interval | Transfer | Bitrate | Retrans | Loss | Jitter |');
+    lines.push('| --- | ---: | ---: | ---: | ---: | ---: |');
+    analysis.intervals.slice(0, 120).forEach((item) => {
+      lines.push(`| ${formatSeconds(item.start)}-${formatSeconds(item.end)} | ${formatBytes(item.bytes)} | ${formatBits(item.bitsPerSecond)} | ${item.retransmits || 0} | ${item.packets ? `${item.lostPackets}/${item.packets} (${formatPercent(item.lostPercent)})` : '—'} | ${item.jitterMs ? formatMs(item.jitterMs) : '—'} |`);
+    });
+    if (analysis.intervals.length > 120) lines.push(`\n_Only first 120 intervals shown (${analysis.intervals.length} total)._`);
+    lines.push('');
+  }
+  if (analysis.error) {
+    lines.push('## iperf Error');
+    lines.push('');
+    lines.push(analysis.error);
+    lines.push('');
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function writeIperfReport(report, body, userDataPath) {
+  const outputPath = body.outputPath
+    ? path.resolve(String(body.outputPath))
+    : path.join(path.resolve(String(body.outputDir || path.join(userDataPath, 'exports'))), `iperf3-report-${formatFileTimestamp(new Date())}.md`);
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  fs.writeFileSync(outputPath, report, 'utf8');
+  return { outputPath, bytes: Buffer.byteLength(report) };
+}
+
+function formatBits(value) {
+  const number = Number(value) || 0;
+  const units = ['bps', 'Kbps', 'Mbps', 'Gbps', 'Tbps'];
+  let scaled = number;
+  let unit = 0;
+  while (Math.abs(scaled) >= 1000 && unit < units.length - 1) { scaled /= 1000; unit += 1; }
+  return `${scaled.toFixed(scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2)} ${units[unit]}`;
+}
+
+function formatBytes(value) {
+  const number = Number(value) || 0;
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let scaled = number;
+  let unit = 0;
+  while (Math.abs(scaled) >= 1024 && unit < units.length - 1) { scaled /= 1024; unit += 1; }
+  return `${scaled.toFixed(scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2)} ${units[unit]}`;
+}
+
+function formatPercent(value) {
+  const number = Number(value) || 0;
+  return `${number.toFixed(number >= 10 ? 1 : 2)}%`;
+}
+
+function formatSeconds(value) {
+  const number = Number(value) || 0;
+  return `${number.toFixed(number >= 10 ? 1 : 2)}s`;
+}
+
+function formatMs(value) {
+  const number = Number(value) || 0;
+  return `${number.toFixed(number >= 10 ? 1 : 2)} ms`;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // AI Assistant — tool detection, context assembly, Claude Code invocation
 // ═══════════════════════════════════════════════════════════════════════════
 
 let _aiToolCache = null;
 let _aiToolCacheTs = 0;
-function getAiToolStatus() {
+function invalidateAiToolStatusCache() {
+  _aiToolCache = null;
+  _aiToolCacheTs = 0;
+}
+
+function execSyncText(command, timeout = 5000) {
+  return cp.execSync(command, {
+    encoding: 'utf8',
+    timeout,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
+function getAiToolStatus({ force = false } = {}) {
   const now = Date.now();
-  if (_aiToolCache && now - _aiToolCacheTs < 30000) return _aiToolCache;
+  if (!force && _aiToolCache && now - _aiToolCacheTs < 30000) return _aiToolCache;
 
   const tools = [];
   // Detect Claude Code
   try {
-    const ver = cp.execSync('claude --version', { encoding: 'utf8', timeout: 5000 }).trim();
-    tools.push({ name: 'claude', version: ver, ready: true, error: null });
+    const ver = execSyncText('claude --version');
+    let auth = null;
+    try {
+      auth = JSON.parse(execSyncText('claude auth status'));
+    } catch (authError) {
+      auth = { loggedIn: false, error: authError.message };
+    }
+    const loggedIn = auth && auth.loggedIn === true;
+    tools.push({
+      name: 'claude',
+      version: ver,
+      ready: loggedIn,
+      error: loggedIn ? null : (auth?.error || 'Claude Code is installed but not logged in. Run /login in Claude Code.'),
+      auth,
+    });
   } catch (e) {
     tools.push({ name: 'claude', version: '', ready: false, error: e.message });
   }
   // Detect Codex
   try {
-    const ver = cp.execSync('codex --version', { encoding: 'utf8', timeout: 5000 }).trim();
+    const ver = execSyncText('codex --version');
     tools.push({ name: 'codex', version: ver, ready: true, error: null });
   } catch (e) {
     tools.push({ name: 'codex', version: '', ready: false, error: e.message });
   }
   // Detect Copilot
   try {
-    cp.execSync('copilot --version', { encoding: 'utf8', timeout: 5000 });
+    execSyncText('copilot --version');
     tools.push({ name: 'copilot', version: 'installed', ready: true, error: null });
   } catch (e) {
     tools.push({ name: 'copilot', version: '', ready: false, error: e.message });
@@ -1978,7 +2806,7 @@ function getAiToolStatus() {
   return _aiToolCache;
 }
 
-async function handleAiAsk(req, res, repoRoot, resourcesPath, userDataPath) {
+async function handleAiAsk(req, res, repoRoot, resourcesPath, userDataPath, sessions) {
   let body;
   try {
     body = await readJsonBody(req);
@@ -2024,25 +2852,32 @@ async function handleAiAsk(req, res, repoRoot, resourcesPath, userDataPath) {
       previousHistory: Array.isArray(body.previousHistory) ? body.previousHistory : [],
     });
 
-    // 4. Write prompt to temp file
-    const promptFile = path.join(userDataPath, `ai_prompt_${Date.now()}.md`);
-    fs.writeFileSync(promptFile, prompt, 'utf8');
-
-    // 5. Invoke Claude Code
-    emit('status', { phase: 'asking', message: 'Asking Claude Code…' });
     const tool = String(body.tool || 'claude');
 
-    if (tool === 'claude') {
-      const result = await invokeClaudeCode(promptFile, userDataPath, (chunk) => {
-        emit('answer_chunk', { text: chunk });
-      });
-      emit('result', result);
+    if (tool === 'ollama') {
+      const settings = readProfile(userDataPath).settings;
+      const model = String(settings.localModelName || '').trim();
+      if (!model) {
+        throw new HttpError(400, 'OLLAMA_MODEL_NOT_SELECTED', 'Select a downloaded local model in Settings first.');
+      }
+      emit('status', { phase: 'asking', message: `Asking local model ${model}…` });
+      emit('result', await invokeOllama(prompt, settings, model));
     } else {
-      // Generic CLI fallback
-      const result = await invokeToolCli(tool, promptFile, userDataPath, (chunk) => {
-        emit('answer_chunk', { text: chunk });
-      });
-      emit('result', result);
+      // External CLI providers receive the prompt through a short-lived file or stdin.
+      const promptFile = path.join(userDataPath, `ai_prompt_${Date.now()}.md`);
+      fs.writeFileSync(promptFile, prompt, 'utf8');
+      emit('status', { phase: 'asking', message: tool === 'claude' ? 'Asking Claude Code…' : `Asking ${tool}…` });
+      if (tool === 'claude') {
+        const result = await invokeClaudeCode(promptFile, userDataPath, (chunk) => {
+          emit('answer_chunk', { text: chunk });
+        });
+        emit('result', result);
+      } else {
+        const result = await invokeToolCli(tool, promptFile, userDataPath, (chunk) => {
+          emit('answer_chunk', { text: chunk });
+        });
+        emit('result', result);
+      }
     }
 
     emit('done', { elapsed: 0 });
@@ -2133,10 +2968,16 @@ function buildAiPrompt(opts) {
 
 function invokeClaudeCode(promptFile, userDataPath, onChunk) {
   return new Promise((resolve, reject) => {
-    const question = 'Analyze the context file and respond with the requested JSON.';
+    let promptText = '';
+    try {
+      promptText = fs.readFileSync(promptFile, 'utf8');
+    } catch (error) {
+      resolve({ answer: `Claude Code prompt read failed: ${error.message}`, commands: [], codeRefs: [], notes: '' });
+      return;
+    }
     const child = cp.spawn('claude', [
-      '-p', question,
-      '--input-file', promptFile,
+      '-p',
+      '--input-format', 'text',
       '--output-format', 'json',
     ], {
       cwd: userDataPath,
@@ -2162,9 +3003,18 @@ function invokeClaudeCode(promptFile, userDataPath, onChunk) {
       resolve({ answer: `Claude Code error: ${err.message}`, commands: [], codeRefs: [], notes: '' });
     });
 
+    child.stdin.end(promptText);
+
     child.on('exit', (code) => {
       // Clean up prompt file
       try { fs.unlinkSync(promptFile); } catch { /* ignore */ }
+
+      const loginRequired = aiLoginRequiredMessage([stdout, stderr].filter(Boolean).join('\n'));
+      if (loginRequired) {
+        invalidateAiToolStatusCache();
+        resolve(aiLoginRequiredResponse('Claude Code', loginRequired));
+        return;
+      }
 
       if (code !== 0 && !stdout.trim()) {
         resolve({
@@ -2180,6 +3030,32 @@ function invokeClaudeCode(promptFile, userDataPath, onChunk) {
   });
 }
 
+function aiLoginRequiredMessage(text) {
+  const message = stripAnsi(String(text || '')).trim();
+  if (!message) {
+    return '';
+  }
+  if (/not logged in|please run\s+\/login|authentication\s+(?:required|failed)|login required/i.test(message)) {
+    return message;
+  }
+  return '';
+}
+
+function aiLoginRequiredResponse(toolLabel, rawMessage) {
+  return {
+    answer: [
+      `${toolLabel} 还没有完成登录，所以这次无法调用本地 AI。`,
+      '',
+      '请在一个普通终端里启动对应的 AI CLI，并按提示执行 `/login` 完成认证；登录成功后回到 probeX Assistant 重新提问即可。',
+      '',
+      `原始提示：${rawMessage}`,
+    ].join('\n'),
+    commands: [],
+    codeRefs: [],
+    notes: '这不是 probeX 串口会话问题，而是本机 AI CLI 的账号状态。',
+  };
+}
+
 function invokeToolCli(tool, promptFile, userDataPath, onChunk) {
   return new Promise((resolve) => {
     const child = cp.spawn(tool, ['-p', 'Analyze the context and respond.', '--input-file', promptFile], {
@@ -2190,6 +3066,7 @@ function invokeToolCli(tool, promptFile, userDataPath, onChunk) {
     });
 
     let stdout = '';
+    let stderr = '';
 
     child.stdout.on('data', (chunk) => {
       const text = chunk.toString('utf8');
@@ -2197,21 +3074,193 @@ function invokeToolCli(tool, promptFile, userDataPath, onChunk) {
       if (typeof onChunk === 'function') onChunk(text);
     });
 
-    child.on('error', () => {
-      resolve({ answer: `${tool} failed to start.`, commands: [], codeRefs: [], notes: '' });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    child.on('error', (error) => {
+      resolve({ answer: `${tool} failed to start: ${error.message}`, commands: [], codeRefs: [], notes: '' });
     });
 
     child.on('exit', () => {
       try { fs.unlinkSync(promptFile); } catch { /* ignore */ }
+      const loginRequired = aiLoginRequiredMessage([stdout, stderr].filter(Boolean).join('\n'));
+      if (loginRequired) {
+        invalidateAiToolStatusCache();
+        resolve(aiLoginRequiredResponse(tool, loginRequired));
+        return;
+      }
       resolve(parseAiResponse(stdout));
     });
   });
+}
+
+function normalizeOllamaBaseUrl(value, fallback = DEFAULT_OLLAMA_BASE_URL) {
+  try {
+    const parsed = new URL(String(value || fallback).trim());
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const loopback = hostname === 'localhost' || hostname === '::1' || /^127\./.test(hostname);
+    if (parsed.protocol !== 'http:' || !loopback || parsed.username || parsed.password
+        || (parsed.pathname !== '/' && parsed.pathname !== '') || parsed.search || parsed.hash) {
+      return fallback;
+    }
+    return parsed.origin;
+  } catch {
+    return fallback;
+  }
+}
+
+function getOllamaBaseUrl(settings = {}) {
+  const baseUrl = normalizeOllamaBaseUrl(settings.localModelBaseUrl, '');
+  if (!baseUrl) {
+    throw new HttpError(400, 'OLLAMA_ENDPOINT_INVALID', 'Ollama endpoint must be a loopback HTTP URL.');
+  }
+  return baseUrl;
+}
+
+function sanitizeOllamaModelName(value) {
+  const name = String(value || '').trim();
+  return /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/.test(name) ? name : '';
+}
+
+function validateOllamaModelName(value) {
+  const name = sanitizeOllamaModelName(value);
+  if (!name) {
+    throw new HttpError(400, 'INVALID_MODEL_NAME', 'Provide a valid Ollama model name, such as qwen2.5:7b.');
+  }
+  return name;
+}
+
+async function getOllamaStatus(settings = {}) {
+  const endpoint = normalizeOllamaBaseUrl(settings.localModelBaseUrl);
+  try {
+    const response = await fetch(`${endpoint}/api/tags`, { signal: AbortSignal.timeout(1200) });
+    if (!response.ok) {
+      return { endpoint, connected: false, models: [], version: '', availabilityError: `Ollama returned ${response.status}.` };
+    }
+    const payload = await response.json();
+    let version = '';
+    try {
+      const versionResponse = await fetch(`${endpoint}/api/version`, { signal: AbortSignal.timeout(800) });
+      if (versionResponse.ok) version = String((await versionResponse.json()).version || '');
+    } catch { /* version is optional */ }
+    return {
+      endpoint,
+      connected: true,
+      models: (Array.isArray(payload.models) ? payload.models : []).map((model) => ({
+        name: String(model.name || model.model || ''),
+        size: Number(model.size) || 0,
+        modifiedAt: String(model.modified_at || ''),
+      })).filter((model) => model.name),
+      version,
+      availabilityError: null,
+    };
+  } catch (error) {
+    return {
+      endpoint,
+      connected: false,
+      models: [],
+      version: '',
+      availabilityError: `Cannot reach Ollama at ${endpoint}: ${error.message}`,
+    };
+  }
+}
+
+async function invokeOllama(prompt, settings, model) {
+  const baseUrl = getOllamaBaseUrl(settings);
+  const response = await fetch(`${baseUrl}/api/chat`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: 'user', content: prompt }],
+      format: 'json',
+      stream: false,
+      options: { temperature: 0.2 },
+    }),
+    signal: AbortSignal.timeout(180000),
+  });
+  if (!response.ok) {
+    throw new Error(`Ollama returned ${response.status}: ${(await response.text()).slice(0, 2000)}`);
+  }
+  const payload = await response.json();
+  const content = payload.message && typeof payload.message.content === 'string'
+    ? payload.message.content
+    : '';
+  if (!content) throw new Error('Ollama returned an empty response.');
+  return parseAiResponse(content);
+}
+
+async function handleOllamaPull(req, res, userDataPath) {
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    sendJson(res, 400, errorPayload('INVALID_REQUEST', error.message));
+    return;
+  }
+
+  let name;
+  let baseUrl;
+  try {
+    name = validateOllamaModelName(body.name);
+    baseUrl = getOllamaBaseUrl(readProfile(userDataPath).settings);
+  } catch (error) {
+    sendJson(res, error.status || 400, errorPayload(error.code || 'INVALID_REQUEST', error.message));
+    return;
+  }
+
+  const emit = beginSse(res);
+  const controller = new AbortController();
+  const abortOnDisconnect = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.on('close', abortOnDisconnect);
+  try {
+    const response = await fetch(`${baseUrl}/api/pull`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, stream: true }),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Ollama returned ${response.status}: ${(await response.text()).slice(0, 2000)}`);
+    }
+
+    let buffer = '';
+    for await (const chunk of response.body) {
+      buffer += Buffer.from(chunk).toString('utf8');
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const progress = JSON.parse(line);
+        if (progress.error) throw new Error(String(progress.error));
+        emit('progress', progress);
+      }
+    }
+    if (buffer.trim()) {
+      const progress = JSON.parse(buffer);
+      if (progress.error) throw new Error(String(progress.error));
+      emit('progress', progress);
+    }
+    emit('done', { ok: true, name });
+  } catch (error) {
+    if (!controller.signal.aborted) emit('error', { message: error.message });
+    emit('done', { ok: false, name });
+  } finally {
+    res.off('close', abortOnDisconnect);
+    if (!res.writableEnded && !res.destroyed) res.end();
+  }
 }
 
 function parseAiResponse(raw) {
   // Try direct JSON parse
   try {
     const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && typeof parsed.result === 'string' && parsed.answer === undefined) {
+      return parseAiResponse(parsed.result);
+    }
     return normalizeAiResponse(parsed);
   } catch { /* continue */ }
 
@@ -2325,7 +3374,6 @@ function classifyAgentCommand(text) {
 // (which must not).
 function openSessionCollector(session, options) {
   const chunks = [];
-  const text = [];
   const startedAt = new Date();
   let bytes = 0;
   let done = false;
@@ -2333,6 +3381,13 @@ function openSessionCollector(session, options) {
   let hardTimer = null;
   let resolve = null;
   let tap = null;
+  // A rolling tail, not a growing buffer: a match only ever needs the recent
+  // bytes, and keeping a window rather than the last chunk means a pattern that
+  // straddles a chunk boundary is still seen. Compiled once -- a capture can
+  // see thousands of chunks. Callers validate the pattern first, so a bad one
+  // is a 400 rather than an exception swallowed by the session's tap dispatch.
+  let textTail = '';
+  const untilRegex = options.untilPattern ? new RegExp(options.untilPattern) : null;
 
   const promise = new Promise((r) => { resolve = r; });
 
@@ -2357,20 +3412,21 @@ function openSessionCollector(session, options) {
       finish('max_bytes');
       return;
     }
-    if (options.untilPattern) {
-      text.push(chunk.toString('utf8'));
-      // Bounded: a match only ever needs the recent tail, and an unbounded
-      // accumulator would grow for the whole capture window.
-      if (text.join('').length > 65536) {
-        text.splice(0, text.length - 1);
-      }
-      if (new RegExp(options.untilPattern).test(text.join(''))) {
+    if (untilRegex) {
+      textTail = (textTail + chunk.toString('utf8')).slice(-65536);
+      if (untilRegex.test(textTail)) {
         finish('until_pattern');
         return;
       }
     }
-    clearTimeout(quietTimer);
-    quietTimer = setTimeout(() => finish('quiet'), options.quietMs);
+    // Silence is a stop condition only when the caller asked for one. A device
+    // that is still booting says nothing for seconds at a time, and a window
+    // closed by that silence reports "quiet" -- which reads as "the module
+    // answered with nothing" rather than "we stopped listening".
+    if (options.quietMs > 0 && !options.untilPattern) {
+      clearTimeout(quietTimer);
+      quietTimer = setTimeout(() => finish('quiet'), options.quietMs);
+    }
   };
 
   if (!session._taps) {
@@ -2379,9 +3435,10 @@ function openSessionCollector(session, options) {
   session._taps.add(tap);
 
   hardTimer = setTimeout(() => finish('timeout'), options.durationMs);
-  // A wait-for-pattern capture is driven by the pattern and the deadline only;
-  // silence is the expected state while waiting, not a stop condition.
-  if (!options.untilPattern) {
+  // Armed as well as re-armed: a reply may never arrive at all, and a caller who
+  // asked to be released after a short silence should not have to wait out the
+  // full deadline just because the first chunk never came.
+  if (options.quietMs > 0 && !options.untilPattern) {
     quietTimer = setTimeout(() => finish('quiet'), options.quietMs);
   }
 
@@ -2404,27 +3461,57 @@ function agentClampInt(value, min, max, fallback) {
 // the device.
 const AGENT_APPROVAL_TIMEOUT_MS = 120000;
 
+// One line per way a prompt can end without an answer. They are not
+// interchangeable: "the human said no" asks the agent to change course, while
+// "the task was stopped" means there is nobody left to ask and retrying is
+// pointless.
+const DENIAL_HINTS = {
+  user_denied: '未获批准，命令没有发送到设备。',
+  timeout: '等待确认超时，命令没有发送到设备。',
+  stopped_by_user: '任务已被手动停止，这条命令没有发送到设备。',
+  agent_stopped: '任务已经结束，这条命令没有发送到设备。',
+  agent_ended: '任务已经结束，这条命令没有发送到设备。',
+  budget: '任务已到预算上限，这条命令没有发送到设备。',
+  wall_clock: '任务已到时间预算，这条命令没有发送到设备。',
+  tool_calls: '任务已到工具调用预算，这条命令没有发送到设备。',
+  attachment_detached: '外部接入已断开，这条命令没有发送到设备。',
+  attachment_expired: '外部接入已过期，这条命令没有发送到设备。',
+  server_stopped: 'probeX 服务已关闭，这条命令没有发送到设备。',
+  spawn_failed: 'AI 任务没能启动，这条命令没有发送到设备。',
+};
+
 function requestAgentApproval({ approvals, sockets, agentId, session, command, risk }) {
   const requestId = `cfm_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
 
   return new Promise((resolve) => {
-    const settle = (allow) => {
-      const entry = approvals.get(requestId);
-      if (!entry) {
-        return;
+    // The single exit, and it stays callable after the map entry is gone: the
+    // flag lives here rather than on the entry, so a teardown that has already
+    // deleted the entry still answers the caller instead of leaving it waiting
+    // for a decision nobody can make any more.
+    let settled = false;
+    const settle = (allowed, reason) => {
+      if (settled) {
+        return null;
       }
-      clearTimeout(entry.timer);
+      settled = true;
+      clearTimeout(timer);
       approvals.delete(requestId);
-      resolve(allow);
+      resolve({ allowed, reason });
+      return { allowed, reason };
     };
 
-    const timer = setTimeout(() => settle(false), AGENT_APPROVAL_TIMEOUT_MS);
+    const timer = setTimeout(() => settle(false, 'timeout'), AGENT_APPROVAL_TIMEOUT_MS);
     approvals.set(requestId, {
       timer,
       agentId,
       sessionId: session.sessionId,
-      allow: () => settle(true),
-      deny: () => settle(false),
+      allow: () => settle(true, 'allowed'),
+      // The reason travels with the denial so the caller can say *why* the
+      // command did not go out. Reporting "a human refused" for a prompt that
+      // ended because the task was stopped would be a false account of what
+      // happened on the wire.
+      deny: (reason = 'user_denied') => settle(false, reason),
+      settled: () => settled,
     });
 
     broadcast(sockets, {
@@ -2464,8 +3551,9 @@ async function agentExec({ session, body, sockets, approvals }) {
   const risk = classifyAgentCommand(
     hexPayload ? `${text}\n${hexPayload.toString('latin1')}` : text,
   );
+  let deniedBy = null;
   if (risk) {
-    const allowed = await requestAgentApproval({
+    const verdict = await requestAgentApproval({
       approvals,
       sockets,
       agentId,
@@ -2473,30 +3561,52 @@ async function agentExec({ session, body, sockets, approvals }) {
       command: displayCommand,
       risk,
     });
-    if (!allowed) {
+    if (!verdict.allowed) {
+      deniedBy = verdict.reason;
       broadcast(sockets, {
         type: 'agent.command_denied',
         agentId,
         sessionId: session.sessionId,
         command: displayCommand,
         risk: risk.patternId,
+        reason: deniedBy,
       });
       return {
         ok: false,
         denied: true,
+        // Why, not just that: a refusal a human made and a run that ended first
+        // read identically to a caller that only sees `denied`, and the agent
+        // would go on believing the operator is available to approve a retry.
+        denied_by: deniedBy,
         risk: risk.patternId,
         text: displayCommand,
-        hint: `${risk.hint}：未获批准，命令没有发送到设备。`,
+        hint: `${risk.hint}：${DENIAL_HINTS[deniedBy] || DENIAL_HINTS.user_denied}`,
       };
     }
   }
 
   const payload = hexPayload || encodeTextPayload(text, String(body.lineEnding || 'crlf'));
-  const collector = openSessionCollector(session, {
-    quietMs: agentClampInt(body.quietMs, 50, 10000, 400),
-    durationMs: agentClampInt(body.responseTimeoutMs, 100, 60000, 5000),
-    maxBytes: agentClampInt(body.maxBytes, 256, 4 * 1024 * 1024, 262144),
-  });
+  // A caller that asked for no response gets its write back as soon as the bytes
+  // are out. Opening a collector anyway would hold the request for the whole
+  // window and hand back an empty reply that looks like a module that ignored
+  // the command -- for a `read_response=false` send, "no reply" is the expected
+  // outcome, not a finding.
+  const readResponse = body.readResponse !== false;
+  const collector = readResponse
+    ? openSessionCollector(session, {
+      // No quiet stop by default. A reply that takes longer than the window is
+      // common -- a module rebooting, an AT command that waits for the network --
+      // and closing early returns an empty response that reads exactly like a
+      // module that ignored the command. The deadline is the honest limit; a
+      // caller that really wants an early return can still ask for one.
+      quietMs: agentClampInt(body.quietMs, 0, 10000, 0),
+      // Same 2 s fallback as the MCP `serial_send` (`DEFAULT_RESPONSE_TIMEOUT_S`),
+      // so a routed command and a standalone one wait for the same length of time
+      // when nobody says otherwise.
+      durationMs: agentClampInt(body.responseTimeoutMs, 100, 60000, 2000),
+      maxBytes: agentClampInt(body.maxBytes, 256, 4 * 1024 * 1024, 262144),
+    })
+    : null;
 
   // Announced before the write, not after: the point of the AGENT origin tag is
   // that the human sees the command as it goes out, matching the feel of
@@ -2517,8 +3627,10 @@ async function agentExec({ session, body, sockets, approvals }) {
       return payload.length;
     });
   } catch (error) {
-    collector.release('write_failed');
-    await collector.promise;
+    if (collector) {
+      collector.release('write_failed');
+      await collector.promise;
+    }
     const message = error instanceof Error ? error.message : String(error);
     broadcast(sockets, {
       type: 'agent.command_failed',
@@ -2542,8 +3654,26 @@ async function agentExec({ session, body, sockets, approvals }) {
     };
   }
 
+  if (!collector) {
+    return {
+      ok: true,
+      port: session.port || null,
+      baudrate: session.baudrate || null,
+      written_bytes: written,
+      response: '',
+      response_bytes: 0,
+      elapsed_ms: 0,
+      // Named for what it is: nothing was listened for, so the caller is not
+      // told the device stayed silent.
+      stopped_by: 'not_requested',
+      state: session.state,
+      risk: risk ? risk.patternId : null,
+    };
+  }
+
   const collected = await collector.promise;
 
+  const response = collected.buffer.toString('utf8');
   return {
     ok: true,
     // Reported from the session, not echoed from the request: a routed caller
@@ -2552,8 +3682,12 @@ async function agentExec({ session, body, sockets, approvals }) {
     port: session.port || null,
     baudrate: session.baudrate || null,
     written_bytes: written,
-    response: collected.buffer.toString('utf8'),
+    response,
     response_bytes: collected.bytes,
+    // The window is reported as well as the answer, because "nothing came back"
+    // and "we listened for one second" are different findings and the caller
+    // cannot tell them apart from the response alone.
+    elapsed_ms: collected.endedAt.getTime() - collected.startedAt.getTime(),
     stopped_by: collected.stoppedBy,
     started_at: collected.startedAt.toISOString(),
     ended_at: collected.endedAt.toISOString(),
@@ -2565,8 +3699,17 @@ async function agentExec({ session, body, sockets, approvals }) {
 // Observe-only: `serial_capture` must not disturb the session it is reading.
 async function agentCapture({ session, body }) {
   const untilPattern = body.untilPattern ? String(body.untilPattern) : null;
+  if (untilPattern) {
+    try {
+      new RegExp(untilPattern);
+    } catch (error) {
+      throw new HttpError(400, 'INVALID_UNTIL_PATTERN', `untilPattern is not a valid regular expression: ${error.message}`);
+    }
+  }
   const collector = openSessionCollector(session, {
-    quietMs: agentClampInt(body.quietMs, 50, 10000, 600),
+    // Silence is what a device does while it boots, so a capture is bounded by
+    // the deadline. See `agentExec` for why the quiet stop is opt-in now.
+    quietMs: agentClampInt(body.quietMs, 0, 10000, 0),
     durationMs: agentClampInt(Number(body.durationS) * 1000, 100, 600000, 5000),
     maxBytes: agentClampInt(body.maxBytes, 256, 8 * 1024 * 1024, 1024 * 1024),
     untilPattern,
@@ -2578,6 +3721,7 @@ async function agentCapture({ session, body }) {
     ok: true,
     raw_base64: collected.buffer.toString('base64'),
     response_bytes: collected.bytes,
+    elapsed_ms: collected.endedAt.getTime() - collected.startedAt.getTime(),
     stopped_by: collected.stoppedBy,
     started_at: collected.startedAt.toISOString(),
     ended_at: collected.endedAt.toISOString(),
@@ -2588,12 +3732,116 @@ async function agentCapture({ session, body }) {
   };
 }
 
+// What the session is, plus a tail of what has already come off the wire.
+//
+// This is the orientation call for an attached agent: an external agent that
+// starts with `serial_capture` has to wait for the device to speak, and one
+// that opens the port itself would steal it from probeX. Reading the app's own
+// accumulated log answers "what is this session and what did I miss?" without
+// touching the port.
+function agentSessionInfo(session, body) {
+  const logText = String(session.logText || '');
+  const logBytes = Buffer.byteLength(logText, 'utf8');
+  const wantedBytes = agentClampInt(
+    body.tailBytes,
+    256,
+    MCP_ATTACHMENT_TAIL_MAX_BYTES,
+    MCP_ATTACHMENT_TAIL_DEFAULT_BYTES,
+  );
+  const wantedLines = Number.isFinite(Number(body.tailLines)) && Number(body.tailLines) > 0
+    ? agentClampInt(body.tailLines, 1, MCP_ATTACHMENT_TAIL_MAX_LINES, 0)
+    : 0;
+
+  let tail = logText;
+  let truncatedByBytes = false;
+  if (logBytes > wantedBytes) {
+    // Slice on bytes but decode as UTF-8; a leading replacement character means
+    // the cut landed inside a multi-byte sequence, so drop just that character.
+    const sliced = Buffer.from(logText, 'utf8').subarray(logBytes - wantedBytes).toString('utf8');
+    tail = sliced.startsWith('�') ? sliced.slice(1) : sliced;
+    truncatedByBytes = true;
+  }
+
+  let truncatedByLines = false;
+  if (wantedLines > 0) {
+    // Split after each newline so line endings stay attached to their line.
+    const lines = tail.split(/(?<=\n)/);
+    if (lines.length > wantedLines) {
+      tail = lines.slice(-wantedLines).join('');
+      truncatedByLines = true;
+    }
+  }
+
+  return {
+    ok: true,
+    session_id: session.sessionId,
+    type: session.type,
+    state: session.state,
+    port: session.port || null,
+    baudrate: session.baudrate || null,
+    bytesize: session.bytesize ?? null,
+    parity: session.parity ?? null,
+    stopbits: session.stopbits ?? null,
+    flow_control: session.flowControl ?? null,
+    started_at: session.startedAt || null,
+    last_error: session.lastError || '',
+    module_hint: session.moduleHint || '',
+    log_bytes: logBytes,
+    tail,
+    tail_bytes: Buffer.byteLength(tail, 'utf8'),
+    tail_lines: tail ? tail.split(/\r\n|\r|\n/).length : 0,
+    truncated: truncatedByBytes || truncatedByLines,
+  };
+}
+
 // ── Agent task lifecycle ─────────────────────────────────────────────────
 
 const AGENT_DEFAULT_MAX_TURNS = 24;
 const AGENT_DEFAULT_WALL_MS = 300000;
 
+// A pending approval must not outlive the run that asked for it. Answered late,
+// it would still be posted to `agent-exec` -- and the command would land on a
+// session the human believes the agent has already handed back. Settling it as
+// a denial (rather than dropping the entry) also lets the waiting MCP call
+// return, instead of burning the rest of its budget on a request nobody will
+// ever answer. The card on screen is closed too, so the UI never offers a button
+// whose only possible outcome is "already expired".
+//
+// `agentId` is the owner, not necessarily an in-app task: an external
+// attachment names itself in `--agent-id`, so its approvals carry the attachId
+// and are released here when the attachment goes away.
+function releaseAgentApprovals({ approvals, sockets, agentId, sessionId, reason = 'agent_ended' }) {
+  if (!approvals) {
+    return;
+  }
+  for (const [requestId, entry] of [...approvals.entries()]) {
+    if (entry.agentId !== agentId || entry.settled()) {
+      continue;
+    }
+    entry.deny(reason);
+    if (sockets) {
+      broadcast(sockets, {
+        type: 'agent.confirm_closed',
+        agentId,
+        sessionId: entry.sessionId || sessionId,
+        requestId,
+        reason,
+      });
+    }
+  }
+}
+
 function stopAgent(agent) {
+  // Settled here rather than only on `exit`: the child takes a moment to die,
+  // and a card left up in that gap is a card whose answer reaches a port this
+  // task is already letting go of.
+  releaseAgentApprovals({
+    approvals: agent.approvals,
+    sockets: agent._sockets,
+    agentId: agent.agentId,
+    sessionId: agent.sessionId,
+    reason: agent._stoppedByUser ? 'stopped_by_user' : (agent._budgetExceeded || 'budget'),
+  });
   if (agent._budgetTimer) {
     clearTimeout(agent._budgetTimer);
     agent._budgetTimer = null;
@@ -2688,6 +3936,44 @@ function mapAgentStreamEvent(agent, event, sockets) {
     return;
   }
 
+  // Token-by-token text. The whole message also arrives in a later `assistant`
+  // event, so this is an addition, not a replacement: the deltas are what make
+  // the agent look like it is thinking rather than frozen for thirty seconds
+  // while a tool runs. Only text deltas are forwarded -- tool-argument deltas
+  // are already announced as a complete call and would double up.
+  //
+  // The block boundaries are forwarded too. They are the only signal that a
+  // piece of streamed text has finished when no `assistant` event accompanies
+  // it: the CLI drops a whitespace-only block from `assistant`, and a run that
+  // is stopped mid-sentence never reaches one at all. Without an end event the
+  // UI would be left with a bubble that keeps blinking forever.
+  if (event.type === 'stream_event') {
+    const inner = event.event || {};
+    if (inner.type === 'content_block_start') {
+      if (agent._textBlockOpen) {
+        agent._textBlockOpen = false;
+        broadcast(sockets, { ...base, type: 'agent.delta_end', index: agent._textBlockIndex });
+      }
+      if (inner.content_block?.type === 'text') {
+        agent._textBlockOpen = true;
+        agent._textBlockIndex = inner.index;
+        broadcast(sockets, { ...base, type: 'agent.delta_start', index: inner.index });
+      }
+      return;
+    }
+    if (inner.type === 'content_block_stop' || inner.type === 'message_stop' || inner.type === 'message_delta') {
+      if (agent._textBlockOpen) {
+        agent._textBlockOpen = false;
+        broadcast(sockets, { ...base, type: 'agent.delta_end', index: agent._textBlockIndex });
+      }
+      return;
+    }
+    if (inner.type === 'content_block_delta' && inner.delta?.type === 'text_delta' && inner.delta.text) {
+      broadcast(sockets, { ...base, type: 'agent.delta', text: inner.delta.text, index: inner.index });
+    }
+    return;
+  }
+
   if (event.type === 'assistant') {
     for (const block of event.message?.content || []) {
       if (block.type === 'text' && block.text && block.text.trim()) {
@@ -2713,13 +3999,18 @@ function mapAgentStreamEvent(agent, event, sockets) {
   if (event.type === 'user') {
     for (const block of event.message?.content || []) {
       if (block.type === 'tool_result') {
+        // The tool's name is carried along so the UI can decide what to show:
+        // a capture's bytes belong in the trace only in summary, while a
+        // failure needs the whole message.
+        const call = agent.toolCalls.find((entry) => entry.id === block.tool_use_id);
         broadcast(sockets, {
           ...base,
           type: 'agent.tool_result',
           toolUseId: block.tool_use_id,
-          // Success arrives as `null`, not `false` -- only an explicit true is a
-          // failure.
-          isError: block.is_error === true,
+          tool: call ? call.tool : null,
+          // Success arrives as `null` (or absent), not `false` -- only an
+          // explicit true is a failure.
+          isError: block.is_error === true || block.isError === true,
           content: truncateForUi(block.content),
         });
       }
@@ -2747,45 +4038,148 @@ function mapAgentStreamEvent(agent, event, sockets) {
   }
 }
 
-function writeAgentMcpConfig({ repoRoot, resourcesPath, userDataPath, agentId, session, endpoint, token }) {
+// One routed MCP server entry, shared by the in-app agent and external
+// attachments. Keeping a single builder matters: a flag added for one path but
+// not the other is exactly how the two drift apart.
+function buildRoutedMcpServer({ repoRoot, resourcesPath, session, agentId, endpoint, token }) {
   const invocation = cliCommand(repoRoot, resourcesPath);
-  const configPath = path.join(userDataPath, `agent_mcp_${agentId}.json`);
+  const args = [
+    ...invocation.prefixArgs,
+    'mcp',
+    '--session-endpoint', endpoint,
+    '--session-id', session.sessionId,
+    '--agent-id', agentId,
+    // The port and baud rate travel too, so the MCP side can refuse a
+    // request aimed somewhere else instead of writing to the session
+    // anyway and reporting the port the caller asked for.
+    ...(session.port ? ['--session-port', String(session.port)] : []),
+    ...(session.baudrate ? ['--session-baud', String(session.baudrate)] : []),
+  ];
+  const command = wrapMcpCommand(invocation, args);
 
-  const config = {
+  const cliEnv = buildCliEnv(repoRoot, cliExtraPythonPaths(invocation));
+  const env = {
+    // The token goes through the environment rather than argv: argv is
+    // world-readable via `ps` on a shared machine.
+    PROBEX_SESSION_TOKEN: token,
+    PYTHONUNBUFFERED: '1',
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+  };
+  // An external MCP client may replace the environment rather than merge it.
+  // Without PYTHONPATH the server cannot import `src` from an arbitrary cwd;
+  // without PATH a bare `python3` no longer resolves. The Windows entries keep
+  // the interpreter itself loadable when its environment was replaced.
+  if (cliEnv.PYTHONPATH) {
+    env.PYTHONPATH = cliEnv.PYTHONPATH;
+  }
+  for (const key of ['PATH', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'COMSPEC', 'TMPDIR', 'TEMP', 'TMP']) {
+    if (cliEnv[key]) {
+      env[key] = cliEnv[key];
+    }
+  }
+
+  return {
+    type: 'stdio',
+    command: command.command,
+    args: command.args,
+    env,
+    // Without this the tool schemas are deferred behind a tool-search call,
+    // which costs a turn out of the budget before any real work starts.
+    alwaysLoad: true,
+  };
+}
+
+// A `.cmd` shim cannot be spawned directly on Windows, the same reason
+// cliCommand marks it `shell: true`. Expressing that as cmd.exe here keeps the
+// MCP config spawnable by clients that do not take a `shell` option.
+function wrapMcpCommand(invocation, args) {
+  if (commandNeedsShell(invocation.command)) {
+    return {
+      command: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', invocation.command, ...args],
+    };
+  }
+  return { command: invocation.command, args };
+}
+
+function buildRoutedMcpConfig(options) {
+  return {
     mcpServers: {
-      probex: {
-        type: 'stdio',
-        command: invocation.command,
-        args: [
-          ...invocation.prefixArgs,
-          'mcp',
-          '--session-endpoint', endpoint,
-          '--session-id', session.sessionId,
-          '--agent-id', agentId,
-          // The port and baud rate travel too, so the MCP side can refuse a
-          // request aimed somewhere else instead of writing to the session
-          // anyway and reporting the port the caller asked for.
-          ...(session.port ? ['--session-port', String(session.port)] : []),
-          ...(session.baudrate ? ['--session-baud', String(session.baudrate)] : []),
-        ],
-        env: {
-          // The token goes through the environment rather than argv: argv is
-          // world-readable via `ps` on a shared machine.
-          PROBEX_SESSION_TOKEN: token,
-          PYTHONUNBUFFERED: '1',
-        },
-        // Without this the tool schemas are deferred behind a tool-search call,
-        // which costs a turn out of the budget before any real work starts.
-        alwaysLoad: true,
-      },
+      probex: buildRoutedMcpServer(options),
     },
   };
+}
 
-  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+function writeRoutedMcpConfig({ userDataPath, fileStem, ...options }) {
+  const dir = path.join(userDataPath, MCP_ATTACHMENT_DIR);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const configPath = path.join(dir, `${fileStem}.json`);
+  const config = buildRoutedMcpConfig(options);
+  // 0600: the file carries a token that authorizes writes to real hardware.
+  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  return { configPath, config };
+}
+
+function writeAgentMcpConfig({ repoRoot, resourcesPath, userDataPath, agentId, session, endpoint, token }) {
+  const { configPath } = writeRoutedMcpConfig({
+    repoRoot,
+    resourcesPath,
+    userDataPath,
+    fileStem: `agent_mcp_${agentId}`,
+    agentId,
+    session,
+    endpoint,
+    token,
+  });
   return configPath;
 }
 
-function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, sockets, agents, endpoint, token, body }) {
+// `--restricted` makes the CLI ignore the user, project and local settings
+// files it would otherwise merge -- which is exactly what an agent holding a
+// live serial port should do, but it also drops the `env` block those files
+// carry, and on an installation that authenticates through a router that block
+// *is* the credentials. So the values are handed over explicitly, and only the
+// ones that configure the client: `permissions` and `hooks` are settings too,
+// and re-applying them would hand back the authority `--restricted` just took
+// away.
+const AGENT_SETTINGS_ENV_PREFIXES = ['ANTHROPIC_', 'CLAUDE_CODE_'];
+const AGENT_SETTINGS_ENV_EXACT = new Set(['API_TIMEOUT_MS']);
+
+function readClaudeSettingsEnv() {
+  const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+  const merged = {};
+  // `settings.local.json` overrides `settings.json`, the same order the CLI
+  // itself merges them in.
+  for (const name of ['settings.json', 'settings.local.json']) {
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(path.join(configDir, name), 'utf8'));
+    } catch {
+      // A missing file is the normal case on a machine that logs in through
+      // `~/.claude/.credentials.json`; a malformed one is the user's to fix in
+      // a terminal. Neither is a reason to refuse to launch the agent.
+      continue;
+    }
+    const env = parsed && typeof parsed.env === 'object' ? parsed.env : null;
+    if (!env) {
+      continue;
+    }
+    for (const [key, value] of Object.entries(env)) {
+      if (typeof value !== 'string' && typeof value !== 'number') {
+        continue;
+      }
+      const allowed = AGENT_SETTINGS_ENV_EXACT.has(key)
+        || AGENT_SETTINGS_ENV_PREFIXES.some((prefix) => key.startsWith(prefix));
+      if (allowed) {
+        merged[key] = String(value);
+      }
+    }
+  }
+  return merged;
+}
+
+function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, sockets, agents, agentAttachments, approvals, endpoint, token, body }) {
   const sessionId = String(body.sessionId || '');
   const session = getSessionOrThrow(sessions, sessionId);
 
@@ -2798,6 +4192,14 @@ function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, socke
   for (const other of agents.values()) {
     if (other.sessionId === sessionId) {
       throw new HttpError(409, 'SESSION_BUSY', `Another agent task (${other.agentId}) already holds this session`);
+    }
+  }
+  for (const attachment of agentAttachments.values()) {
+    // A read-only attachment can observe alongside the in-app agent; a write
+    // attachment cannot, because both would be writing to the same UART and
+    // the UI would attribute the bytes to the wrong holder.
+    if (attachment.sessionId === sessionId && attachment.mode === 'write') {
+      throw new HttpError(409, 'SESSION_BUSY', `External attachment ${attachment.attachId} has write access to this session; detach it first`);
     }
   }
 
@@ -2843,7 +4245,10 @@ function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, socke
 
   const child = cp.spawn(process.env.PROBEX_AGENT_CLI_PATH || 'claude', args, {
     cwd: repoRoot,
-    env: { ...process.env, NO_COLOR: '1' },
+    // The settings env goes on top of the inherited one: it is the more
+    // specific configuration, and it is what the user's own `claude` session
+    // sees. Only the allowlisted keys from `readClaudeSettingsEnv` make it in.
+    env: { ...process.env, ...readClaudeSettingsEnv(), NO_COLOR: '1' },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -2851,6 +4256,8 @@ function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, socke
     agentId,
     sessionId,
     child,
+    approvals,
+    _sockets: sockets,
     startedAt: Date.now(),
     wallMs,
     toolCalls: [],
@@ -2858,9 +4265,15 @@ function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, socke
     result: null,
     configPath,
     _streamBuffer: '',
+    _stderr: '',
     _budgetExceeded: null,
   };
   agents.set(agentId, agent);
+
+  // The prompt travels in argv, so stdin has nothing to deliver. Left open, the
+  // CLI waits three seconds for input and prints a warning that then reads like
+  // a launch failure in the UI; closing it says "no prompt here" plainly.
+  child.stdin.end();
 
   const cleanup = () => {
     fs.promises.unlink(configPath).catch(() => {});
@@ -2871,6 +4284,7 @@ function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, socke
   });
 
   child.stderr.on('data', (chunk) => {
+    agent._stderr = truncateForUi(`${agent._stderr || ''}${chunk.toString('utf8')}`, 8000);
     broadcast(sockets, {
       type: 'agent.stderr',
       agentId,
@@ -2882,6 +4296,7 @@ function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, socke
   child.on('error', (error) => {
     cleanup();
     agents.delete(agentId);
+    releaseAgentApprovals({ approvals, sockets, agentId, sessionId, reason: 'spawn_failed' });
     broadcast(sockets, {
       type: 'agent.ended',
       agentId,
@@ -2895,6 +4310,10 @@ function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, socke
   child.on('exit', (code) => {
     cleanup();
     agents.delete(agentId);
+    // The child is gone, so nothing is waiting for an approval any more. A
+    // prompt left on screen would still be answerable, and the answer would
+    // reach a session this task no longer holds.
+    releaseAgentApprovals({ approvals, sockets, agentId, sessionId, reason: 'agent_ended' });
     if (agent._budgetTimer) {
       clearTimeout(agent._budgetTimer);
       agent._budgetTimer = null;
@@ -2903,6 +4322,13 @@ function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, socke
     // failed conversation in the final `result` event and still exits 0, so
     // trusting the code alone would file a broken run as a finished one.
     const reportedFailure = agent.result?.is_error === true;
+    const loginRequired = aiLoginRequiredMessage([
+      agent._stderr || '',
+      agent.result?.result || '',
+    ].filter(Boolean).join('\n'));
+    if (loginRequired) {
+      invalidateAiToolStatusCache();
+    }
     broadcast(sockets, {
       type: 'agent.ended',
       agentId,
@@ -2915,10 +4341,17 @@ function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, socke
         ? '已手动停止，会话交还给你。'
         : (agent._budgetExceeded
           ? (agent._budgetExceeded === 'tool_calls' ? '工具调用次数超出预算，已强制停止。' : '超出时间预算，已强制停止。')
-          : (reportedFailure ? 'AI 任务以失败结束，会话已交还。请查看上方输出。' : '')),
+          : (loginRequired
+            ? `Claude Code 未登录，本地 AI agent 无法启动。请在普通终端运行 claude 并按提示执行 /login，登录成功后回到 probeX 重新执行。原始提示：${loginRequired}`
+            : (reportedFailure ? 'AI 任务以失败结束，会话已交还。请查看上方输出。' : ''))),
       elapsedMs: Date.now() - agent.startedAt,
       toolCalls: agent.toolCalls,
       summary: String(agent.result?.result || ''),
+      // Carried from the CLI's own `result` event rather than counted here: the
+      // hand-over card is the run's receipt, and a number this side guessed
+      // would not match what `claude` itself reports for the same run.
+      turns: Number(agent.result?.num_turns) || null,
+      costUsd: typeof agent.result?.total_cost_usd === 'number' ? agent.result.total_cost_usd : null,
     });
   });
 
@@ -3185,6 +4618,7 @@ function defaultProfile() {
       logDir: '',
     },
     settings: {
+      theme: 'default',
       rawInputEnabled: true,
       autoOpenAtPanel: true,
       atPanelVisible: false,
@@ -3192,7 +4626,20 @@ function defaultProfile() {
       scrollback: DEFAULT_WEBVIEW_SCROLLBACK,
       fontSize: DEFAULT_WEBVIEW_FONT_SIZE,
       trackWindowSize: DEFAULT_TRACK_WINDOW_SIZE,
+      terminalMarkersVisible: true,
+      logMonitorKeywords: [],
       trackReportDir: '',
+      explorerDragStageMb: DEFAULT_EXPLORER_DRAG_STAGE_MB,
+      localModelBaseUrl: DEFAULT_OLLAMA_BASE_URL,
+      localModelName: '',
+      useOllamaByDefault: false,
+      // The dock starts closed: it is a debugging surface, and opening the app
+      // onto a terminal squeezed by a panel the user never asked for reads as a
+      // layout bug. Opening it once is remembered from then on.
+      analysisPanelOpen: false,
+      analysisPanelHeight: DEFAULT_ANALYSIS_DOCK_HEIGHT,
+      autoReplyEnabled: false,
+      autoReplyRules: [],
     },
     editor: {
       default: '',
@@ -3252,6 +4699,8 @@ function sanitizeProfile(value) {
       logDir: String(exportsProfile.logDir || '').trim(),
     },
     settings: {
+      theme: ['default', 'red', 'orange', 'yellow', 'green', 'blue', 'indigo', 'violet'].includes(settingsProfile.theme)
+        ? settingsProfile.theme : 'default',
       rawInputEnabled: settingsProfile.rawInputEnabled !== false,
       autoOpenAtPanel: settingsProfile.autoOpenAtPanel !== false,
       atPanelVisible: settingsProfile.atPanelVisible === true,
@@ -3264,11 +4713,22 @@ function sanitizeProfile(value) {
       highlightRulesCollapsed: settingsProfile.highlightRulesCollapsed !== false,
       sessionOrder: Array.isArray(settingsProfile.sessionOrder)
         ? settingsProfile.sessionOrder.filter(Boolean) : [],
-      highlightRules: sanitizeHighlightRules(settingsProfile.highlightRules),
+      ...(Array.isArray(settingsProfile.highlightRules)
+        ? { highlightRules: sanitizeHighlightRules(settingsProfile.highlightRules) } : {}),
       scrollback: clampScrollback(settingsProfile.scrollback),
       fontSize: clampWebviewFontSize(settingsProfile.fontSize),
       trackWindowSize: clampTrackWindowSize(settingsProfile.trackWindowSize),
+      terminalMarkersVisible: settingsProfile.terminalMarkersVisible !== false,
+      logMonitorKeywords: normalizeStrings(settingsProfile.logMonitorKeywords),
       trackReportDir: String(settingsProfile.trackReportDir || '').trim(),
+      explorerDragStageMb: clampExplorerDragStageMb(settingsProfile.explorerDragStageMb),
+      localModelBaseUrl: normalizeOllamaBaseUrl(settingsProfile.localModelBaseUrl),
+      localModelName: sanitizeOllamaModelName(settingsProfile.localModelName),
+      useOllamaByDefault: settingsProfile.useOllamaByDefault === true,
+      analysisPanelOpen: settingsProfile.analysisPanelOpen === true,
+      analysisPanelHeight: clampAnalysisDockHeight(settingsProfile.analysisPanelHeight),
+      autoReplyEnabled: settingsProfile.autoReplyEnabled === true,
+      autoReplyRules: sanitizeAutoReplyRules(settingsProfile.autoReplyRules),
     },
     editor: sanitizeEditor(value?.editor),
     quickCommands,
@@ -3466,11 +4926,27 @@ function clampWebviewFontSize(value) {
 }
 
 // Keyword tracker context window, mirroring `probex.trackWindowSize`.
+// 0 is meaningful here -- it turns drag-out staging off -- so it is clamped
+// rather than replaced by the default the way an unset value is.
+function clampExplorerDragStageMb(value) {
+  if (value === undefined || value === null || value === '' || !Number.isFinite(Number(value))) {
+    return DEFAULT_EXPLORER_DRAG_STAGE_MB;
+  }
+  return Math.min(MAX_EXPLORER_DRAG_STAGE_MB, Math.max(0, Math.floor(Number(value))));
+}
+
 function clampTrackWindowSize(value) {
   if (value === undefined || value === null || value === '' || !Number.isFinite(Number(value))) {
     return DEFAULT_TRACK_WINDOW_SIZE;
   }
   return Math.min(MAX_TRACK_WINDOW_SIZE, Math.max(MIN_TRACK_WINDOW_SIZE, Math.floor(Number(value))));
+}
+
+function clampAnalysisDockHeight(value) {
+  if (value === undefined || value === null || value === '' || !Number.isFinite(Number(value))) {
+    return DEFAULT_ANALYSIS_DOCK_HEIGHT;
+  }
+  return Math.min(MAX_ANALYSIS_DOCK_HEIGHT, Math.max(MIN_ANALYSIS_DOCK_HEIGHT, Math.round(Number(value))));
 }
 
 function sanitizeBoundedNumber(value, fallback, min, max) {
@@ -3479,6 +4955,35 @@ function sanitizeBoundedNumber(value, fallback, min, max) {
     return fallback;
   }
   return Math.max(min, Math.min(max, number));
+}
+
+// Auto Reply rules, as the sidebar keeps them. A rule is a pattern, the text to
+// send back, and how long to wait first. Both strings are user data that reaches
+// the device, so the shape is pinned here and nothing is inferred: a rule with
+// no pattern, or with a pattern and no response, is dropped because it can never
+// do anything useful.
+//
+// `response` is intentionally NOT trimmed of its escapes (`\n` stays two
+// characters): the renderer decodes them at send time, and a server-side
+// conversion would send a literal backslash-n through an older build.
+function sanitizeAutoReplyRules(value) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value
+    .filter(function (item) { return item && typeof item === 'object'; })
+    .map(function (item) {
+      return {
+        pattern: typeof item.pattern === 'string' ? item.pattern.trim() : '',
+        response: typeof item.response === 'string' ? item.response : '',
+        isRegex: item.isRegex === true,
+        caseSensitive: item.caseSensitive === true,
+        delayMs: sanitizeBoundedNumber(item.delayMs, 0, 0, AUTO_REPLY_MAX_DELAY_MS),
+        enabled: item.enabled !== false,
+      };
+    })
+    .filter(function (rule) { return rule.pattern.length > 0; })
+    .slice(0, AUTO_REPLY_MAX_RULES);
 }
 
 function sanitizeHighlightRules(value) {
@@ -4648,6 +6153,7 @@ async function sftpUpload(repoRoot, resourcesPath, body, sessions = new Map()) {
   const remotePath = requiredString(body.remotePath, 'remotePath');
   const args = ['tool', 'sftp', 'upload', host, localPath, remotePath];
   addSftpArgs(args, body, sessions);
+  if (body.recursive) { args.push('--recursive'); }
   const stdout = await runCli(repoRoot, resourcesPath, args, { timeout: transferTimeoutMs(body) });
   return { ok: true, output: stripAnsi(stdout) };
 }
@@ -4658,6 +6164,7 @@ async function sftpDownload(repoRoot, resourcesPath, body, sessions = new Map())
   const localPath = requiredString(body.localPath, 'localPath');
   const args = ['tool', 'sftp', 'download', host, remotePath, localPath];
   addSftpArgs(args, body, sessions);
+  if (body.recursive) { args.push('--recursive'); }
   const stdout = await runCli(repoRoot, resourcesPath, args, { timeout: transferTimeoutMs(body) });
   return { ok: true, output: stripAnsi(stdout) };
 }
@@ -4667,8 +6174,106 @@ async function sftpDelete(repoRoot, resourcesPath, body, sessions = new Map()) {
   const remotePath = requiredString(body.remotePath, 'remotePath');
   const args = ['tool', 'sftp', 'delete', host, remotePath];
   addSftpArgs(args, body, sessions);
-  const stdout = await runCli(repoRoot, resourcesPath, args);
+  if (body.recursive) { args.push('--recursive'); }
+  const stdout = await runCli(repoRoot, resourcesPath, args, { timeout: transferTimeoutMs(body) });
   return { ok: true, output: stripAnsi(stdout) };
+}
+
+// The single-entry operations below answer with the CLI's parsed JSON rather
+// than its raw output: the renderer reports these as toasts and needs the
+// resulting path, not a listing to print.
+
+async function sftpMkdir(repoRoot, resourcesPath, body, sessions = new Map()) {
+  const host = requiredString(body.host, 'host');
+  const remotePath = requiredString(body.remotePath, 'remotePath');
+  const args = ['tool', 'sftp', 'mkdir', host, remotePath, '--json'];
+  addSftpArgs(args, body, sessions);
+  if (body.parents !== false) { args.push('--parents'); }
+  const parsed = parseCliJson(await runCli(repoRoot, resourcesPath, args, { timeout: transferTimeoutMs(body) }));
+  return { ok: true, path: String(parsed.path || remotePath), parents: parsed.parents !== false };
+}
+
+async function sftpRename(repoRoot, resourcesPath, body, sessions = new Map()) {
+  return sftpEntryOp('rename', repoRoot, resourcesPath, body, sessions);
+}
+
+async function sftpMove(repoRoot, resourcesPath, body, sessions = new Map()) {
+  return sftpEntryOp('move', repoRoot, resourcesPath, body, sessions);
+}
+
+async function sftpCopy(repoRoot, resourcesPath, body, sessions = new Map()) {
+  return sftpEntryOp('copy', repoRoot, resourcesPath, body, sessions);
+}
+
+async function sftpEntryOp(verb, repoRoot, resourcesPath, body, sessions = new Map()) {
+  const host = requiredString(body.host, 'host');
+  const remotePath = requiredString(body.remotePath, 'remotePath');
+  const newPath = requiredString(body.newPath, 'newPath');
+  const args = ['tool', 'sftp', verb, host, remotePath, newPath, '--json'];
+  addSftpArgs(args, body, sessions);
+  // Only `move` and `copy` accept it, and `rename` never crosses a directory.
+  if (body.recursive && verb !== 'rename') { args.push('--recursive'); }
+  const parsed = parseCliJson(await runCli(repoRoot, resourcesPath, args, { timeout: transferTimeoutMs(body) }));
+  return {
+    ok: true,
+    fromPath: String(parsed.fromPath || remotePath),
+    toPath: String(parsed.toPath || newPath),
+  };
+}
+
+// Dragging a remote entry out to the desktop needs a local file to hand the
+// window manager, and the drag gesture is already under way by then, so the
+// renderer stages first and starts the native drag as soon as this returns.
+const DRAG_STAGE_ROOT = path.join(os.tmpdir(), 'probex-drag');
+const DRAG_STAGE_TTL_MS = 60 * 60 * 1000;
+
+async function sftpStage(repoRoot, resourcesPath, body, sessions = new Map()) {
+  const items = Array.isArray(body.items) ? body.items : [];
+  if (!items.length) { throw new Error('items is required'); }
+  await pruneDragStages();
+  await fs.promises.mkdir(DRAG_STAGE_ROOT, { recursive: true });
+  const stageDir = await fs.promises.mkdtemp(path.join(DRAG_STAGE_ROOT, 'stage-'));
+  const localPaths = [];
+  for (const item of items) {
+    const remotePath = requiredString(item?.remotePath, 'remotePath');
+    const name = path.posix.basename(remotePath.replace(/\/+$/, '')) || 'item';
+    // Two staged entries can share a basename; keep both instead of clobbering.
+    let localPath = path.join(stageDir, name);
+    for (let suffix = 2; localPaths.includes(localPath); suffix += 1) {
+      localPath = path.join(stageDir, `${suffix}-${name}`);
+    }
+    await sftpDownload(repoRoot, resourcesPath, {
+      ...body,
+      remotePath,
+      localPath,
+      recursive: item?.isDir === true,
+    }, sessions);
+    localPaths.push(localPath);
+  }
+  return { ok: true, stageDir, localPaths };
+}
+
+async function pruneDragStages() {
+  let entries = [];
+  try {
+    entries = await fs.promises.readdir(DRAG_STAGE_ROOT, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - DRAG_STAGE_TTL_MS;
+  await Promise.all(entries.filter((entry) => entry.isDirectory()).map(async (entry) => {
+    const target = path.join(DRAG_STAGE_ROOT, entry.name);
+    try {
+      const stats = await fs.promises.stat(target);
+      if (stats.mtimeMs < cutoff) { await fs.promises.rm(target, { recursive: true, force: true }); }
+    } catch {
+      // A stage another window is still dragging from: leave it alone.
+    }
+  }));
+}
+
+function parseCliJson(output) {
+  return JSON.parse(stripAnsi(output));
 }
 
 async function sftpRead(repoRoot, resourcesPath, body, sessions = new Map()) {
@@ -4906,4 +6511,4 @@ async function runObserve(repoRoot, resourcesPath, userDataPath, body) {
   }
 }
 
-module.exports = { createAppServer };
+module.exports = { createAppServer, readProfile };

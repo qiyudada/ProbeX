@@ -1,8 +1,67 @@
 const assert = require('assert/strict');
 const test = require('node:test');
-const { createTracker, matchKeywords } = require('../tracker-model');
+const { createTracker, matchKeywords, matchGroups, normalizeGroups, normalizeStrings } = require('../tracker-model');
 
 const PLAIN = [{ text: 'error' }];
+
+test('legacy multi-string groups migrate to individual stable strings and unique colors', () => {
+  const strings = normalizeStrings([
+    { id: 'errors', name: 'Errors', patterns: ['ERROR', 'panic'], color: '#ff4d4f' },
+    { id: 'network', patterns: ['CONNECT', 'timeout'], color: '#40a9ff' },
+  ]);
+  assert.deepEqual(strings.map((entry) => entry.text), ['ERROR', 'panic', 'CONNECT', 'timeout']);
+  assert.ok(strings.every((entry) => entry.patterns.length === 1 && entry.name === entry.text));
+  assert.equal(new Set(strings.map((entry) => entry.color)).size, 4);
+  assert.equal(new Set(strings.map((entry) => entry.id)).size, 4);
+  assert.deepEqual(normalizeStrings(strings), strings);
+});
+
+test('named groups match all applicable groups, once per group, with stable IDs and colors', () => {
+  const groups = normalizeGroups([
+    { id: 'errors', name: 'Errors', patterns: ['ERROR', 'panic'], color: '#ff4d4f' },
+    { id: 'network', name: 'Network', patterns: ['CONNECT', 'timeout'], color: '#40a9ff' },
+  ]);
+  assert.deepEqual(matchGroups('ERROR panic CONNECT timeout', groups).map((group) => group.id), ['errors', 'network']);
+  assert.deepEqual(matchGroups('all quiet', groups), []);
+  assert.deepEqual(normalizeGroups(groups), groups);
+  assert.equal(normalizeGroups([groups[1]])[0].color, '#40a9ff');
+  assert.equal(normalizeGroups([{ text: 'legacy' }])[0].patterns[0], 'legacy');
+});
+
+test('group matching preserves regex and case-sensitive options', () => {
+  const groups = normalizeGroups([
+    { name: 'ports', patterns: ['ttyUSB\\d+', 'COM\\d+'], isRegex: true, caseSensitive: true },
+    { name: 'states', patterns: ['UP', 'READY'], caseSensitive: true },
+  ]);
+  assert.equal(matchGroups('ttyUSB20 READY', groups).length, 2);
+  assert.equal(matchGroups('ttyusb20 ready', groups).length, 0);
+});
+
+test('unfinished lines appear immediately and finalize without duplicate events or contexts', () => {
+  const tracker = createTracker({ windowSize: 1 });
+  tracker.feedLine('before', []);
+  const event = tracker.previewLine('ERROR', ['error'], { row: 1 });
+  assert.equal(tracker.matches.length, 1);
+  assert.equal(tracker.lineCount, 1);
+  assert.equal(tracker.previewLine('ERROR timeout', ['error', 'timeout'], { row: 1 }), event);
+  assert.equal(tracker.matches.length, 1);
+  assert.equal(tracker.feedLine('ERROR timeout complete', ['error', 'timeout'], { row: 1 }), event);
+  assert.equal(tracker.lineCount, 2);
+  assert.equal(tracker.matches.length, 1);
+  tracker.feedLine('after', []);
+  assert.deepEqual(event.contextLines.map((entry) => entry.text), ['before', 'ERROR timeout complete', 'after']);
+  assert.equal(tracker.preview, null);
+});
+
+test('a preview that no longer matches is removed and preview events obey the cap', () => {
+  const tracker = createTracker({ maxEvents: 1 });
+  tracker.feedLine('ERROR', ['error']);
+  tracker.previewLine('ERROR', ['error']);
+  assert.equal(tracker.matches.length, 1);
+  assert.equal(tracker.discarded, 1);
+  tracker.previewLine('ERROR suffix', []);
+  assert.equal(tracker.matches.length, 0);
+});
 
 test('matchKeywords handles plain, case-sensitive and multi-keyword matching', () => {
   // Plain matching is case-insensitive by default (extension parity).
