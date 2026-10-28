@@ -28,6 +28,13 @@ const MAX_TERMINAL_FONT_SIZE = 32;
 const DEFAULT_TERMINAL_FONT_SIZE = 12;
 const TERMINAL_FONT_SIZE_STEP = 1;
 
+// What an SSH session starts when its command field is left blank: a login
+// shell. app-server.js resolves the same fallback, and there is no way to share
+// a constant across the renderer/server split, so the string is duplicated
+// deliberately. It marks "the user gave no command", which is why the session
+// lists hide it instead of echoing it back as if it were a typed command.
+const SSH_LOGIN_SHELL_COMMAND = 'exec "${SHELL:-/bin/sh}" -l';
+
 // The Analysis dock's height, mirroring `analysisPanelHeight` in the profile.
 // The server clamps to the same range; the renderer clamps again against the
 // window's current height when it lays the panel out.
@@ -652,6 +659,10 @@ function autoReplySeedRule(definition) {
     response: String(source.response == null ? '' : source.response),
     delayMs: autoReplyClampDelay(source.delayMs),
     enabled: source.enabled !== false,
+    // Opt-in. A rule that matches only shows an inline hint and waits for
+    // Enter; autoSend is for the rules a user has deliberately armed to type
+    // into the device with nobody watching.
+    autoSend: source.autoSend === true,
     sends: 0,
   };
 }
@@ -907,6 +918,10 @@ const state = {
     // in-app only; the OS clipboard holds local paths for the other direction.
     clipboard: null,
     busy: false,
+    followTerminal: false,
+    followTimer: null,
+    followPending: false,
+    followGeneration: 0,
     // remotePath -> { localPath, stagedAt }: local copies kept for drag-out.
     dragStage: new Map(),
     // Set while an internal drag is in flight so a dragover of our own rows
@@ -971,6 +986,12 @@ const state = {
     // Responses sent recently, and when. The device echoes what is typed, and
     // without this the echo would match the rule again and loop forever.
     echoes: new Map(),
+    // The match waiting for the user: { ruleId, pattern, line, response,
+    // sessionId, hint, rendered }. A rule without autoSend only records the
+    // match and draws an inline hint; Enter in the terminal sends it, Esc (or
+    // any other key, or the next device line) dismisses it. One at a time --
+    // the newest prompt is the one on screen.
+    pending: null,
   },
   // AI Assistant conversation history
   aiHistory: [],
@@ -1385,6 +1406,7 @@ const els = {
   autoReplyIsRegex: document.getElementById('auto-reply-is-regex'),
   autoReplyCaseSensitive: document.getElementById('auto-reply-case-sensitive'),
   autoReplyDelayInput: document.getElementById('auto-reply-delay-input'),
+  autoReplyAutoSend: document.getElementById('auto-reply-auto-send'),
   autoReplyAddBtn: document.getElementById('auto-reply-add-btn'),
   autoReplyRuleList: document.getElementById('auto-reply-rule-list'),
   autoReplySidebarRules: document.getElementById('auto-reply-sidebar-rules'),
@@ -1394,6 +1416,8 @@ const els = {
   settingAutoReplyStatus: document.getElementById('setting-auto-reply-status'),
   autoReplyStatus: document.getElementById('auto-reply-status'),
   autoReplySentCount: document.getElementById('auto-reply-sent-count'),
+  autoReplyPending: document.getElementById('auto-reply-pending'),
+  autoReplySidebarPending: document.getElementById('auto-reply-sidebar-pending'),
   autoReplyLast: document.getElementById('auto-reply-last'),
   autoReplyClear: document.getElementById('auto-reply-clear'),
   autoReplyDefaults: document.getElementById('auto-reply-defaults-btn'),
@@ -2853,6 +2877,13 @@ function bindUi() {
       closeSettingsModal();
       return;
     }
+    // A hint waiting for Enter is the topmost thing on the terminal: Escape
+    // cancels it before the go-to-line bar or a line selection takes the key.
+    if (event.key === 'Escape' && state.autoReply.pending) {
+      event.preventDefault();
+      autoReplyDismissPending();
+      return;
+    }
     // Ahead of the selection branch: closing the go-to-line bar must not also
     // throw away the ranges the user was looking at.
     if (event.key === 'Escape' && state.lineJump.barOpen) {
@@ -4095,6 +4126,8 @@ function createTerminalInstance(opts) {
     scrollback,
     fontFamily: 'JetBrains Mono, Cascadia Code, Consolas, monospace',
     fontSize: clampTerminalFontSize(state.profile?.settings?.fontSize),
+    // DOM rows clip at the cell boundary; leave room for low glyphs such as _.
+    lineHeight: 1.2,
     // Only present when the caller picked a grid. xterm validates every option
     // it is handed and logs "cols must be numeric, value: undefined" for an
     // explicit undefined, so an unconditional `cols`/`rows` would put two
@@ -4242,6 +4275,10 @@ function initXterm() {
     scrollback: clampScrollback(state.profile?.settings?.scrollback),
     highlight: true,
     onData: (chunk) => {
+      // A pending Auto Reply hint owns Enter: it sends the rule's response
+      // instead of forwarding the keystroke, which would answer the prompt with
+      // an empty line. Any other key dismisses the hint and goes to the device.
+      if (autoReplyHandlePendingKey(chunk)) return;
       const activeSessionId = resolveActiveSessionId();
       if (!activeSessionId) return;
       void sendRawData(chunk);
@@ -4303,6 +4340,7 @@ function createSessionTerminal(sessionId, port) {
     // Bound to this specific session, not to whatever is active.
     onData: (chunk) => {
       if (state.sessionId !== sessionId) return;
+      if (autoReplyHandlePendingKey(chunk)) return;
       void sendRawData(chunk);
     },
   });
@@ -4321,6 +4359,9 @@ function createSessionTerminal(sessionId, port) {
   };
   terminalMap.set(sessionId, entry);
   entry.xterm.writeln(appTerminalNotice(`[session] ${port || sessionId}`));
+  if (terminalDataQueue.has(sessionId) && !terminalDataFlushFrame) {
+    terminalDataFlushFrame = requestAnimationFrame(flushTerminalDataQueue);
+  }
   return entry;
 }
 
@@ -7332,7 +7373,7 @@ function logMonitorReleaseTerminal(term) {
   if (!term) { return; }
   logMonitorClearHighlights(term);
   const queue = logMonitorWriteQueues.get(term);
-  if (queue) { queue.pending = ''; queue.closed = true; }
+  if (queue) { queue.entries = []; queue.closed = true; }
   for (const chunk of state.logMonitor.chunks) {
     if (chunk.term === term) { logMonitorDisposeChunk(chunk); }
   }
@@ -7498,30 +7539,55 @@ function logMonitorWantsFeed() {
   return state.logMonitor.enabled && state.logMonitor.keywords.length > 0;
 }
 
-function writeMonitoredTerminal(term, text) {
-  if (!term || typeof term.write !== 'function') { return; }
+// Every write to a session terminal goes through this per-terminal queue: device
+// output, and Auto Reply's inline hint. Two things ride on the ordering. A hint
+// is drawn for a prompt in the chunk that was just fed, and xterm may still be
+// applying an earlier chunk, so writing the hint directly would put it above
+// the prompt it belongs to. And the log monitor opens a chunk per device write,
+// so the hint must not be one: it is not device output, and indexing it would
+// make a keyword match on the app's own prose.
+//
+// A raw entry goes through the highlight wrapper's escape hatch, which flushes
+// the wrapper's carried tail first and skips re-highlighting. Hint text has no
+// newline, so the normal path would hold it in `carryOver` and splice it into
+// the next device line.
+function queueTerminalWrite(term, text, { monitor = true, raw = false } = {}) {
+  if (!term) { return; }
+  const value = String(text == null ? '' : text);
+  if (!value) { return; }
   let queue = logMonitorWriteQueues.get(term);
   if (!queue) {
-    queue = { pending: '', writing: false, closed: false };
+    queue = { entries: [], writing: false, closed: false };
     logMonitorWriteQueues.set(term, queue);
   }
-  queue.pending += text;
+  queue.entries.push({ text: value, monitor, raw });
   const drain = () => {
-    if (queue.closed || queue.writing || !queue.pending) { return; }
-    const data = queue.pending;
-    queue.pending = '';
+    if (queue.closed || queue.writing) { return; }
+    const entry = queue.entries.shift();
+    if (!entry) { return; }
     queue.writing = true;
     const generation = state.logMonitor.generation || 0;
-    const chunk = logMonitorWantsFeed() ? logMonitorBeginChunk(term) : null;
-    term.write(data, () => {
+    const chunk = entry.monitor && logMonitorWantsFeed() ? logMonitorBeginChunk(term) : null;
+    const done = () => {
       if (chunk && !queue.closed && term === logMonitorActiveTerminal()
-          && generation === (state.logMonitor.generation || 0)) { logMonitorFeedRaw(data, chunk); }
+          && generation === (state.logMonitor.generation || 0)) { logMonitorFeedRaw(entry.text, chunk); }
       queue.writing = false;
       scheduleLiveLineNumberRefresh();
       drain();
-    });
+    };
+    if (entry.raw && typeof term.probexRawWrite === 'function') {
+      term.probexRawWrite(entry.text, done);
+    } else if (typeof term.write === 'function') {
+      term.write(entry.text, done);
+    } else {
+      done();
+    }
   };
   drain();
+}
+
+function writeMonitoredTerminal(term, text) {
+  queueTerminalWrite(term, text);
 }
 
 function logMonitorPlainText(text) {
@@ -8305,6 +8371,9 @@ function autoReplyResetLine() {
 
 function autoReplyResetStream(sessionId = '') {
   autoReplyCancelTimers();
+  // A hint belongs to the stream it was drawn on. Clearing it here also covers
+  // the switch-off and rule-change paths, which both reset the stream.
+  autoReplyDismissPending();
   autoReplyResetLine();
   state.autoReply.echoes.clear();
   state.autoReply.feedSession = sessionId;
@@ -8324,6 +8393,14 @@ function autoReplyFeedRaw(rawText) {
   if (!sessionId) { return; }
   const text = String(rawText || '');
   if (!text) { return; }
+
+  // A prompt waiting for the user has no line terminator after it. Once the
+  // device prints one, that prompt is behind the cursor and its hint is stale:
+  // whatever the output says next, the reply no longer answers what is on
+  // screen.
+  if (state.autoReply.pending && /[\r\n]/.test(text)) {
+    autoReplyDismissPending();
+  }
 
   const parts = (state.autoReply.line + text).split(/\r\n|\r|\n/);
   const tail = parts.pop() ?? '';
@@ -8353,13 +8430,20 @@ function autoReplyConsiderLine(line, fired) {
     const response = autoReplyDecodeResponse(rule.response);
     if (!response) { continue; }
     fired.add(rule.id);
-    autoReplyDispatch(rule, response);
+    autoReplyDispatch(rule, response, line);
     return;
   }
 }
 
-function autoReplyDispatch(rule, response) {
+function autoReplyDispatch(rule, response, line) {
   const sessionId = state.sessionId || '';
+  // The default: show what would be sent and wait. Nothing reaches the device
+  // until the user presses Enter in the terminal. A rule armed with autoSend
+  // skips the confirmation and is the only path that types unreviewed.
+  if (rule.autoSend !== true) {
+    autoReplyWaitForEnter(rule, response, line, sessionId);
+    return;
+  }
   const delay = autoReplyClampDelay(rule.delayMs);
   if (delay <= 0) {
     void autoReplySend(rule, response, sessionId);
@@ -8394,6 +8478,185 @@ async function autoReplySend(rule, response, sessionId) {
   // The response itself is deliberately absent from this line.
   appendTerminal(`[auto-reply] Matched "${rule.pattern}" — sent ${response.length} byte(s).`);
   await sendRawData(response, sessionId);
+}
+
+// ── Confirmation ──────────────────────────────────────────────────────
+//
+// A rule that has not been armed with autoSend only announces its match: the
+// hint is drawn after the prompt, on the same line, and nothing is sent. The
+// hint lives only in xterm -- writeToTerminals, not appendTerminal -- because
+// it shows the response, which is routinely a password and must never reach the
+// exportable transcript.
+
+// The response as the hint shows it: escapes decoded, invisible keys spelled
+// out, line breaks flattened so the hint cannot spill onto a line it does not
+// own.
+function autoReplyHintText(response) {
+  return String(response || '')
+    .replace(/\r/g, '⏎')
+    .replace(/\n/g, '⏎')
+    .replace(/\t/g, '⇥')
+    .replace(/[\x00-\x1f\x7f]/g, '');
+}
+
+function autoReplyHintMarkup(pending) {
+  const body = autoReplyHintText(pending.response) || '(Enter)';
+  // `login:  [auto reply]----> root`. The line stays a prompt: the prompt is
+  // still the leftmost thing on it and the offered reply sits where the caret
+  // would be after typing it. The keys are not spelled out here -- a login
+  // prompt already shares this line, and the notice in the panel beside the
+  // terminal names them.
+  return `\x1b[2m[auto reply]---->\x1b[0m \x1b[36m${body}\x1b[0m`;
+}
+
+// Draws the hint after the unfinished prompt. The terminal's raw write is used
+// rather than writeToTerminals for two reasons: the highlight wrapper holds a
+// tail with no newline in `carryOver`, so the prompt may not be on screen yet
+// (force-flushing it first puts the cursor where the device left it), and hint
+// text that went through the wrapper would be carried into the next device
+// line. Neither `writeMonitoredTerminal` (the log monitor would index the hint
+// as device output) nor `appendTerminal` (it shows the response, which must
+// never reach the transcript) is right here.
+function autoReplyDrawHint(pending) {
+  if (pending.rendered) { return; }
+  const term = xterm;
+  if (!term) { return; }
+  const hasPrompt = autoReplySanitizeForTerminal(pending.line).trim().length > 0;
+  pending.term = term;
+  pending.rendered = true;
+  autoReplyTerminalWrite(term, `${hasPrompt ? '   ' : '\r\n'}${autoReplyHintMarkup(pending)}`);
+}
+
+// Queued behind whatever the device wrote, and unmonitored: the hint shares a
+// line with the prompt, so it has to land after the prompt's own text, and it
+// is app prose rather than device output.
+function autoReplyTerminalWrite(term, text) {
+  if (!term || !text) { return; }
+  queueTerminalWrite(term, String(text), { monitor: false, raw: true });
+  scheduleLiveLineNumberRefresh();
+}
+
+// Erases the drawn hint and puts the prompt text back under the cursor. Only
+// the term the hint was drawn on is touched: a stream switch dismisses before
+// the module-level `xterm` moves to the new session's terminal.
+function autoReplyEraseHint(pending) {
+  if (!pending || !pending.rendered) { return; }
+  pending.rendered = false;
+  const term = pending.term;
+  if (!term) { return; }
+  autoReplyTerminalWrite(term, '\r\x1b[2K');
+  autoReplyRedrawLineOn(term, pending.line);
+}
+
+// The transcript still holds the device's own copy of the prompt; this redraw
+// exists only so the terminal does not lose the prompt whose line the hint was
+// sharing. It is written dim, as app prose.
+function autoReplyRedrawLineOn(term, line) {
+  const visible = autoReplySanitizeForTerminal(line).replace(/^\s+$/, '');
+  if (!visible) { return; }
+  autoReplyTerminalWrite(term, `\x1b[2m${visible}\x1b[0m`);
+}
+
+function autoReplyWaitForEnter(rule, response, line, sessionId) {
+  if (!sessionId) { return; }
+  // Replacing a hint erases the old one first, or the terminal accumulates one
+  // stale line per prompt.
+  autoReplyDismissPending();
+  const pending = {
+    ruleId: rule.id,
+    pattern: rule.pattern,
+    line: String(line || ''),
+    response,
+    sessionId,
+    rendered: false,
+  };
+  state.autoReply.pending = pending;
+  autoReplyDrawHint(pending);
+  autoReplyRenderPending();
+}
+
+// Only printable text is redrawn: a stray escape or control byte in a device
+// line must not be replayed into the terminal a second time.
+function autoReplySanitizeForTerminal(text) {
+  return String(text || '').replace(/[\x00-\x1f\x7f]/g, '');
+}
+
+function autoReplyDismissPending() {
+  const pending = state.autoReply.pending;
+  if (!pending) { return false; }
+  state.autoReply.pending = null;
+  autoReplyEraseHint(pending);
+  autoReplyRenderPending();
+  return true;
+}
+
+// True when the keystrokes are the user answering the hint rather than typing
+// at the device. Enter sends. Esc dismisses and is swallowed -- forwarding a
+// bare 0x1b would leave the device expecting the rest of an escape sequence.
+// Any other key dismisses and is still forwarded: typing over a live prompt is
+// the user taking over, and it must not also fire the rule.
+function autoReplyHandlePendingKey(data) {
+  const pending = state.autoReply.pending;
+  if (!pending) { return false; }
+  const text = String(data || '');
+  if (!text) { return false; }
+  if (text === '\r' || text === '\n') {
+    void autoReplyConfirmPending();
+    return true;
+  }
+  if (text === '\x1b') {
+    autoReplyDismissPending();
+    return true;
+  }
+  autoReplyDismissPending();
+  return false;
+}
+
+async function autoReplyConfirmPending() {
+  const pending = state.autoReply.pending;
+  if (!pending) { return; }
+  const rule = state.autoReply.rules.find((item) => item.id === pending.ruleId);
+  const sessionId = state.sessionId || '';
+  state.autoReply.pending = null;
+  autoReplyEraseHint(pending);
+  autoReplyRenderPending();
+  if (!rule || rule.enabled === false) { return; }
+  if (sessionId !== pending.sessionId) { return; }
+  // The delay belongs to the rule, not to the confirmation: a user who armed a
+  // rule with a delay gets the same pause before the bytes go out.
+  autoReplyDispatchConfirmed(rule, pending.response, sessionId);
+}
+
+function autoReplyDispatchConfirmed(rule, response, sessionId) {
+  const delay = autoReplyClampDelay(rule.delayMs);
+  if (delay <= 0) {
+    void autoReplySend(rule, response, sessionId);
+    return;
+  }
+  const timer = setTimeout(() => {
+    if (!state.autoReply.timers.has(timer)) { return; }
+    state.autoReply.timers.delete(timer);
+    if ((state.sessionId || '') !== sessionId) { return; }
+    void autoReplySend(rule, response, sessionId);
+  }, delay);
+  state.autoReply.timers.add(timer);
+}
+
+// The pending match, shown where the user is already looking: beside the
+// terminal and in the sidebar. The response is deliberately not part of it --
+// the terminal hint already shows it, and this markup is ordinary DOM.
+function autoReplyRenderPending() {
+  const pending = state.autoReply.pending;
+  for (const el of [els.autoReplyPending, els.autoReplySidebarPending]) {
+    if (!el) { continue; }
+    if (!pending) {
+      el.classList.add('hidden');
+      el.textContent = '';
+      continue;
+    }
+    el.classList.remove('hidden');
+    el.textContent = `[auto reply] ${pending.pattern} ----> Enter to send · Esc to cancel`;
+  }
 }
 
 function autoReplySetEnabled(enabled, { persist = true } = {}) {
@@ -8442,6 +8705,7 @@ function autoReplyResetEditor() {
   if (els.autoReplyIsRegex) { els.autoReplyIsRegex.checked = false; }
   if (els.autoReplyCaseSensitive) { els.autoReplyCaseSensitive.checked = false; }
   if (els.autoReplyDelayInput) { els.autoReplyDelayInput.value = '0'; }
+  if (els.autoReplyAutoSend) { els.autoReplyAutoSend.checked = false; }
   if (els.autoReplyAddBtn) { els.autoReplyAddBtn.textContent = '+ Add Rule'; }
   els.autoReplyCancelEdit?.classList.add('hidden');
   els.autoReplyEditorError?.classList.add('hidden');
@@ -8464,6 +8728,7 @@ function autoReplyEditRule(id) {
   if (els.autoReplyIsRegex) { els.autoReplyIsRegex.checked = rule.isRegex; }
   if (els.autoReplyCaseSensitive) { els.autoReplyCaseSensitive.checked = rule.caseSensitive; }
   if (els.autoReplyDelayInput) { els.autoReplyDelayInput.value = String(rule.delayMs); }
+  if (els.autoReplyAutoSend) { els.autoReplyAutoSend.checked = rule.autoSend === true; }
   if (els.autoReplyAddBtn) { els.autoReplyAddBtn.textContent = 'Save Rule'; }
   els.autoReplyCancelEdit?.classList.remove('hidden');
 }
@@ -8510,6 +8775,9 @@ function autoReplyAddRule() {
     isRegex,
     caseSensitive: els.autoReplyCaseSensitive?.checked === true,
     delayMs: autoReplyClampDelay(els.autoReplyDelayInput?.value),
+    // Off unless ticked: a new rule waits for Enter, and only a rule the user
+    // has deliberately armed types into the device on its own.
+    autoSend: els.autoReplyAutoSend?.checked === true,
   };
   if (existing) {
     Object.assign(existing, definition);
@@ -8580,7 +8848,7 @@ function autoReplyRenderRules() {
   const rules = state.autoReply.rules;
   const markup = rules.length ? rules.map((rule) => {
     const response = autoReplyEscapedResponse(rule);
-    const meta = [rule.delayMs > 0 ? `${rule.delayMs}ms` : '', `${rule.sends || 0}`]
+    const meta = [rule.autoSend === true ? 'auto' : 'ask', rule.delayMs > 0 ? `${rule.delayMs}ms` : '', `${rule.sends || 0}`]
       .filter(Boolean).join(' · ');
     return `<div class="auto-reply-rule${rule.enabled === false ? ' is-off' : ''}" data-rule-id="${escapeHtml(rule.id)}">
       <input type="checkbox" class="auto-reply-rule-toggle" data-rule-id="${escapeHtml(rule.id)}"${rule.enabled === false ? '' : ' checked'} title="Enable this rule">
@@ -8895,6 +9163,7 @@ function readAppSettings() {
       caseSensitive: rule.caseSensitive === true,
       delayMs: autoReplyClampDelay(rule.delayMs),
       enabled: rule.enabled !== false,
+      autoSend: rule.autoSend === true,
     })),
   };
 }
@@ -9673,6 +9942,7 @@ function selectModalRecent(dedupKey) {
     if (entry.bytesize && nsModal.bytesizeSelect) nsModal.bytesizeSelect.value = String(entry.bytesize);
     if (entry.parity && nsModal.paritySelect) nsModal.paritySelect.value = entry.parity;
     if (entry.stopbits && nsModal.stopbitsSelect) nsModal.stopbitsSelect.value = String(entry.stopbits);
+    if (entry.lineEnding && nsModal.lineSelect) nsModal.lineSelect.value = entry.lineEnding;
     if (nsModal.rtsctsToggle) nsModal.rtsctsToggle.checked = !!(entry.flowControl && entry.flowControl.rtscts);
     if (nsModal.xonxoffToggle) nsModal.xonxoffToggle.checked = !!(entry.flowControl && entry.flowControl.xonxoff);
     renderModalPorts();
@@ -9681,14 +9951,25 @@ function selectModalRecent(dedupKey) {
     if (nsModal.sshHost) nsModal.sshHost.value = entry.host || '';
     if (nsModal.sshPort) nsModal.sshPort.value = String(entry.sshPort || 22);
     if (nsModal.sshUser) nsModal.sshUser.value = entry.username || '';
-    if (nsModal.sshCommand && entry.command) nsModal.sshCommand.value = entry.command;
+    // The field shows commands only: a recent entry that ran the default login
+    // shell leaves it blank, and connectSshFromModal substitutes the default
+    // again. Otherwise the sentinel would be read back as if it were typed.
+    if (nsModal.sshCommand) nsModal.sshCommand.value = visibleStartupCommand(entry.command);
+    if (nsModal.sshAuthMethod) nsModal.sshAuthMethod.value = entry.username ? 'password' : 'prompt';
+    if (nsModal.sshPassword) nsModal.sshPassword.value = '';
+    if (nsModal.sshKeyFile) nsModal.sshKeyFile.value = '';
     updateSshAuthFields();
   } else if (type === 'telnet') {
     switchNsSessionType('telnet');
     if (nsModal.telnetHost) nsModal.telnetHost.value = entry.host || '';
-    if (nsModal.telnetPort) nsModal.telnetPort.value = String(entry.telnetPort || 23);
+    if (nsModal.telnetPort) nsModal.telnetPort.value = String(entry.telnetPort || entry.sshPort || 23);
     if (nsModal.telnetUser) nsModal.telnetUser.value = entry.username || '';
-    if (nsModal.telnetCommand && entry.command) nsModal.telnetCommand.value = entry.command;
+    if (nsModal.telnetCommand) nsModal.telnetCommand.value = entry.command || '';
+    if (nsModal.telnetPassword) nsModal.telnetPassword.value = '';
+    if (nsModal.telnetPrompt) nsModal.telnetPrompt.value = entry.prompt || '# ';
+    if (nsModal.telnetLoginPrompt) nsModal.telnetLoginPrompt.value = entry.loginPrompt || 'login: ';
+    if (nsModal.telnetPasswordPrompt) nsModal.telnetPasswordPrompt.value = entry.passwordPrompt || 'Password: ';
+    if (nsModal.telnetEncoding) nsModal.telnetEncoding.value = entry.encoding || 'utf-8';
   } else if (type === 'rdp') {
     switchNsSessionType('rdp');
     if (nsModal.rdpHost) nsModal.rdpHost.value = entry.host || '';
@@ -9772,7 +10053,7 @@ function updateSshModalSummary() {
   const port = nsModal.sshPort?.value || '22';
   const user = (nsModal.sshUser?.value || '').trim();
   const auth = nsModal.sshAuthMethod?.value || 'password';
-  const command = (nsModal.sshCommand?.value || '').trim();
+  const command = visibleStartupCommand(nsModal.sshCommand?.value);
   const target = host ? `${user ? user + '@' : ''}${host}:${port}` : 'No host selected';
   const authLabel = auth === 'agent' ? 'agent/config' : auth === 'key' ? 'key file' : 'password';
   const effectiveAuthLabel = auth === 'prompt' ? 'terminal prompt' : authLabel;
@@ -9889,7 +10170,7 @@ async function previewRdpCommand() {
 
 async function connectSshFromModal() {
   const host = (nsModal.sshHost?.value || '').trim();
-  const command = (nsModal.sshCommand?.value || '').trim() || 'exec "${SHELL:-/bin/sh}" -l';
+  const command = visibleStartupCommand(nsModal.sshCommand?.value) || SSH_LOGIN_SHELL_COMMAND;
   if (!host) return;
 
   const body = {
@@ -9911,26 +10192,23 @@ async function connectSshFromModal() {
     body.promptLogin = true;
   }
 
-  closeNewSessionModal();
-
   try {
     const result = await requestJson('/api/ssh/connect', { method: 'POST', body });
-    addChatMessage({ role: 'system', meta: 'ssh', content: `SSH connected: ${host}. Session: ${result.sessionId}` });
-    await refreshSessions();
-    hydrateFileTransferFromSession(result);
-    // Auto-select the new SSH session
+    closeNewSessionModal();
+    const cached = state.sessionsCache.find((item) => item.sessionId === result.sessionId);
+    if (cached) {
+      Object.assign(cached, { ...result, ...cached, type: result.type, port: result.port });
+    } else {
+      state.sessionsCache.push(result);
+    }
     activateSessionById(result.sessionId);
+    addChatMessage({ role: 'system', meta: 'ssh', content: `SSH session created: ${host}:${body.port}. Session: ${result.sessionId}` });
+    await refreshSessions();
     // Auto-switch to explorer sidebar for SSH sessions. Idempotent on purpose:
     // this is a side effect of connecting, so an already-open explorer must not
     // be toggled shut under the user (expandSidebarBlock would).
-    setBlockExpanded('sidebar-explorer');
-    hydrateExplorerFromActiveSsh();
-    // If the session is already connected (fast SSH), browse immediately;
-    // otherwise the WebSocket 'connected' handler will trigger the browse.
-    var sess = (state.sessionsCache || []).find(function(s) { return s.sessionId === result.sessionId; });
-    if (sess && sess.state === 'connected') {
-      explorerBrowse();
-    }
+    const session = (state.sessionsCache || []).find((item) => item.sessionId === result.sessionId);
+    void refreshExplorerForSshSession(session);
   } catch (err) {
     addChatMessage({ role: 'system', meta: 'ssh error', content: `SSH connect failed: ${err.message}` });
   }
@@ -9939,16 +10217,17 @@ async function connectSshFromModal() {
 function activateSessionById(sessionId) {
   if (!sessionId) return;
   const info = (state.sessionsCache || []).find((s) => s.sessionId === sessionId);
-  if (!info || String(info.state || '').toLowerCase() !== 'connected') return;
+  const sessionState = String(info?.state || '').toLowerCase();
+  if (!info || (sessionState !== 'connected' && sessionState !== 'connecting')) return;
   if (!terminalMap.has(sessionId)) createSessionTerminal(sessionId, info.port);
   state.sessionId = sessionId;
+  if (state.activeTab !== 'terminal') {
+    setActiveTab('terminal');
+  }
   activateSessionTerminal(sessionId);
   refreshActiveSessionItemClass();
   updateFooterStatus();
   updatePortLeds();
-  if (state.activeTab !== 'terminal') {
-    setActiveTab('terminal');
-  }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -10918,6 +11197,15 @@ async function handleSocketMessage(payload) {
     handleAgentEvent(payload);
     return;
   }
+  if (payload.type === 'ssh.ready' && payload.session?.sessionId) {
+    const session = payload.session;
+    const cached = (state.sessionsCache || []).find((item) => item.sessionId === session.sessionId);
+    if (cached) Object.assign(cached, session);
+    else state.sessionsCache.push(session);
+    updateFooterStatus();
+    await refreshExplorerForSshSession(session);
+    return;
+  }
   if (payload.type === 'serial.data' && payload.data) {
     // An idle main panel adopts whichever session speaks first, which is how it
     // learns about a session it never saw created.
@@ -10929,6 +11217,9 @@ async function handleSocketMessage(payload) {
     return;
   }
   if (payload.type === 'session.state') {
+    if (['failed', 'disconnected', 'closed'].includes(payload.state)) {
+      explorerAutoBrowseSessions.delete(payload.sessionId);
+    }
     recordAppEvent(`[app] Session ${String(payload.state || 'unknown')}.`, String(payload.sessionId || ''));
     // Immediately patch the matching session in cache so badge updates instantly.
     var sid = payload.sessionId;
@@ -10940,17 +11231,13 @@ async function handleSocketMessage(payload) {
       // Auto-switch to explorer sidebar when SSH session connects
       if (payload.state === 'connected') {
         if (cached.type === 'ssh') {
-          setBlockExpanded('sidebar-explorer');
-          hydrateExplorerFromActiveSsh();
-          explorerBrowse();
+          void refreshExplorerForSshSession(cached);
         } else if (!cached.type) {
           // Stub entry without type — refresh now to determine if this is an SSH session
           await refreshSessionsImmediate();
           var refreshed = (state.sessionsCache || []).find(function(s) { return s.sessionId === sid; });
           if (refreshed && refreshed.type === 'ssh') {
-            setBlockExpanded('sidebar-explorer');
-            hydrateExplorerFromActiveSsh();
-            explorerBrowse();
+            void refreshExplorerForSshSession(refreshed);
           }
         }
       }
@@ -10962,9 +11249,7 @@ async function handleSocketMessage(payload) {
         await refreshSessionsImmediate();
         var refreshed2 = (state.sessionsCache || []).find(function(s) { return s.sessionId === sid; });
         if (refreshed2 && refreshed2.type === 'ssh') {
-          setBlockExpanded('sidebar-explorer');
-          hydrateExplorerFromActiveSsh();
-          explorerBrowse();
+          void refreshExplorerForSshSession(refreshed2);
         }
       }
     }
@@ -11059,7 +11344,7 @@ function enqueueTerminalData(sessionId, text) {
   const key = String(sessionId || '');
   const value = String(text || '');
   if (!value) return;
-  terminalDataQueue.set(key, (terminalDataQueue.get(key) || '') + value);
+  terminalDataQueue.set(key, appendBoundedText(terminalDataQueue.get(key) || '', value, false, MAX_TERMINAL_TEXT_CHARS));
   if (terminalDataFlushFrame) return;
   terminalDataFlushFrame = requestAnimationFrame(flushTerminalDataQueue);
 }
@@ -11069,18 +11354,23 @@ function flushTerminalDataQueue() {
   const batches = Array.from(terminalDataQueue.entries());
   terminalDataQueue.clear();
   for (const [sessionId, text] of batches) {
-    const isActive = !sessionId || sessionId === state.sessionId;
+    if (sessionId && !terminalMap.has(sessionId)) {
+      terminalDataQueue.set(sessionId, text);
+      continue;
+    }
+    const isActive = !sessionId || sessionId === state.activeTerminalKey;
     if (isActive) {
       appendTerminal(text, false);
-      // Auto Reply needs no buffer positions, so it reads the raw chunk here
-      // rather than from the applied-write callback below — that callback never
-      // runs when the terminal is not ready yet, and a prompt must still be
-      // answered.
-      autoReplyFeedRaw(text);
       // The chunk is opened BEFORE the write so its marker pins the row the
       // write starts on; the tracker is fed once xterm has applied it, at which
       // point the buffer says where each line landed.
       writeMonitoredTerminal(xterm, text);
+      // Auto Reply needs no buffer positions, so it reads the raw chunk here
+      // rather than from the applied-write callback below — that callback never
+      // runs when the terminal is not ready yet, and a prompt must still be
+      // answered. It follows the write so a hint drawn for a prompt in this
+      // chunk is queued after the prompt's own text, not before it.
+      autoReplyFeedRaw(text);
       // New output moves every match below it, so a count taken before this
       // chunk would name rows that no longer hold the term. Debounced inside.
       scheduleFindRefresh();
@@ -11170,8 +11460,9 @@ function renderSessions(sessions) {
     const displayName = isRemote
       ? `${escapeHtml(session.type || '')}://${escapeHtml(session.host || session.port || session.sessionId)}`
       : escapeHtml(session.port || session.sessionId);
-    const displayMeta = isRemote
-      ? `${escapeHtml(session.state || '')} · ${escapeHtml(session.command || '')}`
+    const startupCommand = isRemote ? visibleStartupCommand(session.command) : '';
+    const displayMeta = startupCommand
+      ? `${escapeHtml(session.state || '')} · ${escapeHtml(startupCommand)}`
       : escapeHtml(session.state || '');
     return `
     <div class="session-item ${session.sessionId === state.sessionId ? 'is-active' : ''}" data-session-id="${escapeHtml(session.sessionId)}" role="button" tabindex="0">
@@ -11332,7 +11623,7 @@ async function openRetrySshModal(session) {
   if (nsModal.sshHost) nsModal.sshHost.value = session.host || '';
   if (nsModal.sshPort) nsModal.sshPort.value = String(session.sshPort || 22);
   if (nsModal.sshUser) nsModal.sshUser.value = session.username || '';
-  if (nsModal.sshCommand) nsModal.sshCommand.value = session.command || '';
+  if (nsModal.sshCommand) nsModal.sshCommand.value = visibleStartupCommand(session.command);
   if (nsModal.sshAuthMethod) nsModal.sshAuthMethod.value = session.username ? 'password' : 'prompt';
   if (nsModal.sshPassword) nsModal.sshPassword.value = '';
   if (nsModal.sshKeyFile) nsModal.sshKeyFile.value = '';
@@ -11394,8 +11685,13 @@ function renderDrawerSessions(sessions) {
     // Duplicates share a name, so the meta line carries the session id tail.
     const idTag = keyCounts.get(liveSessionOrderKey(session)) > 1
       ? ` · #${escapeHtml(String(session.sessionId).slice(-6))}` : '';
+    // The meta line names the transport state, not the startup command: every
+    // SSH session launched without one carries the login-shell sentinel, which
+    // says nothing about *this* session and crowded out the state. A command the
+    // user actually typed still shows, since that is what distinguishes it.
+    const startupCommand = isRemote ? visibleStartupCommand(session.command) : '';
     const displayMeta = isRemote
-      ? `${escapeHtml(session.state || '')}${idTag} · ${escapeHtml(session.command || '')}`
+      ? `${escapeHtml(session.state || '')}${idTag}${startupCommand ? ' · ' + escapeHtml(startupCommand) : ''}`
       : `${escapeHtml(session.state || '')}${idTag} · ${session.baudrate || ''} baud`;
     return `
     <div class="session-item ${session.sessionId === state.sessionId ? 'is-active' : ''}" data-session-id="${escapeHtml(session.sessionId)}" data-order-key="${escapeHtml(liveSessionOrderKey(session))}" role="button" tabindex="0" title="Double-click to open · right-click for actions">
@@ -11441,13 +11737,16 @@ function renderRecentDrawerSessions() {
         });
       }
     } catch (e) { /* ignore */ }
+    // A recent SSH entry with no command of its own has no meta at all; the
+    // time then starts the line rather than dangling after a separator.
+    if (lastTime) displayMeta += (displayMeta ? ' · ' : '') + escapeHtml(lastTime);
 
     var dedupKey = recentEntryDedupKey(entry);
     return '<div class="session-item recent-session-item" data-recent-key="' + escapeHtml(dedupKey) + '" data-order-key="' + escapeHtml(recentSessionOrderKey(entry)) + '" role="button" tabindex="0" title="Double-click to reconnect · right-click for actions">'
       + sessionDragHandleMarkup('recent')
       + '<span class="session-main">'
         + '<span class="session-name">' + displayName + '</span>'
-        + '<span class="session-meta">' + escapeHtml(displayMeta) + (lastTime ? ' · ' + escapeHtml(lastTime) : '') + '</span>'
+        + '<span class="session-meta">' + displayMeta + '</span>'
       + '</span>'
     + '</div>';
   }).join('');
@@ -11580,7 +11879,7 @@ async function duplicateSession(sessionId) {
       host: session.host,
       port: session.sshPort || portFromLabel || 22,
       username: session.username || '',
-      command: session.command || 'exec "${SHELL:-/bin/sh}" -l',
+      command: session.command || SSH_LOGIN_SHELL_COMMAND,
       strictHostKeyChecking: false,
       getPty: true,
     }
@@ -11603,9 +11902,17 @@ async function duplicateSession(sessionId) {
 function recentSessionMenuSpecs(key) {
   return [
     { label: 'Reconnect', hint: 'Double-click', run: () => void reconnectFromRecent(key) },
+    { label: 'Edit Parameters…', run: () => void openRecentSessionModal(key) },
     { sep: true },
     { label: 'Remove from History', hint: 'Del', danger: true, run: () => void removeRecentHistoryEntry(key) },
   ];
+}
+
+async function openRecentSessionModal(key) {
+  const entry = (state.recentSessions || []).find((item) => recentEntryDedupKey(item) === key);
+  if (!entry) return;
+  await openNewSessionModal(entry.type);
+  selectModalRecent(key);
 }
 
 function sessionRowMenuSpecs(row) {
@@ -11754,6 +12061,19 @@ function bindSessionDrawerLists() {
 }
 
 /**
+ * The startup command worth putting in front of the user, or '' when there is
+ * none. An empty command and the login-shell sentinel mean "no command given",
+ * and echoing the sentinel back reads like noise -- `${SHELL` and all -- rather
+ * than information about the session. Anything else was typed by the user and
+ * is what tells two sessions on the same host apart.
+ */
+function visibleStartupCommand(command) {
+  const value = String(command || '').trim();
+  if (!value || value === SSH_LOGIN_SHELL_COMMAND) return '';
+  return value;
+}
+
+/**
  * The display name, meta and glyph for a recent-session entry. Shared by the
  * session drawer's rows and the home view's rows so the same session reads
  * identically in both lists. Raw strings; callers escape.
@@ -11766,14 +12086,14 @@ function recentEntryLabels(entry) {
   if (typeLabel === 'ssh') {
     return {
       name: 'ssh://' + ((entry.username ? entry.username + '@' : '') + (entry.host || '') + ':' + (entry.sshPort || 22)),
-      meta: entry.command || '',
+      meta: visibleStartupCommand(entry.command),
       icon: 'link',
     };
   }
   if (typeLabel === 'telnet') {
     return {
       name: 'telnet://' + ((entry.host || '') + ':' + (entry.telnetPort || 23)),
-      meta: entry.command || '',
+      meta: visibleStartupCommand(entry.command),
       icon: 'link',
     };
   }
@@ -11822,10 +12142,14 @@ function renderHomeView() {
   els.homeRecentList.innerHTML = recents.map((entry) => {
     const labels = recentEntryLabels(entry);
     const key = recentEntryDedupKey(entry);
+    // A row with nothing to say in its tag (an SSH host with the default login
+    // shell) drops the tag rather than leaving an empty slot that shifts the
+    // label off the row's right edge.
+    const tag = labels.meta ? `<span class="home-nav-tag">${escapeHtml(labels.meta)}</span>` : '';
     return `<button type="button" class="home-nav-row" data-recent-key="${escapeHtml(key)}" title="Reconnect ${escapeHtml(labels.name)}">`
       + `<svg class="icon"><use href="#i-${labels.icon}"/></svg>`
       + `<span class="home-nav-label">${escapeHtml(labels.name)}</span>`
-      + `<span class="home-nav-tag">${escapeHtml(labels.meta)}</span>`
+      + tag
       + '</button>';
   }).join('');
 }
@@ -11916,7 +12240,7 @@ async function reconnectFromRecent(key) {
         host: entry.host,
         port: entry.sshPort || 22,
         username: entry.username || '',
-        command: entry.command || 'exec "${SHELL:-/bin/sh}" -l',
+        command: entry.command || SSH_LOGIN_SHELL_COMMAND,
         strictHostKeyChecking: false,
         getPty: true,
       };
@@ -11925,12 +12249,8 @@ async function reconnectFromRecent(key) {
       await refreshSessions();
       selectSessionForView(result.sessionId);
       // Auto-switch to explorer sidebar for SSH reconnects (idempotent).
-      setBlockExpanded('sidebar-explorer');
-      hydrateExplorerFromActiveSsh();
       var sess = (state.sessionsCache || []).find(function(s) { return s.sessionId === result.sessionId; });
-      if (sess && sess.state === 'connected') {
-        explorerBrowse();
-      }
+      void refreshExplorerForSshSession(sess);
     } catch (err) {
       addChatMessage({ role: 'system', meta: 'ssh error', content: 'SSH reconnect failed: ' + err.message });
     }
@@ -11993,6 +12313,7 @@ async function deleteSession(sessionId, sessions) {
 }
 
 function destroySessionTerminal(sessionId) {
+  terminalDataQueue.delete(sessionId);
   const entry = terminalMap.get(sessionId);
   if (!entry) return;
   try { entry.observer?.disconnect(); } catch { /* ignore */ }
@@ -13694,6 +14015,26 @@ function createHighlightWriteWrapper(origWrite) {
     }
     return out;
   }
+
+  // App prose that must land exactly where the device cursor is — the Auto
+  // Reply hint on a prompt line that has not been terminated yet. The carried
+  // tail is flushed first (forced: it may be held back waiting for a highlight
+  // match that this prompt will never grow into), then the text goes straight
+  // to xterm. Going through write() would leave the hint in carryOver, ready to
+  // be spliced into the next device line and re-highlighted as if it were
+  // device output.
+  function writeUnwrapped(text, onApplied) {
+    var value = String(text || '');
+    if (!value) {
+      // Routed through xterm so it still fires after every earlier write.
+      if (typeof onApplied === 'function') { origWrite('', onApplied); }
+      return;
+    }
+    flushCarryOver(true);
+    writeApplied(value, onApplied);
+  }
+
+  write.probexRawWrite = writeUnwrapped;
 
   return write;
 }
@@ -15880,10 +16221,23 @@ function hydrateFileTransferFromSession(session) {
   if (els.fxHost) els.fxHost.value = session.host || '';
   if (els.fxPort) els.fxPort.value = String(session.sshPort || 22);
   if (els.fxUser) els.fxUser.value = session.username || '';
+  if (els.fxPassword) els.fxPassword.value = '';
+  if (els.fxKeyFile) els.fxKeyFile.value = '';
   state.fileTransferSshSessionId = session.sessionId || '';
   updateFxConnectionStatus('Using active SSH connection.');
   hydrateExplorerFromFileTransfer();
   return true;
+}
+
+const explorerAutoBrowseSessions = new Set();
+
+async function refreshExplorerForSshSession(session) {
+  if (!session || session.type !== 'ssh' || session.state !== 'connected'
+    || session.fileTransferReady === false || explorerAutoBrowseSessions.has(session.sessionId)) return;
+  explorerAutoBrowseSessions.add(session.sessionId);
+  setBlockExpanded('sidebar-explorer');
+  hydrateFileTransferFromSession(session);
+  await explorerBrowse('.');
 }
 
 function hydrateExplorerFromActiveSsh() {
@@ -15900,7 +16254,10 @@ function hydrateExplorerFromFileTransfer() {
   if (els.explorerPath && els.fxCurrentPath) els.explorerPath.value = els.fxCurrentPath.value || '.';
 }
 
+let explorerBrowseRequestId = 0;
+
 async function explorerBrowse(pathOverride = null) {
+  const requestId = ++explorerBrowseRequestId;
   setFxProto('sftp');
   const pathValue = pathOverride ?? (els.explorerPath?.value || els.fxCurrentPath?.value || '.');
   if (els.fxCurrentPath) els.fxCurrentPath.value = String(pathValue || '.').trim() || '.';
@@ -15915,6 +16272,7 @@ async function explorerBrowse(pathOverride = null) {
   body.path = els.explorerPath?.value || '.';
   try {
     const result = await requestJsonWithTimeout('/api/sftp/list', { method: 'POST', body }, 22000);
+    if (requestId !== explorerBrowseRequestId) return;
     if (els.explorerPath) els.explorerPath.value = result.path || body.path;
     if (els.fxCurrentPath) els.fxCurrentPath.value = result.path || body.path;
     if (els.fxListPath) els.fxListPath.value = result.path || body.path;
@@ -15923,6 +16281,7 @@ async function explorerBrowse(pathOverride = null) {
     renderFxTree(result.entries || [], '');
     showFxOutput(els.fxListOutput, formatFxListing(result.entries || []));
   } catch (err) {
+    if (requestId !== explorerBrowseRequestId) return;
     renderExplorerTree([], explorerErrorMessage(err));
   }
 }
@@ -15972,28 +16331,49 @@ function explorerBrowseParent() {
 }
 
 async function followTerminalFolder() {
-  // Find the active SSH session
-  const active = (state.sessionsCache || []).find(function (session) {
-    return session.type === 'ssh' && String(session.state || '').toLowerCase() === 'connected';
-  });
-  if (!active || !active.sessionId) {
-    renderExplorerTree([], 'No active SSH session found.');
-    return;
+  const enabled = !state.explorer.followTerminal;
+  state.explorer.followTerminal = enabled;
+  state.explorer.followGeneration++;
+  const generation = state.explorer.followGeneration;
+  els.explorerFollowTerminal?.classList.toggle('is-active', enabled);
+  els.explorerFollowTerminal?.setAttribute('aria-pressed', String(enabled));
+  els.explorerFollowTerminal?.setAttribute('title', enabled
+    ? 'Following terminal folder — click to stop before browsing other folders'
+    : 'Follow terminal folder (toggle automatic tracking)');
+  if (state.explorer.followTimer !== null) clearInterval(state.explorer.followTimer);
+  state.explorer.followTimer = null;
+  if (!enabled) return;
+  await syncTerminalFolder();
+  if (state.explorer.followTerminal && state.explorer.followGeneration === generation) {
+    state.explorer.followTimer = setInterval(() => void syncTerminalFolder(), 1500);
   }
-  // Ensure explorer is hydrated from the active SSH session
-  if (!hydrateExplorerFromActiveSsh()) return;
+}
+
+async function syncTerminalFolder() {
+  const follow = state.explorer;
+  if (!follow.followTerminal || follow.followPending) return;
+  const active = getActiveSessionInfo();
+  if (!active || active.type !== 'ssh' || active.state !== 'connected') return;
+  const generation = follow.followGeneration;
+  follow.followPending = true;
   try {
-    var result = await requestJson('/api/ssh/cwd', {
+    const result = await requestJson('/api/ssh/cwd', {
       method: 'POST',
       body: { sshSessionId: active.sessionId },
     });
-    var cwd = (result.cwd || '/').trim();
-    if (els.explorerPath) els.explorerPath.value = cwd;
-    if (els.fxCurrentPath) els.fxCurrentPath.value = cwd;
-    if (els.fxListPath) els.fxListPath.value = cwd;
-    void explorerBrowse(cwd);
+    if (!follow.followTerminal || generation !== follow.followGeneration || state.sessionId !== active.sessionId) return;
+    const cwd = result.cwd;
+    if (typeof cwd !== 'string' || !cwd.startsWith('/')) throw new Error('SSH returned an invalid terminal directory.');
+    if (state.fileTransferSshSessionId === active.sessionId && els.explorerPath?.value === cwd) return;
+    hydrateFileTransferFromSession(active);
+    await explorerBrowse(cwd);
   } catch (err) {
-    renderExplorerTree([], 'Failed to query terminal CWD: ' + (err.message || String(err)));
+    if (follow.followTerminal && generation === follow.followGeneration && state.sessionId === active.sessionId) {
+      renderExplorerTree([], 'Failed to query terminal CWD: ' + (err.message || String(err)));
+      void followTerminalFolder();
+    }
+  } finally {
+    follow.followPending = false;
   }
 }
 

@@ -46,7 +46,11 @@ function setup(t, { highlight = false } = {}) {
   const wrapped = probe.call('createHighlightWriteWrapper', rawWrite);
   probe.sandbox.monitorTestTerminal = { write: wrapped };
   probe.sandbox.logMonitorActiveTerminal = () => probe.sandbox.monitorTestTerminal;
-  probe.read('xterm = monitorTestTerminal');
+  probe.read(`
+    xterm = monitorTestTerminal;
+    state.activeTerminalKey = 'serial-monitor';
+    terminalMap.set('serial-monitor', { xterm, text: '' });
+  `);
   return {
     probe, writes, wrapped,
     feed(text, sessionId = 'serial-monitor') {

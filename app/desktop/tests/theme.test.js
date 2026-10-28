@@ -117,6 +117,8 @@ test('theme choices update the whole workspace and all terminals without changin
       loadAddon() {}
       onRender() {}
       onResize() {}
+      onScroll() {}
+      onWriteParsed() {}
       open() {}
     };
     const cursors = new Set();

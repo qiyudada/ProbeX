@@ -3028,6 +3028,13 @@ test('the accordion CSS fills the column, and the context block CSS is gone', ()
   // on specificity rather than on source order.
   assert.equal(rules.get('.sidebar-block.is-collapsed .block-body').get('display'), 'none');
 
+  // The menu is a list of titles: a collapsed header keeps its chevron only, and
+  // every working tool (monitor start/export, refresh ports, manage commands)
+  // arrives with the body it acts on.
+  const headActions = rules.get('.sidebar-block:not(.is-expanded) .block-head-actions > :not(.sidebar-collapse-btn)');
+  assert.ok(headActions, 'a collapsed header still shows its action buttons');
+  assert.equal(headActions.get('display'), 'none');
+
   assert.ok(rules.get('.rail-btn.is-sidebar-active::after'),
     'the rail has no marker for "this button owns the sidebar"');
 
@@ -3079,6 +3086,33 @@ test('picking a session to view brings the terminal back on screen', () => {
     probe.call('selectSessionForView', 'sess_missing');
     assert.equal(probe.read('state.activeTab'), 'usb-tree',
       'an unknown session id must not move the main area');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('a newly created SSH session opens its terminal while connecting', () => {
+  const probe = bootRenderer();
+  try {
+    probe.read(`
+      state.activeTab = 'home';
+      state.sessionsCache = [
+        { sessionId: 'ssh_new', type: 'ssh', port: '192.168.1.1:22', state: 'connecting' },
+      ];
+      terminalMap.set('ssh_new', {});
+    `);
+    let activated = '';
+    probe.sandbox.activateSessionTerminal = (sessionId) => { activated = sessionId; };
+    probe.sandbox.refreshActiveSessionItemClass = () => {};
+    probe.sandbox.updateFooterStatus = () => {};
+    probe.sandbox.updatePortLeds = () => {};
+
+    probe.call('activateSessionById', 'ssh_new');
+
+    assert.equal(probe.read('state.sessionId'), 'ssh_new');
+    assert.equal(activated, 'ssh_new');
+    assert.equal(probe.read('state.activeTab'), 'terminal',
+      'the home view should switch as soon as the SSH session is created');
   } finally {
     probe.cleanup();
   }

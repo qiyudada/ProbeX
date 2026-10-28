@@ -787,6 +787,16 @@ button {
   border-radius: var(--radius-sm);
 }
 
+/* In the menu a header is a title strip whose only job is "open me". The action
+   buttons beside it (refresh ports, monitor start/export, manage commands, the
+   explorer's own row) are a block's working tools, so they belong to the open
+   state and arrive with the body -- otherwise a column of unlabelled icons sits
+   above the menu and reads as part of every section. The chevron stays: it is
+   the one control the collapsed strip keeps. */
+.sidebar-block:not(.is-expanded) .block-head-actions > :not(.sidebar-collapse-btn) {
+  display: none;
+}
+
 /* The explorer's exceptions to the accordion rules: its own padding, and a body
    that is a flex column so the tree scrolls inside it rather than the body. The
    fill and the refit come from .is-expanded like every other block. */
@@ -809,11 +819,27 @@ button {
   margin-bottom: 4px;
 }
 
-.sidebar-explorer .icon-btn {
-  min-width: 30px;
-  width: 30px;
-  min-height: 30px;
-  height: 30px;
+.sidebar-explorer .block-head-actions {
+  gap: 3px;
+}
+
+.sidebar-explorer .block-head-actions .icon-btn {
+  min-width: 24px;
+  width: 24px;
+  min-height: 24px;
+  height: 24px;
+}
+
+.sidebar-explorer .block-head-actions .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.sidebar-explorer #explorer-follow-terminal.is-active {
+  color: var(--accent);
+  border-color: rgba(var(--accent-rgb), 0.65);
+  background: rgba(var(--accent-rgb), 0.18);
+  box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), 0.2);
 }
 
 .explorer-path-input {
@@ -7236,6 +7262,21 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+}
+
+/* A rule is waiting for Enter. The accent colour is the same one the terminal
+   hint uses, so the prompt on screen and the panel agree at a glance. */
+.auto-reply-pending {
+  margin-bottom: 5px;
+  padding: 4px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-size: 10px;
+  font-family: var(--mono);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 
 .auto-reply-editor {

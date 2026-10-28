@@ -325,8 +325,8 @@ test('profile round-trips global auto reply and sanitizes rules', async () => {
       },
     });
     assert.deepEqual(saved.settings.autoReplyRules, [
-      { pattern: 'login:', response: 'root\\n', isRegex: false, caseSensitive: true, delayMs: 250, enabled: true },
-      { pattern: '[Y/n]', response: 'Y\\n', isRegex: false, caseSensitive: false, delayMs: 0, enabled: false },
+      { pattern: 'login:', response: 'root\\n', isRegex: false, caseSensitive: true, delayMs: 250, enabled: true, autoSend: false },
+      { pattern: '[Y/n]', response: 'Y\\n', isRegex: false, caseSensitive: false, delayMs: 0, enabled: false, autoSend: false },
     ]);
 
     const loaded = await requestJson(server.url, 'GET', '/api/profile');
@@ -334,7 +334,19 @@ test('profile round-trips global auto reply and sanitizes rules', async () => {
     assert.equal(saved.settings.autoReplyEnabled, true);
     assert.equal(loaded.settings.autoReplyEnabled, true);
 
-    // Both bounds, and strict boolean validation of the global switch.
+    // Auto send is opt-in and strictly boolean: only a literal true arms a rule
+    // to type without confirmation, so a truthy string cannot re-arm a profile
+    // an older version saved.
+    const armed = await requestJson(server.url, 'POST', '/api/profile', {
+      settings: {
+        autoReplyRules: [
+          { pattern: 'boot>', response: 'go\\n', autoSend: true },
+          { pattern: 'Press ENTER', response: '\\n', autoSend: 'yes' },
+        ],
+      },
+    });
+    assert.deepEqual(armed.settings.autoReplyRules.map((rule) => rule.autoSend), [true, false]);
+
     const bounded = await requestJson(server.url, 'POST', '/api/profile', {
       settings: {
         autoReplyEnabled: 'true',
@@ -1574,10 +1586,40 @@ test('capture endpoint saves session log file', async () => {
   }
 });
 
+test('SSH rejects malformed hosts and ports before creating a session', async () => {
+  const server = createAppServer({ userDataPath: tempUserDataPath() });
+  await server.start();
+  try {
+    for (const host of ['10:77:90:118', '10.77.90.118:2222', 'ssh://example.com', 'user@example.com', 'bad host']) {
+      await assert.rejects(requestJson(server.url, 'POST', '/api/ssh/connect', {
+        host, port: 2222, promptLogin: true,
+      }), /Invalid SSH host/);
+    }
+    for (const port of [0, -1, 65536, 22.5, 'abc', null]) {
+      await assert.rejects(requestJson(server.url, 'POST', '/api/ssh/connect', {
+        host: '10.77.90.118', port, promptLogin: true,
+      }), /SSH port must be an integer/);
+    }
+    const empty = await requestJson(server.url, 'GET', '/api/sessions');
+    assert.equal(empty.sessions.length, 0);
+    for (const host of ['10.77.90.118', 'example.com', '::1', '2001:db8::1']) {
+      const session = await requestJson(server.url, 'POST', '/api/ssh/connect', {
+        host, port: 2222, promptLogin: true,
+      });
+      assert.equal(session.host, host);
+      assert.equal(session.sshPort, 2222);
+      assert.equal(session.state, 'connected', 'interactive terminal must be writable while awaiting username');
+    }
+  } finally {
+    server.stop();
+  }
+});
+
 test('ssh session forwards interactive input to the ssh process', async () => {
   const userDataPath = tempUserDataPath();
   const binDir = tempUserDataPath();
   const inputPath = path.join(binDir, 'ssh-input.txt');
+  const argsPath = path.join(binDir, 'ssh-args.json');
   const sshPath = path.join(binDir, process.platform === 'win32' ? 'ssh.cmd' : 'ssh');
   if (process.platform === 'win32') {
     fs.writeFileSync(
@@ -1598,6 +1640,7 @@ test('ssh session forwards interactive input to the ssh process', async () => {
     `
 const fs = require('fs');
 const inputPath = ${JSON.stringify(inputPath)};
+fs.writeFileSync(${JSON.stringify(argsPath)}, JSON.stringify(process.argv.slice(2)));
 process.stdout.write('fake ssh ready\\r\\n');
 process.stdin.on('data', (chunk) => {
   fs.appendFileSync(inputPath, chunk);
@@ -1623,6 +1666,9 @@ setTimeout(() => {}, 30000);
       getPty: true,
     });
     assert.ok(session.sessionId);
+    assert.equal(session.host, '127.0.0.1');
+    assert.equal(session.sshPort, 2222);
+    assert.equal(session.state, 'connected');
     await sleep(250);
 
     await requestJson(server.url, 'POST', `/api/ssh/${encodeURIComponent(session.sessionId)}/send-text`, {
@@ -1636,6 +1682,127 @@ setTimeout(() => {}, 30000);
 
     const captured = fs.existsSync(inputPath) ? fs.readFileSync(inputPath, 'utf8') : '';
     assert.match(captured, /echo hello/);
+    const args = JSON.parse(fs.readFileSync(argsPath, 'utf8'));
+    assert.equal(args[args.indexOf('-p') + 1], '2222');
+    assert.equal(args.at(-2), 'tester@127.0.0.1');
+  } finally {
+    process.env.PATH = originalPath;
+    server.stop();
+  }
+});
+
+test('SSH file transfer becomes ready only after the authenticated control socket exists', {
+  skip: process.platform === 'win32',
+}, async () => {
+  const userDataPath = tempUserDataPath();
+  const binDir = tempUserDataPath();
+  const sshPath = path.join(binDir, 'ssh');
+  fs.writeFileSync(sshPath, '#!/bin/sh\nexec node "$(dirname "$0")/fake-ssh-ready.js" "$@"\n', 'utf8');
+  fs.chmodSync(sshPath, 0o755);
+  fs.writeFileSync(path.join(binDir, 'fake-ssh-ready.js'), `
+const net = require('net');
+const args = process.argv.slice(2);
+const controlPath = args[args.indexOf('-S') + 1];
+process.stdout.write('tester@host password: ');
+process.stdin.on('data', (chunk) => {
+  if (/secret-pass/.test(chunk.toString())) {
+    net.createServer().listen(controlPath, () => process.stdout.write('\\r\\ntester@host:~$ '));
+  }
+});
+setTimeout(() => {}, 30000);
+`, 'utf8');
+  const originalPath = process.env.PATH || '';
+  process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const session = await requestJson(server.url, 'POST', '/api/ssh/connect', {
+      host: '127.0.0.1', port: 2222, promptLogin: true,
+      strictHostKeyChecking: false, getPty: true,
+    });
+    assert.equal(session.fileTransferReady, false);
+    await requestJson(server.url, 'POST', `/api/ssh/${session.sessionId}/send-text`, { text: 'tester\n' });
+    await sleep(250);
+    const prompting = await requestJson(server.url, 'GET', `/api/sessions/${session.sessionId}`);
+    assert.equal(prompting.username, 'tester');
+    assert.equal(prompting.fileTransferReady, false, 'password output must not trigger directory browsing');
+    await requestJson(server.url, 'POST', `/api/ssh/${session.sessionId}/send-text`, { text: 'secret-pass\n' });
+    let authenticated;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      authenticated = await requestJson(server.url, 'GET', `/api/sessions/${session.sessionId}`);
+      if (authenticated.fileTransferReady) break;
+      await sleep(100);
+    }
+    assert.equal(authenticated.fileTransferReady, true);
+    assert.equal(authenticated.state, 'connected');
+    assert.equal(authenticated.username, 'tester');
+    assert.equal(authenticated.sshPassword, undefined, 'readiness must not expose credentials');
+  } finally {
+    process.env.PATH = originalPath;
+    server.stop();
+  }
+});
+
+test('terminal cwd follows the original login shell through cd, spaces and underscores', {
+  skip: process.platform !== 'linux',
+}, async () => {
+  const userDataPath = tempUserDataPath();
+  const binDir = tempUserDataPath();
+  const targetDir = path.join(userDataPath, '1803_sdk with spaces');
+  fs.mkdirSync(targetDir);
+  const sshPath = path.join(binDir, 'ssh');
+  fs.writeFileSync(sshPath, '#!/bin/sh\nexec node "$(dirname "$0")/fake-ssh-cwd.js" "$@"\n', 'utf8');
+  fs.chmodSync(sshPath, 0o755);
+  fs.writeFileSync(path.join(binDir, 'fake-ssh-cwd.js'), `
+const cp = require('child_process');
+const command = process.argv.at(-1);
+if (command.startsWith('readlink /proc/')) {
+  process.stdout.write(cp.execFileSync('readlink', [command.slice('readlink '.length)]));
+} else {
+  const shell = cp.spawn('/bin/sh', ['-c', command], {
+    stdio: ['inherit', 'pipe', 'inherit'], env: { ...process.env, SHELL: '/bin/sh' }
+  });
+  let first = true;
+  shell.stdout.on('data', chunk => {
+    if (!first) { process.stdout.write(chunk); return; }
+    first = false;
+    process.stdout.write(chunk.subarray(0, 4));
+    setTimeout(() => process.stdout.write(chunk.subarray(4)), 30);
+  });
+  process.on('SIGTERM', () => { shell.kill(); process.exit(0); });
+  shell.on('exit', code => process.exit(code || 0));
+}
+`, 'utf8');
+  const originalPath = process.env.PATH || '';
+  process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const session = await requestJson(server.url, 'POST', '/api/ssh/connect', {
+      host: '127.0.0.1', username: 'tester', getPty: true,
+      strictHostKeyChecking: false,
+    });
+    await sleep(250);
+    const before = await requestJson(server.url, 'POST', '/api/ssh/cwd', { sshSessionId: session.sessionId });
+    assert.ok(before.cwd.startsWith('/'));
+    await requestJson(server.url, 'POST', `/api/ssh/${session.sessionId}/send-text`, {
+      text: `cd '${targetDir}'\n`,
+    });
+    let after;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      after = await requestJson(server.url, 'POST', '/api/ssh/cwd', { sshSessionId: session.sessionId });
+      if (after.cwd === targetDir) break;
+      await sleep(50);
+    }
+    assert.equal(after.cwd, targetDir, 'cwd must come from the original shell, not a fresh SSH exec');
+    await requestJson(server.url, 'POST', `/api/ssh/${session.sessionId}/send-text`, {
+      text: 'printf "cwd=%s\\n" "$PWD"\n',
+    });
+    await sleep(100);
+    const capture = await requestJson(server.url, 'POST', `/api/serial/${session.sessionId}/capture`, {});
+    const text = fs.readFileSync(capture.outputPath, 'utf8');
+    assert.ok(text.includes(`cwd=${targetDir}`), 'underscores and spaces survive the SSH output path');
+    assert.doesNotMatch(text, /probex-shell=/, 'split shell metadata must not appear in the terminal or log');
   } finally {
     process.env.PATH = originalPath;
     server.stop();

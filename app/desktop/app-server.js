@@ -2,6 +2,7 @@ const cp = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 const { URL } = require('url');
@@ -4503,6 +4504,10 @@ function transferFileArgs(body) {
 }
 
 function stopSession(session) {
+  if (session._fileTransferTimer) {
+    clearInterval(session._fileTransferTimer);
+    session._fileTransferTimer = null;
+  }
   if (session.child && session.child.usesPty && typeof session.child.kill === 'function') {
     session.child.kill();
   } else if (session.child && !session.child.killed) {
@@ -4533,6 +4538,7 @@ function publicSession(session) {
     base.sshPort = session.sshPort;
     base.username = session.username;
     base.command = session.command;
+    base.fileTransferReady = session.fileTransferReady;
   }
   if (session.type === 'telnet') {
     base.host = session.host;
@@ -4980,6 +4986,7 @@ function sanitizeAutoReplyRules(value) {
         caseSensitive: item.caseSensitive === true,
         delayMs: sanitizeBoundedNumber(item.delayMs, 0, 0, AUTO_REPLY_MAX_DELAY_MS),
         enabled: item.enabled !== false,
+        autoSend: item.autoSend === true,
       };
     })
     .filter(function (rule) { return rule.pattern.length > 0; })
@@ -5693,6 +5700,15 @@ async function smsDecode(repoRoot, resourcesPath, body) {
 
 async function startSshSession(repoRoot, resourcesPath, body, sockets, userDataPath) {
   const host = requiredString(body.host, 'host');
+  if ((host.includes(':') && net.isIP(host) !== 6) || /[\s/@\\]/.test(host)) {
+    throw new HttpError(400, 'INVALID_SSH_HOST',
+      'Invalid SSH host. Use an IPv4 address such as 10.77.90.118, an IPv6 address, or a hostname; enter the SSH port separately.');
+  }
+  const port = body.port === undefined || body.port === '' ? 22 : Number(body.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new HttpError(400, 'INVALID_SSH_PORT', 'SSH port must be an integer between 1 and 65535.');
+  }
+  body = { ...body, port };
   const command = String(body.command || 'exec "${SHELL:-/bin/sh}" -l');
   const sessionId = `ssh_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
   const promptLogin = body.promptLogin === true && !String(body.username || '').trim();
@@ -5700,6 +5716,7 @@ async function startSshSession(repoRoot, resourcesPath, body, sockets, userDataP
     sessionId,
     type: 'ssh',
     state: 'connecting',
+    fileTransferReady: false,
     port: `${host}:${body.port || 22}`,
     host,
     sshPort: Number(body.port || 22),
@@ -5712,6 +5729,7 @@ async function startSshSession(repoRoot, resourcesPath, body, sockets, userDataP
     controlDir: '',
     controlPath: '',
     sshPassword: '',
+    sshKeyFile: String(body.keyFile || ''),
     collectingPassword: false,
     pendingPasswordText: '',
     logText: '',
@@ -5724,6 +5742,7 @@ async function startSshSession(repoRoot, resourcesPath, body, sockets, userDataP
   };
 
   if (promptLogin) {
+    session.state = 'connected';
     setImmediate(() => {
       broadcastSshData(sockets, session, 'login as: ');
       broadcast(sockets, { type: 'session.state', sessionId, state: 'connected' });
@@ -5744,6 +5763,7 @@ function startSshChildForSession(session, repoRoot, body, username, command, soc
   if (supportsSshControlMaster()) {
     session.controlDir = fs.mkdtempSync(path.join(os.tmpdir(), 'probex-ssh-ctl-'));
     session.controlPath = path.join(session.controlDir, 'control');
+    session.fileTransferReady = false;
   }
   const args = [
     '-p', String(body.port || 22),
@@ -5771,7 +5791,14 @@ function startSshChildForSession(session, repoRoot, body, username, command, soc
     args.push('-tt');
   }
   const target = username ? `${String(username)}@${session.host}` : session.host;
-  args.push(target, command);
+  // exec keeps this PID, so /proc reports the interactive shell's cwd, not a
+  // fresh SSH channel's home directory. The private OSC is removed from output.
+  session.shellMarker = crypto.randomBytes(12).toString('hex');
+  session.shellMetadataTail = '';
+  const remoteCommand = command === 'exec "${SHELL:-/bin/sh}" -l'
+    ? `printf '\\033]777;probex-shell=${session.shellMarker}:%s\\007' "$$"; ${command}`
+    : command;
+  args.push(target, remoteCommand);
 
   const spawnOptions = {};
   if (body.password) {
@@ -5793,13 +5820,18 @@ function startSshChildForSession(session, repoRoot, body, username, command, soc
   session.askpassDir = spawnOptions.askpassDir || '';
 
   const handleData = (chunk) => {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+    const raw = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+    // Metadata is ASCII; a one-byte encoding preserves split UTF-8 output.
+    const buffer = Buffer.from(consumeSshShellMetadata(session, raw.toString('latin1')), 'latin1');
     const wasConnecting = session.state === 'connecting';
     if (session._connectTimer) { clearTimeout(session._connectTimer); session._connectTimer = null; }
     session.state = 'connected';
     const text = buffer.toString('utf8');
     session.logText += text;
     updateSshPasswordPromptState(session, text);
+    if (!session.controlPath && !session.collectingPassword) {
+      notifySshFileTransferReady(session, sockets);
+    }
     broadcast(sockets, {
       type: 'serial.data',
       sessionId: session.sessionId,
@@ -5815,6 +5847,10 @@ function startSshChildForSession(session, repoRoot, body, username, command, soc
     session.state = code === 0 ? 'closed' : 'failed';
     cleanupSshAskpass(session);
     cleanupSshControl(session);
+    if (session._fileTransferTimer) {
+      clearInterval(session._fileTransferTimer);
+      session._fileTransferTimer = null;
+    }
     if (session._connectTimer) { clearTimeout(session._connectTimer); session._connectTimer = null; }
     broadcast(sockets, { type: 'session.state', sessionId: session.sessionId, state: session.state, code });
   };
@@ -5844,6 +5880,22 @@ function startSshChildForSession(session, repoRoot, body, username, command, soc
     session._connectTimer = null;
   }, 1500);
 
+  if (session.controlPath) {
+    session._fileTransferTimer = setInterval(() => {
+      if (!session.controlPath || session.state === 'failed' || session.state === 'closed'
+        || session.state === 'disconnected') {
+        clearInterval(session._fileTransferTimer);
+        session._fileTransferTimer = null;
+        return;
+      }
+      if (fs.existsSync(session.controlPath)) {
+        clearInterval(session._fileTransferTimer);
+        session._fileTransferTimer = null;
+        notifySshFileTransferReady(session, sockets);
+      }
+    }, 250);
+  }
+
   // Save to recent sessions history
   addRecentSession(userDataPath, {
     type: 'ssh',
@@ -5853,6 +5905,13 @@ function startSshChildForSession(session, repoRoot, body, username, command, soc
     command: session.command,
     lastSessionId: session.sessionId,
   });
+}
+
+function notifySshFileTransferReady(session, sockets) {
+  if (session.fileTransferReady === true) return;
+  if (session.state === 'connecting') session.state = 'connected';
+  session.fileTransferReady = true;
+  broadcast(sockets, { type: 'ssh.ready', session: publicSession(session) });
 }
 
 function broadcastSshData(sockets, session, text) {
@@ -6347,6 +6406,8 @@ function addSftpArgs(args, body, sessions = new Map()) {
   const activeSsh = body.sshSessionId ? sessions.get(String(body.sshSessionId)) : null;
   if (activeSsh?.type === 'ssh' && activeSsh.controlPath && fs.existsSync(activeSsh.controlPath)) {
     args.push('--control-path', activeSsh.controlPath);
+  } else if (!body.password && !body.keyFile && activeSsh?.type === 'ssh' && activeSsh.sshKeyFile) {
+    args.push('--key-file', activeSsh.sshKeyFile);
   } else if (!body.password && !body.keyFile && activeSsh?.type === 'ssh' && activeSsh.sshPassword) {
     args.push('--password', activeSsh.sshPassword);
   }
@@ -6356,34 +6417,70 @@ function addSftpArgs(args, body, sessions = new Map()) {
 }
 
 async function sshRemotePwd(session) {
-  if (!session.controlPath || !fs.existsSync(session.controlPath)) {
-    throw new Error('No SSH ControlMaster socket available for this session');
+  if (!session.shellPid) {
+    throw new Error('Terminal folder tracking is unavailable for this SSH command. Reconnect using the default login shell.');
   }
   const args = [
     '-p', String(session.sshPort || 22),
-    '-S', session.controlPath,
-    '-o', 'BatchMode=yes',
     '-o', 'StrictHostKeyChecking=no',
     '-o', 'ConnectTimeout=5',
-    `${session.username}@${session.host}`,
-    'pwd',
   ];
+  const useControl = session.controlPath && fs.existsSync(session.controlPath);
+  if (useControl) args.push('-S', session.controlPath);
+  if (useControl || !session.sshPassword) args.push('-o', 'BatchMode=yes');
+  if (session.sshKeyFile) args.push('-i', session.sshKeyFile);
+  args.push(session.username ? `${session.username}@${session.host}` : session.host,
+    `readlink /proc/${session.shellPid}/cwd`);
+  const askpass = !useControl && session.sshPassword ? createSshAskpassEnv(session.sshPassword) : null;
   const stdout = await new Promise((resolve, reject) => {
     const child = cp.spawn('ssh', args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
+      env: askpass?.env || process.env,
+      timeout: 10000,
     });
     let out = '';
     let err = '';
     child.stdout.on('data', (chunk) => { out += chunk.toString('utf8'); });
     child.stderr.on('data', (chunk) => { err += chunk.toString('utf8'); });
     child.on('close', (code) => {
-      if (code === 0) { resolve(out.trim()); }
-      else { reject(new Error(err.trim() || `ssh pwd exited with code ${code}`)); }
+      if (askpass) cleanupSshAskpass(askpass);
+      if (code === 0) { resolve(out.replace(/\r?\n$/, '')); }
+      else { reject(new Error(err.trim() || 'Cannot read the terminal shell directory. The SSH server must support /proc/<pid>/cwd.')); }
     });
-    child.on('error', reject);
+    child.on('error', (error) => {
+      if (askpass) cleanupSshAskpass(askpass);
+      reject(error);
+    });
   });
-  return stdout || '/';
+  if (!stdout.startsWith('/')) throw new Error('The SSH server did not return an absolute terminal directory.');
+  return stdout;
+}
+
+function consumeSshShellMetadata(session, text) {
+  const prefix = `\x1b]777;probex-shell=${session.shellMarker}:`;
+  let value = (session.shellMetadataTail || '') + text;
+  session.shellMetadataTail = '';
+  const start = value.indexOf(prefix);
+  if (start >= 0) {
+    const end = value.indexOf('\x07', start + prefix.length);
+    if (end < 0 && value.length - start < 256) {
+      session.shellMetadataTail = value.slice(start);
+      return value.slice(0, start);
+    }
+    if (end >= 0) {
+      const pid = value.slice(start + prefix.length, end);
+      if (/^[1-9]\d{0,9}$/.test(pid)) session.shellPid = pid;
+      value = value.slice(0, start) + value.slice(end + 1);
+    }
+  }
+  for (let length = Math.min(value.length, prefix.length - 1); length > 0; length--) {
+    if (prefix.startsWith(value.slice(-length))) {
+      session.shellMetadataTail = value.slice(-length);
+      return value.slice(0, -length);
+    }
+  }
+  return value;
 }
 
 // ── Generic helpers ────────────────────────────────────────────────────

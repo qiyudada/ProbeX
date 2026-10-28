@@ -1,9 +1,10 @@
 // Auto Reply: what fires, when it fires, and what it must never do.
 //
-// The feature types into the device on its own, so these tests are as much
-// about the guards as the feature: no answer without a response, no answer to
-// the device's echo of the last answer, nothing sent once the session the rule
-// matched is gone, and the response never written into the transcript.
+// The feature types into the device, so these tests are as much about the
+// guards as the feature: no answer without a response, no answer without the
+// user pressing Enter (unless the rule was armed), no answer to the device's
+// echo of the last answer, nothing sent once the session the rule matched is
+// gone, and the response never written into the transcript.
 
 const assert = require('assert/strict');
 const test = require('node:test');
@@ -24,10 +25,25 @@ function captureSends(probe) {
   return calls;
 }
 
-function bootConfigured(rules, { sessionId = 'sess_1', enabled = true } = {}) {
+// `autoSend` defaults to true here so these tests exercise the send engine
+// itself; the confirmation path has its own helper below and its own tests.
+function bootConfigured(rules, { sessionId = 'sess_1', enabled = true, autoSend = true } = {}) {
   const probe = bootRenderer();
   const calls = captureSends(probe);
   probe.read(`state.sessionId = ${JSON.stringify(sessionId)};`);
+  const seeded = rules.map((rule) => ({ autoSend, ...rule }));
+  probe.read(`state.autoReply.rules = ${JSON.stringify(seeded)}.map(autoReplySeedRule);`);
+  if (enabled) { probe.read('state.autoReply.enabled = true'); }
+  return { probe, calls };
+}
+
+// A rule that has not been armed: the match only shows a hint and waits.
+function bootWaiting(rules, { sessionId = 'sess_1', enabled = true } = {}) {
+  const probe = bootRenderer();
+  const calls = captureSends(probe);
+  probe.read(`state.sessionId = ${JSON.stringify(sessionId)};`);
+  // No `autoSend` here at all: the default has to be "wait for Enter", and a
+  // helper that armed them would hide a regression in that default.
   probe.read(`state.autoReply.rules = ${JSON.stringify(rules)}.map(autoReplySeedRule);`);
   if (enabled) { probe.read('state.autoReply.enabled = true'); }
   return { probe, calls };
@@ -36,6 +52,47 @@ function bootConfigured(rules, { sessionId = 'sess_1', enabled = true } = {}) {
 // The line assembler is fed the raw chunk the device sent, as
 // flushTerminalDataQueue does.
 const feed = (probe, text) => probe.call('autoReplyFeedRaw', text);
+
+// What the xterm onData handler does with a keystroke. Returns whether the key
+// was consumed (and therefore never reached the device as typed input).
+const pressKey = (probe, data) => probe.call('autoReplyHandlePendingKey', data);
+
+// Only the device writes: boot and profile traffic share the same fetch stub.
+const sendCalls = (calls) => calls.filter((call) => /\/send-raw$/.test(call.url));
+const sentBytes = (calls) => sendCalls(calls).map((call) => Buffer.from(call.body.base64, 'base64').toString('utf8'));
+
+// The terminal the hint is drawn on. The renderer reaches it through the
+// module-level `xterm`, so it is assigned the same way activateSessionTerminal
+// would. Container stubs answer writes with nothing, so the hint is otherwise
+// unobservable. The write queue waits for the applied callback, so the stub
+// calls it synchronously, the way xterm does for an already-open terminal.
+function attachTerminal(probe) {
+  const writes = [];
+  probe.sandbox.autoReplyTestTerminal = {
+    probexRawWrite(text, onApplied) {
+      writes.push(String(text));
+      onApplied?.();
+    },
+    write(text, onApplied) {
+      writes.push(String(text));
+      onApplied?.();
+    },
+  };
+  probe.read('xterm = autoReplyTestTerminal');
+  return writes;
+}
+
+function pendingElement() {
+  const classes = new Set(['hidden']);
+  return {
+    textContent: '',
+    classList: {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      contains: (name) => classes.has(name),
+    },
+  };
+}
 
 test('a prompt with no trailing newline is answered, not waited on', (t) => {
   // The whole reason the tail is matched: a login prompt is printed and the
@@ -148,7 +205,7 @@ test('regex rules match as written, and an invalid one is inert', (t) => {
   feed(probe, 'nope\r\n[42] password: ');
   assert.equal(calls.length, 1);
 
-  probe.read('state.autoReply.rules = [{ pattern: "([", isRegex: true, response: "x\\\\n", enabled: true }].map(autoReplySeedRule);');
+  probe.read('state.autoReply.rules = [{ pattern: "([", isRegex: true, response: "x\\\\n", enabled: true, autoSend: true }].map(autoReplySeedRule);');
   probe.read('state.autoReply.fired = new Set(); state.autoReply.line = ""');
   feed(probe, '([\r\n');
   assert.equal(calls.length, 1, 'a malformed expression must not send on a guessed match');
@@ -178,7 +235,7 @@ test('a delayed rule sends after its delay, and not if the switch is turned off'
 
   const calls = captureSends(probe);
   probe.read('state.sessionId = "sess_1"');
-  probe.read('state.autoReply.rules = [{ pattern: "boot>", response: "go\\\\n", delayMs: 250, enabled: true }].map(autoReplySeedRule);');
+  probe.read('state.autoReply.rules = [{ pattern: "boot>", response: "go\\\\n", delayMs: 250, enabled: true, autoSend: true }].map(autoReplySeedRule);');
   probe.read('state.autoReply.enabled = true');
 
   probe.call('autoReplyFeedRaw', 'boot> ');
@@ -210,7 +267,7 @@ test('a reply waiting out its delay does not follow the user to another session'
 
   const calls = captureSends(probe);
   probe.read('state.sessionId = "sess_1"');
-  probe.read('state.autoReply.rules = [{ pattern: "boot>", response: "go", delayMs: 100, enabled: true }].map(autoReplySeedRule);');
+  probe.read('state.autoReply.rules = [{ pattern: "boot>", response: "go", delayMs: 100, enabled: true, autoSend: true }].map(autoReplySeedRule);');
   probe.read('state.autoReply.enabled = true');
   probe.call('autoReplyFeedRaw', 'boot> ');
 
@@ -255,7 +312,7 @@ test('rules round-trip through readAppSettings and applyAppSettings', async (t) 
   const settings = probe.call('readAppSettings');
   assert.deepEqual(
     JSON.parse(JSON.stringify(settings.autoReplyRules)),
-    [{ pattern: 'login:', response: 'root\\n', isRegex: false, caseSensitive: true, delayMs: 120, enabled: false }],
+    [{ pattern: 'login:', response: 'root\\n', isRegex: false, caseSensitive: true, delayMs: 120, enabled: false, autoSend: false }],
   );
   assert.equal(settings.autoReplyEnabled, false);
 
@@ -264,6 +321,8 @@ test('rules round-trip through readAppSettings and applyAppSettings', async (t) 
   });
   assert.equal(probe.read('state.autoReply.rules.length'), 1);
   assert.equal(probe.read('state.autoReply.rules[0].pattern'), 'Password:');
+  assert.equal(probe.read('state.autoReply.rules[0].autoSend'), false,
+    'a rule from an older profile waits for Enter like a new one');
   assert.equal(probe.read('state.autoReply.enabled'), false,
     'legacy profiles without an explicit global opt-in stay off');
 });
@@ -304,6 +363,8 @@ test('settings and sidebar share a persisted global switch, restored on a fresh 
   restored.read('state.sessionId = "new_session"');
   const sends = captureSends(restored);
   feed(restored, 'login: ');
+  assert.equal(sends.length, 0, 'a restored rule still waits for Enter');
+  pressKey(restored, '\r');
   assert.equal(sends.length, 1, 'a new session uses the restored global setting');
 
   sidebar.checked = false;
@@ -431,15 +492,19 @@ function bootRuleEditor() {
     'auto-reply-press-enter': { checked: true },
     'auto-reply-is-regex': { checked: false, addEventListener() {} },
     'auto-reply-case-sensitive': { checked: false, addEventListener() {} },
+    'auto-reply-auto-send': { checked: false, addEventListener() {} },
     'auto-reply-delay-input': { value: '0', addEventListener() {} },
   };
   const probe = bootRenderer({
     elements: Object.fromEntries(Object.entries(inputs).map(([id, input]) => [id, () => input])),
   });
-  const enterRule = (pattern, response, pressEnter = true) => {
+  // `armed` mirrors the editor's Auto send tick. Off is the default, so tests
+  // that want a rule to fire without help have to say so.
+  const enterRule = (pattern, response, pressEnter = true, armed = false) => {
     inputs['auto-reply-pattern-input'].value = pattern;
     inputs['auto-reply-response-input'].value = response;
     inputs['auto-reply-press-enter'].checked = pressEnter;
+    inputs['auto-reply-auto-send'].checked = armed;
     probe.call('autoReplyAddRule');
   };
   return { probe, inputs, enterRule };
@@ -451,10 +516,10 @@ test('custom login, password and Enter-only rules created in settings send the e
   await delay(60);
   probe.read('state.sessionId = "sess_login"; state.autoReply.rules = []');
   probe.call('autoReplySetEnabled', true);
-  enterRule('login:', 'root');
-  enterRule('Password:', 'admin');
-  enterRule('Press ENTER', '');
-  enterRule('boot>', 'go', false);
+  enterRule('login:', 'root', true, true);
+  enterRule('Password:', 'admin', true, true);
+  enterRule('Press ENTER', '', true, true);
+  enterRule('boot>', 'go', false, true);
 
   const sends = captureSends(probe);
   feed(probe, 'Module log');
@@ -482,17 +547,19 @@ test('editing a rule replaces it in place, preserves its enabled flag and suppor
   assert.equal(inputs['auto-reply-pattern-input'].value, 'login:');
   assert.equal(inputs['auto-reply-response-input'].value, 'root');
   assert.equal(inputs['auto-reply-press-enter'].checked, true);
+  assert.equal(inputs['auto-reply-auto-send'].checked, false, 'a new rule ships unarmed');
   inputs['auto-reply-delay-input'].value = '120';
-  enterRule('username:', 'operator', false);
+  enterRule('username:', 'operator', false, true);
   assert.equal(probe.read('state.autoReply.rules.length'), 1);
   const saved = probe.call('readAppSettings').autoReplyRules[0];
   assert.deepEqual(JSON.parse(JSON.stringify(saved)), {
-    pattern: 'username:', response: 'operator', isRegex: false, caseSensitive: false, delayMs: 120, enabled: false,
+    pattern: 'username:', response: 'operator', isRegex: false, caseSensitive: false, delayMs: 120, enabled: false, autoSend: true,
   });
   assert.equal(probe.read('state.autoReply.rules[0].id'), id);
   assert.equal(probe.read('state.autoReply.editingRuleId'), '');
   probe.call('autoReplyEditRule', id);
   assert.equal(inputs['auto-reply-press-enter'].checked, false);
+  assert.equal(inputs['auto-reply-auto-send'].checked, true, 'the editor shows the stored arm state');
   probe.call('autoReplyResetEditor');
   assert.equal(inputs['auto-reply-response-input'].value, '');
   assert.equal(probe.read('state.autoReply.rules[0].response'), 'operator', 'cancel does not change the stored rule');
@@ -534,7 +601,7 @@ test('an enabled preference with no rules round-trips and resumes after adding a
   assert.equal(probe.call('readAppSettings').autoReplyEnabled, true);
   assert.equal(probe.read('els.settingAutoReplyStatus.textContent'), 'On - waiting for rules');
   probe.read('state.sessionId = "sess_1"');
-  enterRule('login:', 'root');
+  enterRule('login:', 'root', true, true);
   assert.equal(probe.read('els.settingAutoReplyStatus.textContent'), 'On');
   const sends = captureSends(probe);
   feed(probe, 'login: ');
@@ -552,4 +619,222 @@ test('the sidebar block is the fifth header and is part of the accordion', (t) =
     'sidebar-explorer', 'sidebar-session-ctrl', 'sidebar-quick',
     'sidebar-log-monitor', 'sidebar-auto-reply',
   ]);
+});
+
+// ── Confirmation ──────────────────────────────────────────────────────
+//
+// An unarmed rule (the default) announces its match and sends nothing until
+// the user presses Enter. The hint shows the offered reply, so it is written
+// only to the xterm and never through appendTerminal or the log monitor.
+
+test('an unarmed rule shows the reply and sends nothing', (t) => {
+  const { probe, calls } = bootWaiting([{ pattern: 'login:', response: 'root\\n' }]);
+  t.after(() => probe.cleanup());
+  const writes = attachTerminal(probe);
+
+  feed(probe, 'UniHALO login: ');
+  assert.equal(sendCalls(calls).length, 0, 'nothing may reach the device before Enter');
+
+  const hint = writes.join('');
+  assert.match(hint, /\[auto reply\]---->/);
+  assert.match(hint, /root/, 'the hint has to show what would be sent');
+  assert.match(hint, /^ {3}\x1b\[2m/, 'the hint follows the prompt on its own line');
+  assert.equal(probe.read('state.autoReply.pending.pattern'), 'login:');
+  assert.equal(probe.read('state.autoReply.pending.sessionId'), 'sess_1');
+});
+
+test('Enter sends the offered reply and is swallowed', async (t) => {
+  const { probe, calls } = bootWaiting([{ pattern: 'login:', response: 'root\\n' }]);
+  t.after(() => probe.cleanup());
+  attachTerminal(probe);
+
+  feed(probe, 'UniHALO login: ');
+  assert.equal(pressKey(probe, '\r'), true, 'the confirming Enter belongs to the hint');
+  await delay(10);
+
+  assert.deepEqual(sentBytes(calls), ['root\r']);
+  assert.equal(probe.read('state.autoReply.pending'), null);
+  assert.match(probe.read('state.terminalText'), /\[auto-reply\] Matched "login:" — sent 5 byte\(s\)\./);
+  assert.doesNotMatch(probe.read('state.terminalText'), /root/, 'the response never reaches the transcript');
+});
+
+test('Escape cancels the hint without sending, and the key is swallowed', async (t) => {
+  const { probe, calls } = bootWaiting([{ pattern: 'Password:', response: 's3cret\\n' }]);
+  t.after(() => probe.cleanup());
+  const writes = attachTerminal(probe);
+
+  feed(probe, 'Password: ');
+  assert.equal(pressKey(probe, '\x1b'), true, 'a bare Esc must not be forwarded mid-sequence');
+  await delay(10);
+
+  assert.equal(sendCalls(calls).length, 0);
+  assert.equal(probe.read('state.autoReply.pending'), null);
+  assert.match(writes.join(''), /\r\x1b\[2K/, 'the hint is erased from the terminal');
+});
+
+test('typing anything else dismisses the hint and reaches the device', async (t) => {
+  const { probe, calls } = bootWaiting([{ pattern: 'login:', response: 'root\\n' }]);
+  t.after(() => probe.cleanup());
+  attachTerminal(probe);
+
+  feed(probe, 'login: ');
+  assert.equal(pressKey(probe, 'a'), false, 'the keystroke is the user taking over');
+  assert.equal(probe.read('state.autoReply.pending'), null);
+  assert.equal(sendCalls(calls).length, 0, 'dismissing must not send the rule response either');
+});
+
+test('a device line terminator makes the pending prompt stale', (t) => {
+  const { probe } = bootWaiting([{ pattern: 'login:', response: 'root\\n' }]);
+  t.after(() => probe.cleanup());
+  attachTerminal(probe);
+
+  feed(probe, 'login: ');
+  assert.notEqual(probe.read('state.autoReply.pending'), null);
+  feed(probe, '\r\nWelcome\r\n');
+  assert.equal(probe.read('state.autoReply.pending'), null,
+    'the hint answered a prompt that is now behind the cursor');
+});
+
+test('a hint does not follow the user to another session', async (t) => {
+  const { probe, calls } = bootWaiting([{ pattern: 'login:', response: 'root\\n' }]);
+  t.after(() => probe.cleanup());
+  attachTerminal(probe);
+
+  feed(probe, 'login: ');
+  probe.call('autoReplyResetStream', 'sess_2');
+  probe.read('state.sessionId = "sess_2"');
+  assert.equal(probe.read('state.autoReply.pending'), null);
+
+  // Even a direct confirm cannot send: the match belonged to the old session.
+  probe.read('state.autoReply.pending = { ruleId: state.autoReply.rules[0].id, pattern: "login:", line: "login: ", response: "root\\r", sessionId: "sess_1", rendered: false };');
+  await probe.call('autoReplyConfirmPending');
+  assert.equal(sendCalls(calls).length, 0);
+  assert.equal(probe.read('state.autoReply.pending'), null);
+});
+
+test('confirming after the rule was disabled or removed sends nothing', async (t) => {
+  const { probe, calls } = bootWaiting([{ pattern: 'login:', response: 'root\\n' }]);
+  t.after(() => probe.cleanup());
+  attachTerminal(probe);
+  const id = probe.read('state.autoReply.rules[0].id');
+
+  feed(probe, 'login: ');
+  probe.call('autoReplySetRuleEnabled', id, false);
+  await probe.call('autoReplyConfirmPending');
+  assert.equal(sendCalls(calls).length, 0, 'a rule switched off after it matched must not fire');
+
+  probe.read('state.autoReply.rules = []');
+  probe.read(`state.autoReply.pending = { ruleId: ${JSON.stringify(id)}, pattern: 'login:', line: 'login: ', response: 'root\\r', sessionId: 'sess_1', rendered: false };`);
+  await probe.call('autoReplyConfirmPending');
+  assert.equal(sendCalls(calls).length, 0, 'a deleted rule cannot be confirmed');
+});
+
+test('confirmation honours the rule delay and its cancellation', async (t) => {
+  const timers = [];
+  const probe = bootRenderer();
+  probe.sandbox.setTimeout = (fn, ms) => { const timer = { fn, ms }; timers.push(timer); return timer; };
+  probe.sandbox.clearTimeout = () => {};
+  t.after(() => probe.cleanup());
+
+  const calls = captureSends(probe);
+  probe.read('state.sessionId = "sess_1"');
+  probe.read('state.autoReply.rules = [{ pattern: "boot>", response: "go", delayMs: 250, enabled: true }].map(autoReplySeedRule);');
+  probe.read('state.autoReply.enabled = true');
+  attachTerminal(probe);
+
+  feed(probe, 'boot> ');
+  assert.equal(timers.length, 0, 'an unarmed rule waits for Enter, not for a timer');
+  pressKey(probe, '\r');
+  assert.equal(sendCalls(calls).length, 0);
+  assert.equal(timers.length, 1, 'the rule delay still applies once confirmed');
+  assert.equal(timers[0].ms, 250);
+
+  timers[0].fn();
+  assert.deepEqual(sentBytes(calls), ['go']);
+});
+
+test('the hint is written to the terminal only, never indexed as device output', (t) => {
+  // The log monitor reads what the terminal is given; a hint written through
+  // the monitored path would be counted as a device line and could match a
+  // keyword. It is also not app prose: it shows the response.
+  const { probe } = bootWaiting([{ pattern: 'login:', response: 'root\\n' }]);
+  t.after(() => probe.cleanup());
+  attachTerminal(probe);
+  probe.read('state.logMonitor.keywords = [{ id: "kw", text: "auto reply", hits: 0 }]');
+  probe.read('state.logMonitor.totalLines = 0');
+
+  feed(probe, 'login: ');
+  assert.equal(probe.read('state.logMonitor.matches.length'), 0);
+  assert.equal(probe.read('state.logMonitor.totalLines'), 0);
+  assert.equal(probe.read('state.terminalText').includes('auto reply'), false,
+    'the transcript must not gain app prose from the hint');
+});
+
+test('the settings and sidebar both announce the pending rule', (t) => {
+  const settings = pendingElement();
+  const sidebar = pendingElement();
+  const probe = bootRenderer({
+    elements: {
+      'auto-reply-pending': () => settings,
+      'auto-reply-sidebar-pending': () => sidebar,
+    },
+  });
+  t.after(() => probe.cleanup());
+  probe.read('state.sessionId = "sess_1"');
+  probe.read('state.autoReply.rules = [{ pattern: "login:", response: "root\\\\n" }].map(autoReplySeedRule);');
+  probe.read('state.autoReply.enabled = true');
+  attachTerminal(probe);
+
+  feed(probe, 'login: ');
+  for (const el of [settings, sidebar]) {
+    assert.equal(el.classList.contains('hidden'), false);
+    assert.match(el.textContent, /login:/);
+    assert.match(el.textContent, /Enter to send/);
+    assert.doesNotMatch(el.textContent, /root/, 'the DOM does not repeat the response');
+  }
+
+  pressKey(probe, '\x1b');
+  for (const el of [settings, sidebar]) {
+    assert.equal(el.classList.contains('hidden'), true);
+  }
+});
+
+test('an armed rule still sends without a hint', (t) => {
+  const { probe, calls } = bootConfigured([{ pattern: 'login:', response: 'root\\n' }]);
+  t.after(() => probe.cleanup());
+  const writes = attachTerminal(probe);
+
+  feed(probe, 'login: ');
+  assert.deepEqual(sentBytes(calls), ['root\r']);
+  assert.equal(probe.read('state.autoReply.pending'), null);
+  assert.equal(writes.join(''), '', 'nothing is offered when the rule is armed');
+});
+
+test('a pending hint does not survive the master switch going off', (t) => {
+  const { probe, calls } = bootWaiting([{ pattern: 'login:', response: 'root\\n' }]);
+  t.after(() => probe.cleanup());
+  attachTerminal(probe);
+
+  feed(probe, 'login: ');
+  probe.call('autoReplySetEnabled', false);
+  assert.equal(probe.read('state.autoReply.pending'), null);
+  assert.equal(pressKey(probe, '\r'), false);
+  assert.equal(sendCalls(calls).length, 0);
+});
+
+test('a replaced hint erases the previous one before drawing', (t) => {
+  const { probe } = bootWaiting([
+    { pattern: 'login:', response: 'root\\n' },
+    { pattern: 'Password:', response: 'pw\\n' },
+  ]);
+  t.after(() => probe.cleanup());
+  const writes = attachTerminal(probe);
+
+  feed(probe, 'login: ');
+  const afterFirst = writes.length;
+  feed(probe, '\r\nPassword: ');
+  const second = writes.slice(afterFirst).join('');
+  assert.match(second, /\r\x1b\[2K/, 'the old hint is cleared first');
+  assert.match(second, /pw/);
+  assert.equal(probe.read('state.autoReply.pending.pattern'), 'Password:');
 });

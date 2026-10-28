@@ -46,6 +46,42 @@ lines, and existing saved values are preserved. Memory is an estimate based on
 typical terminal widths, not a hard cap; actual usage varies with column count
 and content. Export long logs to a file rather than retaining unlimited history.
 
+### Recent session parameters
+
+In the Sessions drawer, right-click a Recent entry and choose **Edit Parameters…**
+to open the New Session form with that entry's saved connection parameters.
+Review or change the values, then click **Connect**. Opening or cancelling the
+form does not change history or connect automatically; a successful connection
+is recorded using the usual recent-session rules. Passwords are not restored
+from history and must be entered again if needed.
+
+Home -> New Session -> SSH opens the terminal as soon as the session is created,
+without waiting for session-list or recent-history refreshes. Login and password
+prompts arriving before the terminal is ready are retained for that session.
+The Host field accepts an IPv4 address (for example `10.77.90.118`), an IPv6
+address, or a hostname; put the SSH port in the separate Port field.
+Malformed addresses such as `10:77:90:118` and invalid ports are rejected without
+starting SSH. The form stays open on creation errors so the values can be corrected.
+
+After SSH authentication, Explorer automatically loads the connected target's
+home directory, even if a different terminal was selected during login. On
+systems supporting OpenSSH ControlMaster, browsing waits for its authenticated
+socket instead of treating a login/password prompt as a completed connection.
+Directory or SFTP authentication errors remain visible in Explorer.
+
+**Follow terminal folder** is a toggle: while enabled, Explorer checks the
+selected SSH terminal's actual working directory every 1.5 seconds and reloads
+only when the directory or session changes. It does not infer paths from typed
+commands, so Tab completion, spaces, underscores, `cd ..` and `cd -` are handled
+by the remote shell itself. Reconnect existing sessions after updating to enable
+tracking. This requires the default login shell and a Linux SSH server exposing
+`/proc/<pid>/cwd`; unsupported targets show an error instead of reporting a fresh
+SSH process's home directory. The button stays highlighted while following;
+click it again to stop following before browsing other folders.
+
+Terminal cells reserve extra vertical room for low glyphs such as underscores
+and descenders; this does not change the characters sent to SSH or Tab completion.
+
 ### Log Monitor hit list
 
 The sidebar hit list scrolls vertically through recent matches and horizontally
@@ -415,13 +451,21 @@ bounded by the existing 2,000-hit limit; discarded hits release their decoration
 
 ### Auto Reply
 
-Auto Reply answers prompts the device prints without a human: a boot banner that stops at "Hit any key to stop", a `login:` prompt, a `[Y/n]` confirmation. Configure rules in **Settings → Terminal → Auto Reply**, or click **Manage Rules in Settings** in the sidebar. Each rule has **When output contains** (plain text, or a regex with **Regex** ticked), **Send text**, **Press Enter**, and a **Delay** in ms. With Press Enter checked, the text is submitted automatically; leaving Send text empty presses Enter only. Untick it to send text without submitting. Escapes still work: `\n` / `\r` send Enter, `\t` sends Tab, and `\\` sends a backslash. Edit, enable/disable, or remove individual rules in the list. Changes are saved immediately.
+Auto Reply watches for prompts the device prints — a boot banner that stops at "Hit any key to stop", a `login:` prompt, a `[Y/n]` confirmation — and offers the configured reply. Configure rules in **Settings → Terminal → Auto Reply**, or click **Manage Rules in Settings** in the sidebar. Each rule has **When output contains** (plain text, or a regex with **Regex** ticked), **Send text**, **Press Enter**, **Delay** in ms, and an **Auto send** tick. With Press Enter checked, the text is submitted; leaving Send text empty presses Enter only. Untick it to send text without submitting. Escapes still work: `\n` / `\r` send Enter, `\t` sends Tab, and `\\` sends a backslash. Edit, enable/disable, or remove individual rules in the list. Changes are saved immediately.
+
+Nothing is typed for you by default. When a rule matches, the terminal shows what it would send beside the prompt and waits:
+
+```
+login:  [auto reply]----> root
+```
+
+**Enter** sends it, **Esc** dismisses it, and any other key dismisses the hint and goes to the device as typed — the rule does not fire. The keys are not spelled out on the prompt line itself; the Auto Reply block in the sidebar and in Settings name them beside the matched pattern. Tick **Auto send** on a rule to have that one type its response as soon as it matches, with no prompt; this is opt-in per rule, and rules restored from an older profile come back waiting for Enter. A hint belongs to the prompt it was drawn beside: device output that ends the line, switching sessions, turning the switch off, or changing rules dismisses it unsent.
 
 For a custom boot login, add `login:` → your username with **Press Enter**, then `Password:` → your password with **Press Enter**. For example, `root` and `admin` are user-entered values, not built-in credentials. Matching is case-insensitive unless **Case sensitive** is checked. **Load Defaults** replaces the list with common prompt presets; the two password presets load disabled with an empty response and must be edited with your own password before use.
 
 Rules and the master **Enable globally** switch are persisted with the profile. **Enable Auto Reply globally** controls the same switch as the sidebar and app menu. It is off by default; enabling it takes effect immediately on the active session and stays enabled across session changes, disconnects, and app restarts. You can enable it before adding rules; **On - waiting for rules** means no enabled rule has anything to send. Removing all rules does not turn off the global preference. Only the active session is watched, not background sessions. A reply waiting out its delay is dropped if the switch goes off, the session disconnects, the active terminal changes, or rules are changed — a rule matched on one device never lands on the next, even if you switch back. Partial prompts and echo suppression are also reset when streams change. Unfinished lines are matched as well as complete ones, because a login prompt prints and then waits; a prompt split across two reads fires once, and the device's echo of a response is not answered (`root` → `root` would otherwise answer itself forever).
 
-Responses, including passwords, are stored as plain text in the local profile and included in configuration exports. The rule editor displays them, so avoid sharing screenshots or exported profiles containing credentials. Auto Reply's own log messages record only the pattern and byte count, never the response; a device may still echo text it receives. There is no new keyboard shortcut — on Linux every bare `Ctrl+<letter>` inside the terminal belongs to the device — so use **Terminal → Toggle Auto Reply** in the app menu or the command palette.
+Responses, including passwords, are stored as plain text in the local profile and included in configuration exports. The rule editor and the terminal hint both display them, so avoid sharing screenshots or exported profiles containing credentials. A hint is drawn only on the terminal and never enters the transcript, so exports and copies of the session do not gain the response; Auto Reply's own log messages record only the pattern and byte count. A device may still echo text it receives. There is no new keyboard shortcut — on Linux every bare `Ctrl+<letter>` inside the terminal belongs to the device — so use **Terminal → Toggle Auto Reply** in the app menu or the command palette.
 
 
 

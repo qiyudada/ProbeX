@@ -163,7 +163,7 @@
                 <button id="explorer-use-active-ssh" class="icon-btn" title="Use active SSH"><svg class="icon"><use href="#i-link"/></svg></button>
                 <button id="explorer-up" class="icon-btn" title="Parent directory"><svg class="icon"><use href="#i-arrow-up"/></svg></button>
                 <button id="explorer-refresh" class="icon-btn" title="Refresh explorer"><svg class="icon"><use href="#i-refresh"/></svg></button>
-                <button id="explorer-follow-terminal" class="icon-btn" title="Follow terminal folder"><svg class="icon"><use href="#i-crosshair"/></svg></button>
+                <button id="explorer-follow-terminal" class="icon-btn" title="Follow terminal folder (toggle automatic tracking)" aria-pressed="false"><svg class="icon"><use href="#i-crosshair"/></svg></button>
                 <button id="explorer-close-session" class="icon-btn session-delete-btn" title="Close current session"><svg class="icon"><use href="#i-x"/></svg></button>
                 <button class="icon-btn sidebar-collapse-btn" data-collapse-block="sidebar-explorer" title="Collapse section"><svg class="icon"><use href="#i-chevron-down"/></svg></button>
               </span>
@@ -292,7 +292,8 @@
             <input id="auto-reply-enabled" type="checkbox">
             Enable globally
           </label>
-          <div class="auto-reply-note">Applies to the active session and is remembered across sessions and restarts. Responses may contain passwords; untick to stop sending.</div>
+          <div class="auto-reply-note">Applies to the active session and is remembered across sessions and restarts. Responses may contain passwords. A match shows a hint in the terminal: Enter sends, Esc cancels. Rules ticked Auto send type their response without asking.</div>
+          <div id="auto-reply-sidebar-pending" class="auto-reply-pending hidden" role="status"></div>
           <div id="auto-reply-sidebar-rules" class="auto-reply-rule-list">
             <div class="empty-note">No rules. Configure prompt responses in Settings.</div>
           </div>
@@ -1275,7 +1276,7 @@
                   <div class="settings-row">
                     <div class="settings-row-text">
                       <label for="setting-auto-reply-enabled" class="settings-row-title">Enable Auto Reply globally</label>
-                      <div id="setting-auto-reply-description" class="settings-row-desc">Automatically answer matching prompts on the active session. Changes apply immediately and are remembered across sessions and restarts; the sidebar controls the same switch. You can enable this before adding rules. Responses may contain passwords and will be sent automatically when enabled.</div>
+                      <div id="setting-auto-reply-description" class="settings-row-desc">Watch the active session for matching prompts and offer a reply. By default nothing is sent: the terminal shows an inline hint beside the prompt and Enter sends it, Esc cancels. Tick <strong>Auto send</strong> on a rule to have it type the response without asking. Changes apply immediately and are remembered across sessions and restarts; the sidebar controls the same switch. Responses may contain passwords.</div>
                     </div>
                     <div class="settings-row-control">
                       <input id="setting-auto-reply-enabled" type="checkbox" aria-describedby="setting-auto-reply-description">
@@ -1285,6 +1286,7 @@
                     <div class="settings-row-title">Custom prompt responses</div>
                     <div class="settings-row-desc">For example, match <code>login:</code> and send your username, then match <code>Password:</code> and send your password. Tick Press Enter to submit the text, or leave the response empty to press Enter only. Plain text matching ignores case by default. Rules and responses are saved in your local profile, including passwords.</div>
                     <div id="setting-auto-reply-status" class="auto-reply-note" role="status"></div>
+                    <div id="auto-reply-pending" class="auto-reply-pending hidden" role="status"></div>
                     <div id="auto-reply-rule-list" class="auto-reply-rule-list">
                       <div class="empty-note">No rules. Add one below or load the defaults.</div>
                     </div>
@@ -1301,6 +1303,7 @@
                       <label class="auto-reply-opt"><input id="auto-reply-press-enter" type="checkbox" checked> Press Enter</label>
                       <label class="auto-reply-opt" title="Treat the pattern as a regular expression"><input id="auto-reply-is-regex" type="checkbox"> Regex</label>
                       <label class="auto-reply-opt" title="Match the pattern case-sensitively"><input id="auto-reply-case-sensitive" type="checkbox"> Case sensitive</label>
+                      <label class="auto-reply-opt" title="Send this rule's response without waiting for Enter"><input id="auto-reply-auto-send" type="checkbox"> Auto send</label>
                       <label class="auto-reply-opt">
                         <span>Delay</span>
                         <input id="auto-reply-delay-input" class="compact-input auto-reply-delay" type="number" value="0" min="0" max="60000" step="50">
