@@ -29,7 +29,42 @@ python -m pip install -e .
 python -m pip install -e ".[ssh]"
 ```
 
-需要 Python 3.10+，Windows 或 Linux。桌面端开发或打包另需 Node.js。
+Python 侧需要 Python 3.10+，Windows 或 Linux。
+
+### 桌面端依赖（Electron）
+
+桌面端在 `app/desktop/`，仓库根目录没有 `package.json`，所有 Node 依赖都在那里装：
+
+```bash
+# Ubuntu / Debian：Electron 运行和 node-pty 编译所需的系统库
+sudo apt-get install -y build-essential python3 libgtk-3-0 libnss3 \
+  libasound2 libgbm1 libxss1 libxshmfence1
+
+cd app/desktop
+npm install          # 首次会下载 Electron 二进制并编译 node-pty，需要几分钟
+```
+
+要求与注意事项：
+
+- Node.js 20+（本项目在 Node 24 / npm 12 上验证）。仓库根目录**没有** `package.json`，
+  在根目录执行 `npm install` 会报 `ENOENT`，必须 `cd app/desktop`。
+- `node-pty` 是原生模块，要求 C++20，即 g++ 10+。老系统上默认 `g++` 可能是 9.x：
+  `install-linux-app.sh` 会自动挑 `g++-10..13`，手动编译时先 `export CXX=g++-11`。
+- `node_modules` 是平台相关的。Windows 和 Linux 共用一份工作区（Samba、双系统）时，
+  两个系统上都要各跑一次 `npm install`。
+- npm 12 默认拦截依赖的安装脚本。仓库已在 `app/desktop/package.json` 的
+  `allowScripts` 里放行 `electron` 和 `node-pty`，**不要删这两个条目**，否则
+  `npm install` 不会下载 Electron 二进制，启动时报 `cannot find Electron`。
+
+国内网络下 Electron 二进制和 node-gyp 的 Node headers 可能很慢。只给这两样换镜像即可，
+不影响 npm 依赖源：
+
+```bash
+ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ npm install
+npm_config_disturl=https://npmmirror.com/mirrors/node npm install   # 下不到 node headers 时
+```
+
+装完用 `npm run doctor:electron` 自检，修复 Electron 二进制用 `npm run fix:electron`。
 
 ## Quick start
 
@@ -51,7 +86,7 @@ probex scan output/logs/capture_*.log
 probex export-to-ai output/logs/capture_*.log
 ```
 
-桌面端：
+桌面端（首次先按上面的「桌面端依赖」装好 `app/desktop` 的依赖）：
 
 ```bash
 # 装成系统应用，从应用列表点 probeX 图标启动（用户级，不需要 sudo）

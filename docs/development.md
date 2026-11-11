@@ -12,6 +12,13 @@
 pytest
 ```
 
+桌面端测试在 `app/desktop` 下跑（`npm test`）。其中串口采集用例需要一个假串口对，
+依赖 `socat`；没装时只会那一条失败（`spawn socat ENOENT`）：
+
+```bash
+sudo apt-get install -y socat
+```
+
 ## Lint
 
 ```bash
@@ -111,6 +118,11 @@ cd app/desktop
 npm install
 npm run start:linux
 ```
+
+Node 依赖和 Electron 系统库的要求见 README 的「桌面端依赖」。npm 12 默认拦截依赖的安装脚本，
+所以 `app/desktop/package.json` 里用 `allowScripts` 放行了 `electron` 和 `node-pty`；
+删掉这两项会导致 Electron 二进制下载不到。相关报错见
+[troubleshooting.md](troubleshooting.md#桌面端-npm-install-报-eallowremote)。
 
 打包 Linux AppImage：`./system-script/linux/build-linux-app.sh`。
 API 与认证见 [app-api-draft.md](app-api-draft.md)。

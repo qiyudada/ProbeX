@@ -16,6 +16,7 @@ const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const useShell = process.platform === 'win32';
 
 main().catch((error) => {
+  printInstallPolicyHint();
   fail(error.stack || error.message || String(error));
 });
 
@@ -184,6 +185,18 @@ function npmInstallEnv() {
   delete env.ELECTRON_SKIP_BINARY_DOWNLOAD;
   delete env.npm_config_electron_skip_binary_download;
   return env;
+}
+
+// npm 12 blocks dependency install scripts unless they are listed in the
+// `allowScripts` field of package.json. Without electron's install script the
+// binary is never downloaded, which looks identical to a broken network.
+function printInstallPolicyHint() {
+  console.error('');
+  console.error('If npm reported EALLOWREMOTE or "install scripts blocked", see');
+  console.error('docs/troubleshooting.md. The short version:');
+  console.error('  - package-lock.json must resolve to registry.npmjs.org, not a mirror domain');
+  console.error('  - package.json allowScripts must list "electron" and "node-pty"');
+  console.error('  - npm install-scripts ls   (lists packages whose scripts are still blocked)');
 }
 
 function printDiagnostics() {

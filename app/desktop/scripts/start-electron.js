@@ -20,6 +20,9 @@ if (!fs.existsSync(electronCli)) {
     '',
     'Note: node_modules is platform-specific. If you installed dependencies on Linux,',
     'install them again on Windows before running the Windows desktop app.',
+    '',
+    'If npm install finished but Electron is still missing, npm likely skipped its',
+    'install script (npm 12 "install scripts blocked"). See docs/troubleshooting.md.',
   ].join('\n'));
   process.exit(1);
 }

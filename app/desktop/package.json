@@ -108,5 +108,9 @@
       },
       "artifactName": "probeX-Desktop-${version}-${arch}.${ext}"
     }
+  },
+  "allowScripts": {
+    "electron": true,
+    "node-pty": true
   }
 }
