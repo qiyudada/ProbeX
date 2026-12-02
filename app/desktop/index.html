@@ -369,12 +369,16 @@
               <span class="info-copy info-copy-sm">Quick navigation — pick a workspace or resume a session</span>
             </div>
 
-            <!-- Terminal: live session + the log actions that act on it. -->
+            <!-- Terminal: every live session as one pill + the log actions that
+                 act on the active one. The strip is painted from sessionsCache
+                 (see renderTerminalSessionTabs): each pill is a pair of real
+                 buttons — the body switches to that session, the ✕ closes it.
+                 The markup ships the empty state so the header is meaningful
+                 before the renderer's first paint. -->
             <div class="header-context-group" data-context="terminal">
               <span class="header-mode-name">Terminal</span>
-              <span id="terminal-session-badge" class="terminal-session-badge no-session">
-                <span id="terminal-session-badge-text" class="terminal-session-badge-text">No session</span>
-                <button id="close-terminal-session" class="session-close-btn hidden" title="Close current terminal session"><svg class="icon"><use href="#i-x"/></svg></button>
+              <span id="terminal-session-tabs" class="terminal-session-tabs" role="group" aria-label="Open terminal sessions">
+                <span class="terminal-session-badge no-session terminal-session-tabs-empty">No session</span>
               </span>
               <!-- Empty until a scan runs. It is the group's flex sponge, so
                    when it does hold text it ellipsizes instead of pushing the

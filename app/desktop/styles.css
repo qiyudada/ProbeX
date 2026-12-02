@@ -2820,9 +2820,9 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   min-width: 0;
 }
 
-/* Scan results are the only elastic item in the terminal context: they take
-   their natural width and give it back first, so a long one ellipsizes instead
-   of pushing Copy/Export off the edge. */
+/* The scan result is the group's text sponge: it takes its natural width and
+   gives it back first, so a long one ellipsizes instead of pushing Copy/Export
+   off the edge. The session pill strip shrinks after it and then scrolls. */
 .header-context #scan-result {
   flex: 0 20 auto;
   min-width: 0;
@@ -2837,9 +2837,50 @@ html:not(.has-custom-titlebar) .header-palette-btn {
    reads as a broken port. max-width still bounds a by-id label, and the label
    itself ellipsizes inside that. Wide pills are why the terminal context is
    the first thing to drop out at narrow widths, below. */
+/* One session, one pill. flex because the ⊗ below only appears on hover, and
+   without it the label would shift sideways the moment the pointer arrives. */
 .header-context .terminal-session-badge {
-  flex-shrink: 0;
+  flex: 0 0 auto;
   max-width: 200px;
+}
+
+/* The strip is the elastic item: every open session is a pill in one row, and
+   past the cap the row scrolls sideways rather than growing the header. 420px
+   is about three typical pills; the container tiers below still drop the whole
+   strip first on a narrow workspace. It gives up width before anything else in
+   the group, the same way #scan-result does. */
+.header-context .terminal-session-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 420px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  /* Room for the pills' rings and the focus outline; overflow-y is hidden, so
+     without this the top/bottom edge of a pill would clip. */
+  padding: 1px;
+}
+
+/* Thin, quiet scrollbar: the strip is a control, not a document. */
+.header-context .terminal-session-tabs::-webkit-scrollbar {
+  height: 4px;
+}
+.header-context .terminal-session-tabs::-webkit-scrollbar-track {
+  background: transparent;
+}
+.header-context .terminal-session-tabs::-webkit-scrollbar-thumb {
+  border-radius: var(--radius-pill);
+  background: rgba(116, 135, 158, 0.28);
+}
+.header-context .terminal-session-tabs::-webkit-scrollbar-thumb:hover {
+  background: rgba(116, 135, 158, 0.46);
+}
+
+/* The empty state is a label, not a session: no pointer, no hover. */
+.terminal-session-tabs-empty {
+  cursor: default;
 }
 
 /* The editor's path, likewise: capped so a deep path cannot park Save and
@@ -2873,6 +2914,12 @@ html:not(.has-custom-titlebar) .header-palette-btn {
      447px to 375px. */
   .header-context .clear-range-btn {
     display: none;
+  }
+  /* The pill strip is the other wide item. Capping it lower keeps the terminal
+     group — name, strip, Copy, Export — inside the box; the strip scrolls, so
+     the sessions past the cap are a swipe away rather than clipped entirely. */
+  .header-context .terminal-session-tabs {
+    max-width: 220px;
   }
 }
 
@@ -5552,20 +5599,68 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   white-space: nowrap;
 }
 
-/* ── Terminal session badge ───────────────────────────────────────── */
+/* ── Terminal session pills ───────────────────────────────────────── */
 
+/* A pill is a chip, not a control: it paints the state color, the dot and the
+   ring, and takes no clicks itself. Its two children are real buttons — the
+   body switches sessions, the ✕ closes one — so the cursor and the pressed
+   state belong to them, not here. The right padding is small (rather than the
+   symmetric 8px) because the ✕ is a permanent slot there, visible or not; the
+   empty-state pill, which has no ✕, opts back into symmetric padding below. */
 .terminal-session-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 8px;
+  padding: 1px 3px 1px 8px;
   border-radius: var(--radius-lg);
   font-size: 0.72rem;
   font-weight: 600;
   line-height: 1.6;
   max-width: 260px;
   border: 1px solid transparent;
-  transition: background 0.2s, border-color 0.2s, color 0.2s;
+  transition: background 0.2s, border-color 0.2s, color 0.2s, box-shadow 0.2s;
+  user-select: none;
+}
+
+/* The pill's body. It carries the label and owns the switch action; the chip
+   around it owns the paint, so this button is otherwise invisible — no border,
+   no background of its own — and only its focus ring shows. It is the flex
+   child that must shrink, so the label ellipsizes inside the chip's max-width
+   instead of stretching it; the ✕ beside it keeps its box. */
+.terminal-session-pill-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  overflow: hidden;
+  outline: none;
+}
+.terminal-session-pill-main:focus-visible {
+  box-shadow: 0 0 0 1px currentColor;
+}
+
+/* The active pill: which session the main terminal is showing. A ring rather
+   than a fill, because each state already owns a fill and the ring has to read
+   on top of all of them. `:focus-within` puts the same ring on the pill while
+   its own button has keyboard focus, so the statement survives a Tab. */
+.terminal-session-badge.is-active,
+.terminal-session-badge:focus-within {
+  box-shadow: 0 0 0 1px var(--accent), 0 0 10px rgba(var(--accent-rgb), 0.28);
+}
+
+/* Hovering a pill that is not the one on screen: the pointer is over a session
+   switch it can make, so the pill lifts off the header. */
+.terminal-session-tabs .terminal-session-badge:not(.is-active):not(.no-session):hover {
+  border-color: rgba(var(--accent-rgb), 0.5);
+  background: rgba(var(--accent-rgb), 0.12);
 }
 
 /* The port text ellipsizes; the close button sits outside the clip box so a long
@@ -5577,9 +5672,19 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   min-width: 0;
 }
 
-/* Tuck the pill's right edge in when the ✕ is showing. */
-.terminal-session-badge:has(.session-close-btn:not(.hidden)) {
-  padding-right: 3px;
+/* Hover-revealed ✕: every pill carries one, so a row of always-visible ✕s would
+   read as a row of delete buttons. The button keeps its box (opacity, not
+   display), so revealing it cannot re-ellipsize the label, and its title stays
+   reachable. Keyboard focus always shows it. */
+.terminal-session-tabs .session-close-btn {
+  opacity: 0;
+  pointer-events: none;
+}
+.terminal-session-tabs .terminal-session-badge:focus-within .session-close-btn,
+.terminal-session-tabs .terminal-session-badge:hover .session-close-btn,
+.terminal-session-tabs .session-close-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
 }
 .terminal-session-badge::before {
   content: '';
@@ -5592,6 +5697,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 /* No session */
 .terminal-session-badge.no-session {
+  padding: 1px 8px;
   background: transparent;
   color: var(--text-muted);
   border-color: var(--border-soft);

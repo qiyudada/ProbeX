@@ -937,6 +937,9 @@ const state = {
   // ("live:serial:/dev/ttyUSB0", "recent:<dedup key>"). Rows not listed keep
   // their natural order after the listed ones.
   sessionOrder: [],
+  // Last rendered strip signature, so the near-constant updateFooterStatus
+  // calls only rewrite that DOM when something changed.
+  terminalSessionPillsSignature: '',
   highlightCarryLength: 128,
   // Decode popup
   decodeEnabled: false,
@@ -1141,7 +1144,6 @@ const els = {
   recentPortsRow: document.getElementById('recent-ports-row'),
   captureSessionBtn: document.getElementById('capture-session'),
   closeSessionBtn: document.getElementById('close-session'),
-  closeTerminalSessionBtn: document.getElementById('close-terminal-session'),
   sessionCtrlCards: document.getElementById('session-ctrl-cards'),
   globalActions: document.getElementById('global-actions'),
   scriptLines: document.getElementById('script-lines'),
@@ -1368,9 +1370,8 @@ const els = {
   usbTreeCollapse: document.getElementById('usb-tree-collapse'),
   usbTreeCopy: document.getElementById('usb-tree-copy'),
   usbTreeRefresh: document.getElementById('usb-tree-refresh'),
-  // Session badge in terminal head
-  terminalSessionBadge: document.getElementById('terminal-session-badge'),
-  terminalSessionBadgeText: document.getElementById('terminal-session-badge-text'),
+  // Session pill strip in the terminal head
+  terminalSessionTabs: document.getElementById('terminal-session-tabs'),
   // Decode popup
   decodeToggleBtn: document.getElementById('decode-toggle'),
   decodePopup: document.getElementById('decode-popup'),
@@ -2541,7 +2542,7 @@ function bindUi() {
     clearLineSelection();
     syncLineSelectionControls();
   });
-  els.closeTerminalSessionBtn?.addEventListener('click', () => void disconnectPort());
+  bindTerminalSessionTabs();
 
   bindPanelWheelBoundaries();
   bindActivityRail();
@@ -13380,7 +13381,7 @@ function updateFooterStatus() {
   if (els.footerPlatform) {
     els.footerPlatform.textContent = 'Linux';
   }
-  updateTerminalSessionBadge();
+  renderTerminalSessionTabs();
   updateExplorerCloseButton();
   // The port hold is per-session, so switching sessions has to re-evaluate it.
   // This is the one place every session change already passes through.
@@ -13392,93 +13393,179 @@ function updateExplorerCloseButton() {
   const hasSession = Boolean(state.sessionId);
   els.explorerCloseSession.disabled = !hasSession;
   els.explorerCloseSession.title = hasSession ? 'Close current session' : 'No session selected';
-  if (els.closeTerminalSessionBtn) {
-    // Hide (don't just disable) when there is no session: the clear-range button
-    // renders a close glyph in the same header row, so a disabled one next to it
-    // reads as a duplicate control. Nothing to close => nothing to show.
-    els.closeTerminalSessionBtn.classList.toggle('hidden', !hasSession);
+}
+
+// ── Terminal session pills ────────────────────────────────────────────
+//
+// Every live session is a pill in the terminal head, so switching ports is a
+// click on the header instead of a trip through the session drawer. The pill
+// strip is painted whole from `deduplicateSessions(sessionsCache)` — the same
+// rule the drawer lists use, so the two never disagree about which sessions
+// exist. The header's single badge used to carry one label for the active
+// session; that is now the active pill's own label, and the ✕ that used to
+// disconnect the active session lives on each pill and closes the pill it sits
+// in (the server-side close, not a bare disconnect).
+
+// Short label for one pill: the device node without /dev, an @ baud for serial,
+// and a tiny state suffix only when the state is not "connected" (a healthy
+// strip should read as a list of ports, not of state words).
+function terminalSessionPillLabel(session) {
+  const stateLabel = String(session?.state || '').toLowerCase() || 'connecting';
+  const sessionType = String(session?.type || '').toLowerCase();
+  const isRemoteSession = sessionType === 'ssh' || sessionType === 'telnet';
+  const portLabel = String(session?.port || session?.sessionId || '');
+  const shortPort = portLabel.replace(/^\/dev\//, '');
+  const baud = session?.baudrate || state.serialConfig.baudrate || '';
+  if (stateLabel === 'failed' || stateLabel === 'closed' || stateLabel === 'disconnected') {
+    return shortPort + ' (' + stateLabel + ')';
+  }
+  const base = isRemoteSession ? shortPort : shortPort + (baud ? ' @ ' + baud : '');
+  return stateLabel === 'connected' ? base : base + ' ' + stateLabel;
+}
+
+// The pill's hover title: what the label had to fold away.
+function terminalSessionPillTitle(session) {
+  const stateLabel = String(session?.state || '').toLowerCase() || 'connecting';
+  const sessionType = String(session?.type || '').toLowerCase();
+  const isRemoteSession = sessionType === 'ssh' || sessionType === 'telnet';
+  const portLabel = String(session?.port || session?.sessionId || '');
+  if (isRemoteSession) {
+    return sessionType.toUpperCase() + ' ' + portLabel + ' - ' + stateLabel + '\nClick to switch · ✕ to close';
+  }
+  const baud = session?.baudrate || '';
+  const atTag = stateLabel === 'connected' && isLikelyAtPort(portLabel) ? ' · AT port' : '';
+  return portLabel + (baud ? ' @ ' + baud : '') + ' - ' + stateLabel + atTag + '\nClick to switch · ✕ to close';
+}
+
+function terminalSessionPillsInnerHtml(sessions) {
+  if (!sessions.length) {
+    return '<span class="terminal-session-badge no-session terminal-session-tabs-empty">No session</span>';
+  }
+  // Duplicate connections to one host share a label, exactly as they share a
+  // row name in the drawer. The drawer disambiguates with the session id tail;
+  // the pill's label is too narrow to hold that, so the tail goes in the title
+  // and a short one on the label itself.
+  const labelCounts = new Map();
+  sessions.forEach((session) => {
+    const key = terminalSessionPillLabel(session);
+    labelCounts.set(key, (labelCounts.get(key) || 0) + 1);
+  });
+  return sessions.map((session) => {
+    const stateLabel = String(session.state || '').toLowerCase() || 'connecting';
+    const isActive = session.sessionId === state.sessionId;
+    let label = terminalSessionPillLabel(session);
+    let title = terminalSessionPillTitle(session);
+    if (labelCounts.get(label) > 1) {
+      const idTail = '#' + String(session.sessionId).slice(-6);
+      label = label + ' ' + idTail;
+      title = title + '\nSession: ' + session.sessionId;
+    }
+    // The AT tag rides inside the pill's main button: it is part of the port,
+    // and a tag that swallowed the click would read as a dead spot in the pill.
+    const atTag = String(session.type || '').toLowerCase() === 'serial'
+      && stateLabel === 'connected' && isLikelyAtPort(session.port)
+      ? '<span class="badge-at-tag">AT</span>' : '';
+    // Two buttons, not one button inside another: the pill's body switches and
+    // the ✕ closes, and nested interactive elements are invalid ARIA. The outer
+    // span is the chip's paint (dot, state color, ring); it takes no clicks.
+    return `<span class="terminal-session-badge state-${escapeHtml(stateLabel)}${isActive ? ' is-active' : ''}" title="${escapeHtml(title)}">
+      <button class="terminal-session-pill-main" data-session-pill="${escapeHtml(session.sessionId)}" type="button" title="${escapeHtml(title)}" aria-pressed="${isActive ? 'true' : 'false'}">
+        <span class="terminal-session-badge-text">${escapeHtml(label)}</span>${atTag}
+      </button>
+      <button class="session-close-btn" data-close-session-pill="${escapeHtml(session.sessionId)}" type="button" title="Close ${escapeHtml(label)}"><svg class="icon"><use href="#i-x"/></svg></button>
+    </span>`;
+  }).join('');
+}
+
+// Last painted strip (kept in state, which exists before boot's synchronous
+// path; a module-level `let` here would still be in its TDZ when boot calls
+// updateFooterStatus). updateFooterStatus runs on far more than session
+// changes — every busy toggle, every repaint — so the guard keeps those from
+// rewriting the strip's DOM and dropping hover/focus mid-click. It is keyed on
+// the session list and the active id rather than the painted HTML: the ids ride
+// in data-* attributes, and a user whose port is named `"oops"` should not turn
+// the guard into a repaint every time.
+function renderTerminalSessionTabs() {
+  if (!els.terminalSessionTabs) { return; }
+  const sessions = deduplicateSessions(state.sessionsCache || []);
+  const signature = JSON.stringify(sessions.map((session) => [
+    session.sessionId, session.type || '', session.state || '', session.port || '',
+    session.baudrate || '', session.host || '',
+  ]).concat([['active', state.sessionId || '']]));
+  if (signature === state.terminalSessionPillsSignature) { return; }
+  state.terminalSessionPillsSignature = signature;
+  els.terminalSessionTabs.innerHTML = terminalSessionPillsInnerHtml(sessions);
+  // A newly active pill may sit past the strip's right edge (many open ports,
+  // a narrow header). The active session is what the main terminal is showing,
+  // so the strip scrolls to it — `nearest` leaves an already-visible pill put.
+  const activePill = typeof els.terminalSessionTabs.querySelector === 'function'
+    ? els.terminalSessionTabs.querySelector('.terminal-session-badge.is-active')
+    : null;
+  if (activePill && typeof activePill.scrollIntoView === 'function') {
+    activePill.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 }
 
-// The badge pill also holds the close-session button, so label writes must land
-// on the inner text span — writing to the pill itself would drop the button.
-function setTerminalSessionBadgeText(text) {
-  var target = els.terminalSessionBadgeText || els.terminalSessionBadge;
-  if (target) { target.textContent = text; }
+// One delegated handler for the whole strip: the pills are repainted wholesale
+// on every session change, so per-pill listeners would leak one set per paint.
+// The pill bodies and the ✕s are real <button>s, so Enter/Space already arrive
+// here as clicks; there is no keydown path to keep in step.
+function bindTerminalSessionTabs() {
+  if (!els.terminalSessionTabs) { return; }
+  els.terminalSessionTabs.addEventListener('click', (event) => {
+    const closeBtn = event.target.closest('[data-close-session-pill]');
+    if (closeBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeBtn.disabled = true;
+      void closeTerminalSessionPill(closeBtn.getAttribute('data-close-session-pill') || '');
+      return;
+    }
+    const pill = event.target.closest('[data-session-pill]');
+    if (!pill) { return; }
+    const sessionId = pill.getAttribute('data-session-pill') || '';
+    if (sessionId && sessionId !== state.sessionId) { selectSessionForView(sessionId); }
+  });
 }
 
-function updateTerminalSessionBadge() {
-  if (!els.terminalSessionBadge) { return; }
-  var badge = els.terminalSessionBadge;
-
-  if (!state.sessionId) {
-    setTerminalSessionBadgeText('No session');
-    badge.className = 'terminal-session-badge no-session';
-    badge.title = 'No active session';
-    return;
-  }
-
-  // Look up session info: prefer sessionsCache, fall back to terminalMap
-  var info = (state.sessionsCache || []).find(function(s) { return s.sessionId === state.sessionId; });
-  var portLabel = '';
-  var stateLabel = '';
-  var baud = '';
-
-  if (info) {
-    portLabel = info.port || '';
-    stateLabel = String(info.state || '').toLowerCase();
-    baud = info.baudrate || '';
-  }
-
-  // Fallback: terminalMap entry may have port even before sessionsCache is populated
-  if (!portLabel) {
-    var entry = terminalMap.get(state.sessionId);
-    if (entry && entry.port) {
-      portLabel = entry.port;
+// The pill's ✕: the server-side close the drawer's Remove uses (DELETE
+// /api/sessions/:id stops the process, drops it from recents and broadcasts a
+// disconnect). Powering the port off is *not* what this is for — Disconnect in
+// the session menu stays the keep-the-port-powerable path. If the closed pill
+// was the active session the terminal moves to the next live one rather than
+// stranding the main panel on a session that no longer exists.
+async function closeTerminalSessionPill(sessionId) {
+  if (!sessionId) { return; }
+  suppressReconnectFor(1500);
+  const wasActive = state.sessionId === sessionId;
+  if (wasActive) { cancelReconnect('session closed'); }
+  state.sessionsCache = (state.sessionsCache || []).filter((session) => session.sessionId !== sessionId);
+  renderTerminalSessionTabs();
+  try {
+    await requestJson(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+    appendTerminal(`[app] session closed: ${sessionId}`);
+  } catch (error) {
+    // The session may already be gone on the server; that is the outcome asked
+    // for, so it is not a failure. Anything else is.
+    if (!String(error.message).includes('not found')) {
+      appendTerminal(`[app] close session failed: ${error.message}`);
     }
   }
-  if (!stateLabel) {
-    // If we still have no state, check if the terminal slot has a writeln banner
-    stateLabel = 'connecting';
+  if (wasActive) {
+    state.sessionId = '';
+    resetAgentDriveAuthorization();
+    logMonitorStopForSession('session closed');
+    autoReplyStopForSession('session closed');
   }
-  if (!baud) {
-    baud = state.serialConfig.baudrate || '?';
-  }
-
-  // Still no port — show a shortened sessionId so it's not raw garbage
-  if (!portLabel) {
-    var shortId = state.sessionId.replace(/^sess_/, '').slice(0, 12);
-    setTerminalSessionBadgeText(shortId);
-    badge.className = 'terminal-session-badge state-connecting';
-    badge.title = 'Session: ' + state.sessionId;
-    return;
-  }
-
-  // Normal display path
-  var sessionType = String(info?.type || '').toLowerCase();
-  var shortPort = portLabel.replace(/^\/dev\//, '');
-  var isRemoteSession = sessionType === 'ssh' || sessionType === 'telnet';
-  var displayText = isRemoteSession ? shortPort : shortPort + ' @ ' + baud;
-  var cssClass = 'terminal-session-badge state-' + stateLabel;
-  var titleText = isRemoteSession
-    ? sessionType.toUpperCase() + ' ' + portLabel + ' - ' + stateLabel
-    : portLabel + ' @ ' + baud + ' - ' + stateLabel;
-
-  // AT port tag
-  if (!isRemoteSession && stateLabel === 'connected' && isLikelyAtPort(portLabel)) {
-    displayText = shortPort + ' @ ' + baud + ' AT';
-  }
-
-  // Add connecting/failed state suffix
-  if (stateLabel === 'connecting') {
-    displayText = isRemoteSession ? shortPort + ' connecting' : shortPort + ' @ ' + baud + ' connecting';
-  } else if (stateLabel === 'failed' || stateLabel === 'closed' || stateLabel === 'disconnected') {
-    displayText = shortPort + ' (' + stateLabel + ')';
-  }
-
-  setTerminalSessionBadgeText(displayText);
-  badge.className = cssClass;
-  badge.title = titleText;
+  // The slot goes whether or not the closed session was the visible one: a
+  // hidden terminal for a session the server no longer has would keep feeding
+  // the monitor and auto-reply engines from a dead stream.
+  destroySessionTerminal(sessionId);
+  await refreshSessionsImmediate();
+  // refreshSessionsImmediate fills the next connected session in as active;
+  // this call is what repaints the pill strip from that answer. It is also the
+  // one place every session change already passes through.
+  updateFooterStatus();
 }
 
 function setTerminal(value) {

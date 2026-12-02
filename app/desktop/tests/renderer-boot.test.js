@@ -156,7 +156,7 @@ const BOUND_CONTROLS = [
   'send-command', 'at-text-mode', 'at-hex-mode',
   'send-script', 'import-script-file',
   'send-file-select', 'send-file-send', 'send-file-cancel', 'send-file-protocol',
-  'header-clear-terminal', 'close-terminal-session',
+  'header-clear-terminal',
   'copy-terminal-log', 'export-terminal-log',
   'decode-toggle', 'toggle-console', 'open-command-palette', 'header-command-palette',
   // log monitor / tracker
@@ -179,7 +179,7 @@ const BOUND_CONTROLS = [
   'mcp-copy-btn', 'mcp-write-btn', 'open-data-dir-btn', 'open-exports-dir-btn',
   'highlight-add-rule', 'highlight-collapse-btn', 'editor-detect-btn', 'editor-test-btn',
   // sessions / ports
-  'refresh-ports',
+  'refresh-ports', 'terminal-session-tabs',
   // USB device tree. The list and the detail pane are delegation targets
   // rather than buttons, but they are the same failure mode: a re-render with
   // no listener on the container leaves a tree nobody can click.
