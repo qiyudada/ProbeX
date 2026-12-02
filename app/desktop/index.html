@@ -141,6 +141,9 @@
         <button class="rail-btn" data-rail-action="home" title="Home"><svg class="icon"><use href="#i-home"/></svg></button>
         <button class="rail-btn" data-rail-action="sessions" title="Sessions"><svg class="icon"><use href="#i-list"/></svg></button>
         <button class="rail-btn is-active" data-rail-action="terminal" title="Terminal"><svg class="icon"><use href="#i-terminal"/></svg></button>
+        <!-- Agent CLI: a real terminal running Claude Code / Codex against the
+             session, instead of a chat UI that parses the CLI's stream. -->
+        <button class="rail-btn" data-rail-action="agent-terminal" title="Agent CLI"><svg class="icon"><use href="#i-zap"/></svg></button>
         <button class="rail-btn" data-rail-action="explorer" title="Explorer"><svg class="icon"><use href="#i-folder"/></svg></button>
         <button class="rail-btn" data-rail-action="analysis" title="Analysis panel"><svg class="icon"><use href="#i-activity"/></svg></button>
         <button class="rail-btn" data-rail-action="editor" title="Editor"><svg class="icon"><use href="#i-pencil"/></svg></button>
@@ -423,6 +426,12 @@
               <span class="header-mode-name">USB Tree</span>
               <span class="info-copy info-copy-sm" id="usb-tree-head-status">Not loaded</span>
             </div>
+
+            <!-- Agent CLI: the mode name, and which terminal is on screen. -->
+            <div class="header-context-group" data-context="agent-terminal">
+              <span class="header-mode-name">Agent CLI</span>
+              <span class="info-copy info-copy-sm" id="agent-term-head-status">Not running</span>
+            </div>
           </div>
 
           <div class="header-toolbar" id="header-toolbar">
@@ -485,6 +494,15 @@
                   <span class="home-card-title">probeX Assistant</span>
                   <span class="home-card-sub"><span class="home-status-dot" id="home-assistant-dot"></span><span id="home-assistant-status">Checking…</span></span>
                 </button>
+                <!-- The embedded agent CLI is the other half of "AI in the
+                     app": the panel above answers, this one runs the agent's
+                     own terminal. Kept a separate card so the difference is
+                     legible before either is opened. -->
+                <button type="button" class="home-card" id="home-agent-term-card" title="Open the Agent CLI terminal">
+                  <span class="home-card-icon"><svg class="icon"><use href="#i-console"/></svg></span>
+                  <span class="home-card-title">Agent CLI</span>
+                  <span class="home-card-sub">Claude Code / Codex in a terminal</span>
+                </button>
                 <button type="button" class="home-card" id="home-ports-card" title="Rescan serial ports">
                   <span class="home-card-icon"><svg class="icon"><use href="#i-usb"/></svg></span>
                   <span class="home-card-title">Serial ports</span>
@@ -513,6 +531,11 @@
                       <svg class="icon"><use href="#i-activity"/></svg>
                       <span class="home-nav-label">Analysis</span>
                       <span class="home-nav-tag">log scan dock</span>
+                    </button>
+                    <button type="button" class="home-nav-row" data-home-nav="agent-terminal">
+                      <svg class="icon"><use href="#i-zap"/></svg>
+                      <span class="home-nav-label">Agent CLI</span>
+                      <span class="home-nav-tag">embedded terminal</span>
                     </button>
                     <button type="button" class="home-nav-row" data-home-nav="iperf">
                       <svg class="icon"><use href="#i-radio"/></svg>
@@ -660,6 +683,34 @@
                 </div>
                 <div id="send-file-status" class="send-file-status"></div>
               </details>
+            </div>
+          </section>
+
+          <!-- Agent CLI: a real CLI in a real PTY, mirrored byte for byte into
+               an xterm. The point is that there is no event contract to drift:
+               whatever the CLI draws is what the panel shows, so a Claude Code
+               or Codex update cannot break this page. -->
+          <section class="panel" data-panel="agent-terminal">
+            <div class="agent-term-stage">
+              <div class="agent-term-head">
+                <span class="agent-term-title">Agent CLI</span>
+                <span id="agent-term-status" class="info-copy info-copy-sm">No agent terminal</span>
+                <span class="agent-term-actions">
+                  <select id="agent-term-tool" class="ai-tool-select" title="CLI to run">
+                    <option value="claude">Claude Code</option>
+                    <option value="codex">Codex</option>
+                  </select>
+                  <button id="agent-term-start" class="icon-btn has-label" title="Start a new agent terminal for the active serial session">Start</button>
+                  <button id="agent-term-stop" class="icon-btn has-label" title="Stop and close the agent terminal" disabled>Stop</button>
+                  <button id="agent-term-refresh" class="icon-btn" title="Repaint from the server's replay buffer"><svg class="icon"><use href="#i-refresh"/></svg></button>
+                </span>
+              </div>
+              <div class="agent-term-list hidden" id="agent-term-list" role="tablist" aria-label="Agent terminals"></div>
+              <div id="agent-term-empty" class="agent-term-empty">
+                <div class="agent-term-empty-title">No agent terminal running</div>
+                <div class="agent-term-empty-copy">Connect a serial session, choose a CLI, and press Start. The CLI runs in a real terminal here and reaches the device through the same MCP tools the headless agent uses — so the terminal you see is exactly what the agent sees.</div>
+              </div>
+              <div id="agent-term-host" class="agent-term-host hidden"></div>
             </div>
           </section>
 

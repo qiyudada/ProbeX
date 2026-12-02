@@ -32,6 +32,23 @@ const MCP_ATTACHMENT_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 const MCP_ATTACHMENT_TAIL_DEFAULT_BYTES = 16 * 1024;
 const MCP_ATTACHMENT_TAIL_MAX_BYTES = 1024 * 1024;
 const MCP_ATTACHMENT_TAIL_MAX_LINES = 5000;
+// Embedded agent terminals: an interactive CLI (Claude Code, Codex) running in
+// a real PTY whose screen the assistant panel shows. The alternative -- parsing
+// a headless CLI's stream-json and re-drawing it as our own chat -- made every
+// upstream flag or event-shape change a UI bug. A PTY has no such contract to
+// drift: whatever the CLI draws is what the human sees.
+const AGENT_TERMINAL_DEFAULT_COLS = 120;
+const AGENT_TERMINAL_DEFAULT_ROWS = 32;
+const AGENT_TERMINAL_MIN_COLS = 20;
+const AGENT_TERMINAL_MAX_COLS = 500;
+const AGENT_TERMINAL_MIN_ROWS = 5;
+const AGENT_TERMINAL_MAX_ROWS = 300;
+const AGENT_TERMINAL_MAX_TOTAL = 8;
+const AGENT_TERMINAL_TOOLS = ['claude', 'codex'];
+// Per-execution output cap kept by the server for replay after a renderer
+// reload. A terminal's own scrollback is the long record; this is only what
+// the panel needs to repaint a screen it missed while it was not listening.
+const AGENT_TERMINAL_REPLAY_MAX_BYTES = 256 * 1024;
 const DEFAULT_SCRIPT_DELAY_MS = 200;
 const MAX_RECENT_SESSIONS = 20;
 const PORT_TREE_CACHE_TTL_MS = 30_000;
@@ -228,6 +245,10 @@ function createAppServer(options = {}) {
   // rather than module-level so one server's pending prompt can never be
   // answered by another's UI.
   const agentApprovals = new Map();
+  // Embedded agent terminals, keyed by terminalId: a CLI in a real PTY whose
+  // bytes are mirrored to the assistant panel. Instance-scoped for the same
+  // reason the agents map is -- stop() has to reap them with the server.
+  const agentTerminals = new Map();
   // External agent attachments, keyed by attachId. Each holds a scoped token
   // for exactly one session; the token is never the master API token.
   const agentAttachments = new Map();
@@ -263,6 +284,7 @@ function createAppServer(options = {}) {
         agents,
         agentApprovals,
         agentAttachments,
+        agentTerminals,
         // Read at request time, not at boot: `activePort` may have moved to a
         // fallback port after the preferred one was taken.
         endpoint: `http://127.0.0.1:${activePort}`,
@@ -318,6 +340,12 @@ function createAppServer(options = {}) {
         stopAgent(agent);
       }
       agents.clear();
+      // Embedded terminals carry the same kind of credential the headless
+      // agent does, and their PTY must not outlive the API it reports to.
+      for (const entry of agentTerminals.values()) {
+        stopAgentTerminal(entry);
+      }
+      agentTerminals.clear();
       for (const entry of agentApprovals.values()) {
         clearTimeout(entry.timer);
         entry.deny('server_stopped');
@@ -540,8 +568,34 @@ function detachSessionAttachments({ attachments, sockets, approvals, sessionId, 
   }
 }
 
+// An embedded terminal exists to drive one session. When that session goes
+// away the CLI holds a credential aimed at a port that no longer exists, and a
+// panel that keeps accepting keystrokes into it would look like a live agent
+// doing nothing. Kill it with the session.
+function stopSessionAgentTerminals({ terminals, sockets, sessionId, reason = 'session_closed' }) {
+  if (!terminals) {
+    return;
+  }
+  for (const entry of Array.from(terminals.values())) {
+    if (entry.sessionId !== sessionId) {
+      continue;
+    }
+    stopAgentTerminal(entry);
+    terminals.delete(entry.terminalId);
+    if (sockets) {
+      broadcast(sockets, {
+        type: 'agent.terminal.exit',
+        terminalId: entry.terminalId,
+        sessionId,
+        exitCode: entry.exitCode,
+        reason,
+      });
+    }
+  }
+}
+
 async function routeRequest(state) {
-  const { req, res, repoRoot, userDataPath, resourcesPath, sessions, contexts, sockets, portTreeCache, usbTreeCache, apiToken, agents, agentApprovals, agentAttachments, endpoint } = state;
+  const { req, res, repoRoot, userDataPath, resourcesPath, sessions, contexts, sockets, portTreeCache, usbTreeCache, apiToken, agents, agentApprovals, agentAttachments, agentTerminals, endpoint } = state;
   const openPath = state.openPath || openPathWithOs;
   const url = new URL(req.url || '/', 'http://127.0.0.1');
   const method = req.method || 'GET';
@@ -1003,6 +1057,7 @@ async function routeRequest(state) {
       sessionId,
       reason: 'session_deleted',
     });
+    stopSessionAgentTerminals({ terminals: agentTerminals, sockets, sessionId, reason: 'session_deleted' });
     // Also remove from recent sessions so it doesn't reappear in the recent list
     removeRecentSession(userDataPath, {
       type: session.type,
@@ -1119,6 +1174,7 @@ async function routeRequest(state) {
       sockets,
       agents,
       agentAttachments,
+      agentTerminals,
       approvals: agentApprovals,
       endpoint,
       token: apiToken,
@@ -1131,6 +1187,97 @@ async function routeRequest(state) {
       wallMs: agent.wallMs,
       maxToolCalls: agent.maxToolCalls,
     });
+    return;
+  }
+
+  // ── Embedded agent terminals ─────────────────────────────────────────
+  // One page of the assistant panel, one CLI in a PTY. The human types into it
+  // directly; these routes just carry those keystrokes and the screen back.
+  if (method === 'GET' && url.pathname === '/api/agent-terminals') {
+    for (const entry of Array.from(agentTerminals.values())) {
+      if (entry.state === 'exited' && Date.now() - Date.parse(entry.endedAt || 0) > 30 * 60 * 1000) {
+        agentTerminals.delete(entry.terminalId);
+      }
+    }
+    sendJson(res, 200, { terminals: Array.from(agentTerminals.values()).map(publicAgentTerminal) });
+    return;
+  }
+
+  if (method === 'POST' && url.pathname === '/api/agent-terminals') {
+    const body = await readJsonBody(req);
+    const entry = startAgentTerminal({
+      repoRoot,
+      resourcesPath,
+      userDataPath,
+      sessions,
+      sockets,
+      agents,
+      agentAttachments,
+      agentTerminals,
+      approvals: agentApprovals,
+      endpoint,
+      token: apiToken,
+      body,
+    });
+    sendJson(res, 201, {
+      ok: true,
+      terminal: publicAgentTerminal(entry),
+      // The screen a fresh renderer needs before the next output arrives. Not
+      // a credential: `argv` is null for a live entry so no token is in it.
+      replay: entry.replay,
+    });
+    return;
+  }
+
+  const agentTerminalMatch = url.pathname.match(/^\/api\/agent-terminals\/([^/]+)$/);
+  if (method === 'GET' && agentTerminalMatch) {
+    const entry = agentTerminals.get(agentTerminalMatch[1]);
+    if (!entry) {
+      throw new HttpError(404, 'AGENT_TERMINAL_NOT_FOUND', 'Unknown embedded agent terminal');
+    }
+    sendJson(res, 200, { terminal: publicAgentTerminal(entry), replay: entry.replay });
+    return;
+  }
+
+  if (method === 'DELETE' && agentTerminalMatch) {
+    const entry = agentTerminals.get(agentTerminalMatch[1]);
+    if (!entry) {
+      throw new HttpError(404, 'AGENT_TERMINAL_NOT_FOUND', 'Unknown embedded agent terminal');
+    }
+    stopAgentTerminal(entry);
+    agentTerminals.delete(entry.terminalId);
+    broadcast(sockets, {
+      type: 'agent.terminal.exit',
+      terminalId: entry.terminalId,
+      sessionId: entry.sessionId,
+      exitCode: entry.exitCode,
+      stoppedByUser: true,
+    });
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  const agentTerminalInputMatch = url.pathname.match(/^\/api\/agent-terminals\/([^/]+)\/input$/);
+  if (method === 'POST' && agentTerminalInputMatch) {
+    const entry = agentTerminals.get(agentTerminalInputMatch[1]);
+    if (!entry) {
+      throw new HttpError(404, 'AGENT_TERMINAL_NOT_FOUND', 'Unknown embedded agent terminal');
+    }
+    const body = await readJsonBody(req);
+    writeAgentTerminal(entry, body.text);
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  const agentTerminalResizeMatch = url.pathname.match(/^\/api\/agent-terminals\/([^/]+)\/resize$/);
+  if (method === 'POST' && agentTerminalResizeMatch) {
+    const entry = agentTerminals.get(agentTerminalResizeMatch[1]);
+    if (!entry) {
+      throw new HttpError(404, 'AGENT_TERMINAL_NOT_FOUND', 'Unknown embedded agent terminal');
+    }
+    const body = await readJsonBody(req);
+    resizeAgentTerminal(entry, body.cols, body.rows);
+    sendJson(res, 200, { ok: true, cols: entry.cols, rows: entry.rows });
     return;
   }
 
@@ -1340,6 +1487,7 @@ async function routeRequest(state) {
       approvals: agentApprovals,
       sessionId: session.sessionId,
     });
+    stopSessionAgentTerminals({ terminals: agentTerminals, sockets, sessionId: session.sessionId, reason: 'session_closed' });
     broadcast(sockets, { type: 'session.state', sessionId: session.sessionId, state: 'disconnected' });
     sendJson(res, 200, { ok: true });
     return;
@@ -1662,6 +1810,7 @@ async function routeRequest(state) {
       approvals: agentApprovals,
       sessionId: session.sessionId,
     });
+    stopSessionAgentTerminals({ terminals: agentTerminals, sockets, sessionId: session.sessionId, reason: 'session_closed' });
     broadcast(sockets, { type: 'session.state', sessionId: session.sessionId, state: 'disconnected' });
     sendJson(res, 200, { ok: true });
     return;
@@ -1702,6 +1851,7 @@ async function routeRequest(state) {
       approvals: agentApprovals,
       sessionId: session.sessionId,
     });
+    stopSessionAgentTerminals({ terminals: agentTerminals, sockets, sessionId: session.sessionId, reason: 'session_closed' });
     broadcast(sockets, { type: 'session.state', sessionId: session.sessionId, state: 'disconnected' });
     sendJson(res, 200, { ok: true });
     return;
@@ -3897,7 +4047,268 @@ function buildAgentPrompt({ question, session, maxTurns, wallMs }) {
   return lines.join('\n');
 }
 
+// ── Embedded agent terminals ─────────────────────────────────────────────
+//
+// The assistant's "embedded terminal" mode runs the selected CLI in a real PTY
+// and ships its bytes to an xterm in the panel, so the human drives the agent
+// exactly as they would in a shell. No event contract, no re-drawing: a new CLI
+// flag or a changed stream event cannot break the UI because the UI never parses
+// the stream. The MCP wiring is the same routed config the headless run uses,
+// so the agent reaches the serial session through the same audited tools.
+
+// One spawned CLI. `replay` is the tail of what the PTY produced, kept so a
+// renderer that reloads mid-conversation can repaint the screen it missed.
+// The live map is instance-scoped (see createAppServer); nothing here is
+// module-level.
+
+function newAgentTerminalId() {
+  return `aterm_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function clampAgentTerminalSize(value, min, max, fallback) {
+  const number = Math.floor(Number(value));
+  if (!Number.isFinite(number)) {
+    return fallback;
+  }
+  return Math.max(min, Math.min(max, number));
+}
+
+function publicAgentTerminal(entry) {
+  return {
+    terminalId: entry.terminalId,
+    sessionId: entry.sessionId,
+    tool: entry.tool,
+    state: entry.state,
+    cols: entry.cols,
+    rows: entry.rows,
+    startedAt: entry.startedAt,
+    endedAt: entry.endedAt,
+    exitCode: entry.exitCode,
+    argv: entry.child ? null : entry.argv,
+  };
+}
+
+// The exact process an embedded terminal runs. Exported through the API so the
+// UI can state what is about to start rather than describing it from memory.
+function agentTerminalArgv({ tool, mcpConfigPath, cwd }) {
+  if (tool === 'claude') {
+    return {
+      command: process.env.PROBEX_AGENT_CLI_PATH || 'claude',
+      args: [
+        '--mcp-config', mcpConfigPath,
+        // Everything the headless path relies on, restated for the interactive
+        // one: only our MCP server, only its tools, and no way to reach the
+        // device except through the audited app API.
+        '--strict-mcp-config',
+        '--allowedTools', 'mcp__probex__*',
+        '--append-system-prompt', buildAgentTerminalSystemPrompt(),
+      ],
+      cwd,
+      env: { ...process.env, ...readClaudeSettingsEnv() },
+    };
+  }
+  if (tool === 'codex') {
+    // Codex takes MCP servers as config overrides rather than a config file
+    // path. `env_vars` names what the server may read from Codex's environment;
+    // the values are placed there below, never in argv where `ps` would show
+    // the token.
+    const server = agentTerminalMcpServer(mcpConfigPath);
+    const envNames = Object.keys(server.env || {});
+    return {
+      command: process.env.PROBEX_CODEX_CLI_PATH || 'codex',
+      args: [
+        '-c', `mcp_servers.probex.command=${JSON.stringify(server.command)}`,
+        '-c', `mcp_servers.probex.args=${JSON.stringify(server.args || [])}`,
+        '-c', `mcp_servers.probex.env_vars=${JSON.stringify(envNames)}`,
+        buildAgentTerminalSystemPrompt(),
+      ],
+      cwd,
+      env: { ...process.env, ...(server.env || {}) },
+    };
+  }
+  throw new HttpError(400, 'AGENT_TERMINAL_UNSUPPORTED_TOOL', `Embedded terminals support ${AGENT_TERMINAL_TOOLS.join(' and ')} (got "${tool}")`);
+}
+
+function agentTerminalMcpServer(mcpConfigPath) {
+  let config = {};
+  try {
+    config = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8'));
+  } catch (error) {
+    throw new HttpError(500, 'AGENT_TERMINAL_CONFIG_UNREADABLE', `Could not read the MCP config this terminal would use: ${error.message}`);
+  }
+  const server = config && config.mcpServers ? config.mcpServers.probex : null;
+  if (!server || !server.command) {
+    throw new HttpError(500, 'AGENT_TERMINAL_CONFIG_UNREADABLE', 'The MCP config this terminal would use carries no probex server.');
+  }
+  return server;
+}
+
+function buildAgentTerminalSystemPrompt() {
+  return [
+    '你是 probeX 的模块调试助手，在一个嵌入 probeX 的终端里工作。',
+    '一个串口会话已经由 probeX 打开并持有，你通过 MCP 工具（serial_send / serial_capture / log_grep / skill_search 等）操作它。',
+    '不要自己打开串口，也不要用 serial_list_ports 去找端口。',
+    '人正在实时看着你发出的每条命令；需要重启、刷写这类破坏性命令时会弹出人工确认，被拒绝就换一条安全路径。',
+  ].join('\n');
+}
+
+function startAgentTerminal({ repoRoot, resourcesPath, userDataPath, sessions, sockets, agents, agentAttachments, agentTerminals, approvals, endpoint, token, body }) {
+  const sessionId = String(body.sessionId || '');
+  // Looked up here rather than through getSessionOrThrow: that one throws a
+  // plain Error, which the route layer reports as a server fault, and "you
+  // named a session that is not here" is the caller's to fix (404), not ours.
+  const session = sessions.get(sessionId);
+  if (!session) {
+    throw new HttpError(404, 'SESSION_NOT_FOUND', `Session not found: ${sessionId}`);
+  }
+  if (session.type !== 'serial') {
+    throw new HttpError(400, 'AGENT_TERMINAL_UNSUPPORTED_SESSION', `Embedded agent terminals drive serial sessions only (session is "${session.type}")`);
+  }
+  if (session.state !== 'connected') {
+    throw new HttpError(409, 'SESSION_NOT_CONNECTED', `Session ${sessionId} is not connected (state: ${session.state})`);
+  }
+  const tool = String(body.tool || 'claude').trim().toLowerCase();
+  if (!AGENT_TERMINAL_TOOLS.includes(tool)) {
+    throw new HttpError(400, 'AGENT_TERMINAL_UNSUPPORTED_TOOL', `Embedded terminals support ${AGENT_TERMINAL_TOOLS.join(' and ')} (got "${tool}")`);
+  }
+  if (agentTerminals.size >= AGENT_TERMINAL_MAX_TOTAL) {
+    throw new HttpError(409, 'AGENT_TERMINAL_LIMIT', `At most ${AGENT_TERMINAL_MAX_TOTAL} embedded agent terminals may run at once; close one first`);
+  }
+  for (const other of agents.values()) {
+    if (other.sessionId === sessionId) {
+      throw new HttpError(409, 'SESSION_BUSY', `A headless agent task (${other.agentId}) already holds this session; stop it first`);
+    }
+  }
+  for (const other of agentTerminals.values()) {
+    // One writer per UART, the same rule the headless path enforces. Two CLI
+    // agents on one port would both read every reply and both half-own the
+    // conversation; the human could not tell whose command produced a line.
+    if (other.sessionId === sessionId && other.state === 'running') {
+      throw new HttpError(409, 'SESSION_BUSY', `Embedded terminal ${other.terminalId} already drives this session; stop it first`);
+    }
+  }
+  for (const attachment of agentAttachments.values()) {
+    if (attachment.sessionId === sessionId && attachment.mode === 'write') {
+      throw new HttpError(409, 'SESSION_BUSY', `External attachment ${attachment.attachId} has write access to this session; detach it first`);
+    }
+  }
+
+  if (!nodePty || typeof nodePty.spawn !== 'function') {
+    throw new HttpError(503, 'AGENT_TERMINAL_NO_PTY', 'node-pty is unavailable, so an embedded terminal cannot be allocated. The headless agent mode still works.');
+  }
+
+  const cols = clampAgentTerminalSize(body.cols, AGENT_TERMINAL_MIN_COLS, AGENT_TERMINAL_MAX_COLS, AGENT_TERMINAL_DEFAULT_COLS);
+  const rows = clampAgentTerminalSize(body.rows, AGENT_TERMINAL_MIN_ROWS, AGENT_TERMINAL_MAX_ROWS, AGENT_TERMINAL_DEFAULT_ROWS);
+  const terminalId = newAgentTerminalId();
+  const configPath = writeAgentMcpConfig({ repoRoot, resourcesPath, userDataPath, agentId: terminalId, session, endpoint, token });
+  const argv = agentTerminalArgv({ tool, mcpConfigPath: configPath, cwd: repoRoot });
+
+  let child;
+  try {
+    child = nodePty.spawn(argv.command, argv.args, {
+      name: 'xterm-256color',
+      cols,
+      rows,
+      cwd: argv.cwd,
+      env: { ...argv.env, TERM: 'xterm-256color', NO_COLOR: '' },
+    });
+  } catch (error) {
+    fs.promises.unlink(configPath).catch(() => {});
+    throw new HttpError(500, 'AGENT_TERMINAL_SPAWN_FAILED', `Could not start ${tool}: ${error.message}. Check that \`${tool} --version\` works in a terminal.`);
+  }
+
+  const entry = {
+    terminalId,
+    sessionId,
+    tool,
+    state: 'running',
+    cols,
+    rows,
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    exitCode: null,
+    child,
+    configPath,
+    argv: { command: argv.command, args: argv.args },
+    replay: '',
+  };
+  agentTerminals.set(terminalId, entry);
+
+  child.onData((chunk) => {
+    entry.replay = appendBoundedReplay(entry.replay, chunk, AGENT_TERMINAL_REPLAY_MAX_BYTES);
+    broadcast(sockets, {
+      type: 'agent.terminal.data',
+      terminalId,
+      sessionId,
+      data: Buffer.from(chunk, 'utf8').toString('base64'),
+    });
+  });
+
+  child.onExit(({ exitCode }) => {
+    entry.state = 'exited';
+    entry.exitCode = typeof exitCode === 'number' ? exitCode : null;
+    entry.endedAt = new Date().toISOString();
+    // The CLI is gone; its scoped credential must not outlive it. The main
+    // task's config is unlinked with the entry below.
+    fs.promises.unlink(configPath).catch(() => {});
+    broadcast(sockets, {
+      type: 'agent.terminal.exit',
+      terminalId,
+      sessionId,
+      exitCode: entry.exitCode,
+    });
+  });
+
+  broadcast(sockets, {
+    type: 'agent.terminal.started',
+    terminalId,
+    sessionId,
+    tool,
+    cols,
+    rows,
+  });
+
+  return entry;
+}
+
+function appendBoundedReplay(current, chunk, limit) {
+  const next = `${current || ''}${chunk || ''}`;
+  return next.length > limit ? next.slice(next.length - limit) : next;
+}
+
+function writeAgentTerminal(entry, text) {
+  if (!entry || !entry.child || entry.state !== 'running') {
+    throw new HttpError(409, 'AGENT_TERMINAL_NOT_RUNNING', 'This embedded terminal is no longer running');
+  }
+  entry.child.write(String(text || ''));
+}
+
+function resizeAgentTerminal(entry, cols, rows) {
+  const nextCols = clampAgentTerminalSize(cols, AGENT_TERMINAL_MIN_COLS, AGENT_TERMINAL_MAX_COLS, entry.cols);
+  const nextRows = clampAgentTerminalSize(rows, AGENT_TERMINAL_MIN_ROWS, AGENT_TERMINAL_MAX_ROWS, entry.rows);
+  entry.cols = nextCols;
+  entry.rows = nextRows;
+  try {
+    entry.child.resize(nextCols, nextRows);
+  } catch {
+    // A resize racing the exit is not a finding: the next frame repaints.
+  }
+}
+
+function stopAgentTerminal(entry) {
+  if (!entry) {
+    return;
+  }
+  // The CLI may leave children of its own (an MCP server, a shell tool); a PTY
+  // kill takes its whole session down with it.
+  try { entry.child.kill(); } catch { /* already gone */ }
+  fs.promises.unlink(entry.configPath).catch(() => {});
+  entry.state = 'killed';
+  entry.endedAt = entry.endedAt || new Date().toISOString();
+}
+
 // `--output-format stream-json` is newline-delimited, but stdout chunks do not
+
 // respect line boundaries, so a partial tail is carried between reads.
 function consumeAgentStream(agent, chunk, onEvent) {
   agent._streamBuffer = (agent._streamBuffer || '') + chunk.toString('utf8');
@@ -4180,9 +4591,14 @@ function readClaudeSettingsEnv() {
   return merged;
 }
 
-function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, sockets, agents, agentAttachments, approvals, endpoint, token, body }) {
+function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, sockets, agents, agentAttachments, agentTerminals, approvals, endpoint, token, body }) {
   const sessionId = String(body.sessionId || '');
-  const session = getSessionOrThrow(sessions, sessionId);
+  // Same 404 reasoning as startAgentTerminal: a named session that is not here
+  // is the caller's mistake, and a 500 would send them looking for a bug.
+  const session = sessions.get(sessionId);
+  if (!session) {
+    throw new HttpError(404, 'SESSION_NOT_FOUND', `Session not found: ${sessionId}`);
+  }
 
   if (session.type !== 'serial') {
     throw new HttpError(400, 'AGENT_UNSUPPORTED_SESSION', `Agent mode currently drives serial sessions only (session is "${session.type}")`);
@@ -4193,6 +4609,12 @@ function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, socke
   for (const other of agents.values()) {
     if (other.sessionId === sessionId) {
       throw new HttpError(409, 'SESSION_BUSY', `Another agent task (${other.agentId}) already holds this session`);
+    }
+  }
+  for (const other of agentTerminals ? agentTerminals.values() : []) {
+    // The reverse of the check in startAgentTerminal: one writer per UART.
+    if (other.sessionId === sessionId && other.state === 'running') {
+      throw new HttpError(409, 'SESSION_BUSY', `Embedded terminal ${other.terminalId} already drives this session; stop it first`);
     }
   }
   for (const attachment of agentAttachments.values()) {

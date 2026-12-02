@@ -513,6 +513,34 @@ On Windows and macOS the terminal keeps the bare `Ctrl` / `Cmd` form — the `Sh
 
 The menus follow the same rule: Quit is `Ctrl+Shift+Q`, Close is `Ctrl+Shift+W`, and Electron's default bindings for those keys are replaced at startup. See `app-menu.js` for why — including the one accelerator that appears in no template.
 
+## Agent CLI (embedded terminal)
+
+The rail's **Agent CLI** mode (also a card on Home) runs a real `claude` or
+`codex` process in a PTY and shows its bytes in an xterm. This is deliberately
+not a chat window: probeX parses nothing, so whichever the CLI draws — spinners,
+diffs, permission prompts, slash commands — is exactly what you see. A CLI
+update cannot break the page the way a stream-format parser would.
+
+- **Start** launches the CLI for the active serial session, with the same routed
+  MCP config the headless agent uses: the CLI reaches the device only through
+  `serial_send` / `serial_capture` / `log_grep` / `skill_search`, and dangerous
+  commands still raise probeX's approval card.
+- Typing goes straight to the CLI. The panel resizes the PTY as you resize the
+  window, so full-screen TUIs reflow correctly.
+- **Stop** kills the process and revokes its MCP token. Closing or removing the
+  session it drives does the same; nothing survives the session.
+- Several terminals can run at once (up to 8); the tab strip appears from the
+  second one. Each is keyed by `terminalId` and listed by `GET
+  /api/agent-terminals`, so a renderer reload reattaches to a conversation that
+  is still running.
+- The typed text is not mirrored into the probeX log; the CLI's own transcript
+  is the record. Agents still appear in the terminal as `[ai]` lines for every
+  `serial_send` they make, because those go through the app API.
+
+The headless **probeX Assistant** panel (right-hand pane) remains for one-shot
+questions and for the `AI 操作` drive mode. The two paths are independent; a
+session is held by at most one of them at a time.
+
 ## Local AI Models
 
 The desktop Assistant can use models served by [Ollama](https://ollama.com/). Install and start Ollama separately, then open **Settings → AI & MCP → Local Models · Ollama** to check the local endpoint, download a model (for example, `qwen2.5:7b`), and choose the model used by the Assistant. Model weights are stored and managed by Ollama, not inside the probeX installer.

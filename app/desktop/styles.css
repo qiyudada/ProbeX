@@ -2811,7 +2811,8 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 .workspace[data-active-tab="sms-pdu"] .header-context-group[data-context="sms-pdu"],
 .workspace[data-active-tab="file-xfer"] .header-context-group[data-context="file-xfer"],
 .workspace[data-active-tab="editor"] .header-context-group[data-context="editor"],
-.workspace[data-active-tab="usb-tree"] .header-context-group[data-context="usb-tree"] {
+.workspace[data-active-tab="usb-tree"] .header-context-group[data-context="usb-tree"],
+.workspace[data-active-tab="agent-terminal"] .header-context-group[data-context="agent-terminal"] {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -8733,4 +8734,150 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 .home-link-btn:hover {
   color: var(--accent);
+}
+
+/* ── Agent CLI mode ───────────────────────────────────────────────────────
+   A real CLI in a real PTY, mirrored into an xterm. The page is deliberately
+   thin: header, optional tab strip for several terminals, and the screen. The
+   screen owns the rest of the box, because the CLI is the interface. */
+
+.panel[data-panel="agent-terminal"].is-active {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.agent-term-stage {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: #080c0f;
+  overflow: hidden;
+}
+
+.agent-term-head {
+  flex-shrink: 0;
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-soft);
+  background: rgba(17, 22, 28, 0.74);
+}
+
+.agent-term-title {
+  color: var(--text-primary);
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.agent-term-head .info-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-term-actions {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-term-list {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-soft);
+  background: rgba(13, 18, 23, 0.7);
+  overflow-x: auto;
+}
+
+.agent-term-list.hidden { display: none; }
+
+.agent-term-tab {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.agent-term-tab.is-active {
+  border-color: rgba(var(--accent-rgb), 0.5);
+  background: rgba(var(--accent-rgb), 0.12);
+  color: var(--theme-accent-text, #b9f3e8);
+}
+
+.agent-term-tab.is-exited {
+  border-style: dashed;
+  opacity: 0.7;
+}
+
+.agent-term-empty {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-content: center;
+  gap: 6px;
+  padding: 24px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.agent-term-empty.hidden { display: none; }
+
+.agent-term-empty-title {
+  color: #a8b8cc;
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.agent-term-empty-copy {
+  max-width: 560px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.agent-term-host {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  padding: 6px 7px 7px 8px;
+  overflow: hidden;
+}
+
+.agent-term-host.hidden { display: none; }
+
+.agent-term-host .xterm-slot {
+  width: 100%;
+  height: 100%;
+}
+
+/* The base rules pad `.xterm-host .xterm`, but this host is not an
+   .xterm-host: the inset comes from this box's own padding, so counting it
+   twice would clip the last row exactly like the note beside .xterm-host says. */
+.agent-term-host .xterm {
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 0;
+  overflow: hidden;
 }

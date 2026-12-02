@@ -224,7 +224,12 @@ function terminalShortcutLabel(key) {
  */
 function terminalHasFocus(event) {
   const target = event?.target;
-  return target instanceof Node && Boolean(els.xtermHost?.contains(target));
+  if (!(target instanceof Node)) { return false; }
+  // The agent CLI's screen is a terminal in its own right (its own key hook
+  // claims the same combos), so shortcuts must treat it as "inside a terminal"
+  // or the Linux Shift rule would disagree with the hook that dropped the key.
+  if (els.agentTermHost?.contains?.(target)) { return true; }
+  return Boolean(els.xtermHost?.contains(target));
 }
 
 /**
@@ -830,6 +835,16 @@ const state = {
     height: DEFAULT_ANALYSIS_DOCK_HEIGHT,
   },
   aiPanelCollapsed: true,
+  // Agent CLI mode (embedded agent terminal). A Map of terminalId -> entry as
+  // last reported by the server; `agentTermTerminalId` is the one on screen.
+  // Empty until the first refresh: the server owns the list, because a
+  // renderer reload must not orphan a CLI the human started.
+  agentTerminals: null,
+  agentTermTerminalId: '',
+  agentTermXterm: null,
+  agentTermFit: null,
+  agentTermResizeTimer: 0,
+  agentTermStarting: false,
   // AI drive mode. `aiAuthorized` is the switch the user flips; `agent` is the
   // task currently holding the port. Both are per-session and in memory only:
   // the grant dies with the session and with the app, so it can never be a
@@ -1079,6 +1094,16 @@ const els = {
   aiDriveToggle: document.getElementById('ai-drive-toggle'),
   aiAgentBanner: document.getElementById('ai-agent-banner'),
   aiAgentStop: document.getElementById('ai-agent-stop'),
+  // Agent CLI mode: the embedded terminal's own controls.
+  agentTermTool: document.getElementById('agent-term-tool'),
+  agentTermStart: document.getElementById('agent-term-start'),
+  agentTermStop: document.getElementById('agent-term-stop'),
+  agentTermRefresh: document.getElementById('agent-term-refresh'),
+  agentTermList: document.getElementById('agent-term-list'),
+  agentTermEmpty: document.getElementById('agent-term-empty'),
+  agentTermHost: document.getElementById('agent-term-host'),
+  agentTermStatus: document.getElementById('agent-term-status'),
+  agentTermHeadStatus: document.getElementById('agent-term-head-status'),
   mcpAttachOpen: document.getElementById('mcp-attach-open'),
   mcpAttachModal: document.getElementById('mcp-attach-modal'),
   mcpAttachClose: document.getElementById('mcp-attach-close'),
@@ -1241,6 +1266,7 @@ const els = {
   homeRecentNote: document.getElementById('home-recent-note'),
   homeNewSessionBtn: document.getElementById('home-new-session'),
   homeAssistantCard: document.getElementById('home-assistant-card'),
+  homeAgentTermCard: document.getElementById('home-agent-term-card'),
   homePortsCard: document.getElementById('home-ports-card'),
   homeOpenDrawerBtn: document.getElementById('home-open-drawer'),
   homeSettingsLink: document.getElementById('home-settings-link'),
@@ -2085,6 +2111,7 @@ function buildAppMenuModel() {
           shortcut: terminalShortcutLabel('2'),
         }),
         appMenuItem('navigate-iperf', 'iPerf3', () => runAppMenuNavigate('iperf')),
+        appMenuItem('navigate-agent-terminal', 'Agent CLI', () => runAppMenuNavigate('agent-terminal')),
         appMenuItem('navigate-sms-pdu', 'SMS PDU', () => runAppMenuNavigate('sms-pdu')),
         appMenuItem('navigate-file-xfer', 'File Transfer', () => runAppMenuNavigate('file-xfer')),
         appMenuItem('navigate-editor', 'Editor', () => runAppMenuNavigate('editor')),
@@ -2552,6 +2579,7 @@ function bindUi() {
   bindSessionDrawerButtons();
   bindToolsDrawerButtons();
   bindHeaderToolbar();
+  bindAgentTerminalMode();
   bindDecodePopup();
 
   els.terminalInput?.addEventListener('keydown', (event) => {
@@ -3303,6 +3331,11 @@ async function runRailAction(action) {
     updateSummary('iPerf3', 'Ready', 'Run bandwidth tests and generate reports');
     return;
   }
+  if (action === 'agent-terminal') {
+    setActiveTab('agent-terminal');
+    updateSummary('Agent CLI', 'Ready', state.sessionId || 'No active session');
+    return;
+  }
   if (action === 'editor') {
     setActiveTab('editor');
     updateSummary('Editor', 'Ready', state.editor.path || 'No file open');
@@ -4030,8 +4063,313 @@ function initAiPanelResize() {
   });
 }
 
-function snapTerminalHeight(term) {
-  if (!term || !term.element) return;
+// ── Agent CLI (embedded terminal) ───────────────────────────────────────
+//
+// The assistant used to parse a headless CLI's stream and redraw it as chat.
+// That put us on the hook for every event-shape change upstream. This mode
+// instead runs the CLI in a real PTY and shows its bytes in an xterm: the
+// terminal the human types into is the program's own interface, so nothing
+// here can drift from what Claude Code or Codex actually draws.
+
+const AGENT_TERM_REPLAY_LIMIT = 256 * 1024;
+
+function agentTermState() {
+  if (!state.agentTerminals) {
+    state.agentTerminals = new Map();
+    state.agentTermTerminalId = '';
+    state.agentTermXterm = null;
+    state.agentTermFit = null;
+    state.agentTermResizeTimer = 0;
+    state.agentTermStarting = false;
+  }
+  return state.agentTerminals;
+}
+
+function agentTermEntry() {
+  agentTermState();
+  return state.agentTerminals.get(state.agentTermTerminalId) || null;
+}
+
+function setAgentTermStatus(text, tone = '') {
+  if (els.agentTermStatus) {
+    els.agentTermStatus.textContent = text;
+    els.agentTermStatus.classList.toggle('is-error', tone === 'error');
+  }
+  if (els.agentTermHeadStatus) {
+    els.agentTermHeadStatus.textContent = text;
+  }
+}
+
+function updateAgentTermChrome() {
+  agentTermState();
+  const entry = agentTermEntry();
+  const running = Boolean(entry && entry.state === 'running');
+  const hasAny = state.agentTerminals.size > 0;
+  els.agentTermEmpty?.classList.toggle('hidden', hasAny);
+  els.agentTermHost?.classList.toggle('hidden', !entry);
+  if (els.agentTermStop) { els.agentTermStop.disabled = !running; }
+  if (els.agentTermStart) {
+    els.agentTermStart.disabled = state.agentTermStarting || !state.sessionId;
+    els.agentTermStart.title = state.sessionId
+      ? 'Start a new agent terminal for the active serial session'
+      : 'Connect a serial session first';
+  }
+  renderAgentTermTabs();
+  if (entry) {
+    const label = `${entry.tool} · ${entry.terminalId.slice(-6)}`;
+    const compat = state.sessionsCache?.some((session) => session.sessionId === entry.sessionId);
+    if (!compat) {
+      setAgentTermStatus('Session closed', 'error');
+    } else {
+      setAgentTermStatus(running ? `${label} · running` : `${label} · exited`);
+    }
+  } else {
+    setAgentTermStatus(hasAny ? 'Select a terminal' : 'No agent terminal');
+  }
+}
+
+function renderAgentTermTabs() {
+  if (!els.agentTermList) { return; }
+  agentTermState();
+  const entries = Array.from(state.agentTerminals.values());
+  els.agentTermList.classList.toggle('hidden', entries.length < 2);
+  if (entries.length < 2) {
+    els.agentTermList.innerHTML = '';
+    return;
+  }
+  els.agentTermList.innerHTML = entries.map((entry) => {
+    const active = entry.terminalId === state.agentTermTerminalId ? ' is-active' : '';
+    const exited = entry.state !== 'running' ? ' is-exited' : '';
+    const text = `${entry.tool} · ${entry.terminalId.slice(-6)}${entry.state !== 'running' ? ' (exited)' : ''}`;
+    return `<button type="button" class="agent-term-tab${active}${exited}" role="tab" aria-selected="${active ? 'true' : 'false'}" data-agent-term="${escapeHtml(entry.terminalId)}">${escapeHtml(text)}</button>`;
+  }).join('');
+}
+
+function createAgentTermXterm() {
+  const host = els.agentTermHost;
+  if (!host) { return null; }
+  if (state.agentTermXterm) { return state.agentTermXterm; }
+  const main = createTerminalInstance({
+    host,
+    slotAttr: '__agent_term__',
+    // A CLI owns its own screen and SGR state; app highlighting would fight it.
+    highlight: false,
+    scrollback: clampScrollback(state.profile?.settings?.scrollback),
+    onData: (chunk) => { void sendAgentTermInput(chunk); },
+  });
+  if (!main) { return null; }
+  state.agentTermXterm = main.term;
+  state.agentTermFit = main.fit;
+  main.term.onResize(({ cols, rows }) => scheduleAgentTermResize(cols, rows));
+  return main.term;
+}
+
+function scheduleAgentTermResize(cols, rows) {
+  if (!agentTermEntry() || agentTermEntry().state !== 'running') { return; }
+  clearTimeout(state.agentTermResizeTimer);
+  state.agentTermResizeTimer = setTimeout(() => {
+    const entry = agentTermEntry();
+    if (!entry || entry.state !== 'running') { return; }
+    requestJson(`/api/agent-terminals/${encodeURIComponent(entry.terminalId)}/resize`, {
+      method: 'POST',
+      body: { cols, rows },
+    }).catch(() => { /* the next frame repaints; a missed resize is cosmetic */ });
+  }, 150);
+}
+
+function writeAgentTermScreen(text) {
+  const term = createAgentTermXterm();
+  if (term && text) { term.write(String(text)); }
+}
+
+function selectAgentTerminal(terminalId) {
+  agentTermState();
+  if (!state.agentTerminals.has(terminalId)) { return; }
+  state.agentTermTerminalId = terminalId;
+  const entry = agentTermEntry();
+  const term = createAgentTermXterm();
+  if (term && entry) {
+    term.reset();
+    if (entry.replay) { term.write(entry.replay); }
+    if (entry.state === 'running' && state.agentTermFit) {
+      fitAndSnapTerminal(term, state.agentTermFit);
+      scheduleAgentTermResize(term.cols, term.rows);
+    }
+  }
+  updateAgentTermChrome();
+  if (term && typeof term.focus === 'function') { term.focus(); }
+}
+
+async function startAgentTerminal() {
+  if (!state.sessionId) {
+    addChatMessage({ role: 'system', meta: 'agent cli', content: '先连接一个串口会话，再启动 Agent CLI。' });
+    return;
+  }
+  agentTermState();
+  if (state.agentTermStarting) { return; }
+  state.agentTermStarting = true;
+  updateAgentTermChrome();
+  setAgentTermStatus('Starting…');
+  const tool = els.agentTermTool?.value || 'claude';
+  const term = createAgentTermXterm();
+  if (term) { fitAndSnapTerminal(term, state.agentTermFit); }
+  try {
+    const payload = await requestJson('/api/agent-terminals', {
+      method: 'POST',
+      body: {
+        sessionId: state.sessionId,
+        tool,
+        cols: term ? term.cols : undefined,
+        rows: term ? term.rows : undefined,
+      },
+    });
+    const entry = payload.terminal || {};
+    if (!entry.terminalId) { throw new Error('the server returned no terminal id'); }
+    state.agentTerminals.set(entry.terminalId, { ...entry, replay: String(payload.replay || '') });
+    state.agentTermTerminalId = entry.terminalId;
+    selectAgentTerminal(entry.terminalId);
+  } catch (error) {
+    setAgentTermStatus('Start failed', 'error');
+    addChatMessage({ role: 'system', meta: 'agent cli', content: `无法启动 ${tool}：${error.message}` });
+  } finally {
+    state.agentTermStarting = false;
+    updateAgentTermChrome();
+  }
+}
+
+async function stopAgentTerminal() {
+  const entry = agentTermEntry();
+  if (!entry) { return; }
+  try {
+    await requestJson(`/api/agent-terminals/${encodeURIComponent(entry.terminalId)}`, { method: 'DELETE' });
+  } catch (error) {
+    appendTerminal(`[app] stop agent terminal failed: ${error.message}`);
+  }
+  state.agentTerminals.delete(entry.terminalId);
+  state.agentTermTerminalId = (state.agentTerminals.keys().next().value) || '';
+  if (state.agentTermTerminalId) { selectAgentTerminal(state.agentTermTerminalId); }
+  updateAgentTermChrome();
+}
+
+async function sendAgentTermInput(text) {
+  const entry = agentTermEntry();
+  if (!entry || entry.state !== 'running' || !text) { return; }
+  try {
+    await requestJson(`/api/agent-terminals/${encodeURIComponent(entry.terminalId)}/input`, {
+      method: 'POST',
+      body: { text },
+    });
+  } catch (error) {
+    // Typing into a dead CLI is worth saying once per keystroke only in the
+    // trace; the terminal itself shows the exit banner the server sent.
+    appendAiTrace(`[agent cli] input failed: ${error.message}`);
+  }
+}
+
+async function refreshAgentTerminals({ adopt = true } = {}) {
+  agentTermState();
+  try {
+    const payload = await requestJson('/api/agent-terminals');
+    const list = Array.isArray(payload.terminals) ? payload.terminals : [];
+    const seen = new Set(list.map((entry) => entry.terminalId));
+    for (const id of Array.from(state.agentTerminals.keys())) {
+      if (!seen.has(id)) { state.agentTerminals.delete(id); }
+    }
+    for (const entry of list) {
+      const existing = state.agentTerminals.get(entry.terminalId);
+      state.agentTerminals.set(entry.terminalId, { ...entry, replay: existing?.replay || '' });
+    }
+    if (adopt && !state.agentTerminals.has(state.agentTermTerminalId)) {
+      const running = list.find((entry) => entry.state === 'running') || list[0];
+      state.agentTermTerminalId = running ? running.terminalId : '';
+    }
+    updateAgentTermChrome();
+  } catch {
+    // The endpoint is absent on an older server; the mode simply stays empty.
+  }
+}
+
+function handleAgentTerminalEvent(payload) {
+  agentTermState();
+  if (payload.type === 'agent.terminal.started') {
+    // The POST response and this broadcast race, and either can land first.
+    // Merging rather than replacing keeps the replay the response carried: a
+    // later broadcast that wiped it would leave the screen blank until the
+    // next output.
+    const existing = state.agentTerminals.get(payload.terminalId);
+    state.agentTerminals.set(payload.terminalId, {
+      ...existing,
+      terminalId: payload.terminalId,
+      sessionId: payload.sessionId,
+      tool: payload.tool,
+      state: 'running',
+      cols: payload.cols,
+      rows: payload.rows,
+      replay: existing?.replay || '',
+    });
+    if (!state.agentTermTerminalId) {
+      state.agentTermTerminalId = payload.terminalId;
+      selectAgentTerminal(payload.terminalId);
+    }
+    updateAgentTermChrome();
+    return;
+  }
+  if (payload.type === 'agent.terminal.data') {
+    const entry = state.agentTerminals.get(payload.terminalId);
+    if (entry) {
+      const text = decodeBase64Utf8(payload.data);
+      entry.replay = (entry.replay || '') + text;
+      if (entry.replay.length > AGENT_TERM_REPLAY_LIMIT) {
+        entry.replay = entry.replay.slice(entry.replay.length - AGENT_TERM_REPLAY_LIMIT);
+      }
+      if (payload.terminalId === state.agentTermTerminalId) { writeAgentTermScreen(text); }
+    }
+    return;
+  }
+  if (payload.type === 'agent.terminal.exit') {
+    const entry = state.agentTerminals.get(payload.terminalId);
+    if (entry) {
+      entry.state = payload.stoppedByUser ? 'stopped' : 'exited';
+      entry.exitCode = payload.exitCode;
+    }
+    if (payload.terminalId === state.agentTermTerminalId) {
+      const code = Number.isFinite(payload.exitCode) ? ` · code ${payload.exitCode}` : '';
+      writeAgentTermScreen(`\r\n\x1b[33m[agent cli] exited${code}\x1b[0m\r\n`);
+    }
+    updateAgentTermChrome();
+    return;
+  }
+}
+
+function bindAgentTerminalMode() {
+  agentTermState();
+  els.agentTermStart?.addEventListener('click', () => void startAgentTerminal());
+  els.agentTermStop?.addEventListener('click', () => void stopAgentTerminal());
+  els.agentTermRefresh?.addEventListener('click', () => {
+    const entry = agentTermEntry();
+    if (!entry) { return; }
+    const term = createAgentTermXterm();
+    if (term) {
+      term.reset();
+      term.write(entry.replay || '');
+    }
+  });
+  els.agentTermList?.addEventListener('click', (event) => {
+    const button = event.target.closest?.('[data-agent-term]');
+    if (!button) { return; }
+    selectAgentTerminal(button.getAttribute('data-agent-term') || '');
+  });
+  els.agentTermTool?.addEventListener('change', () => {
+    try { window.localStorage?.setItem('probex.agentTermTool', els.agentTermTool.value); } catch { /* ignore */ }
+  });
+  try {
+    const stored = window.localStorage?.getItem('probex.agentTermTool');
+    if (stored && els.agentTermTool) { els.agentTermTool.value = stored; }
+  } catch { /* ignore */ }
+  updateAgentTermChrome();
+}
+
+function snapTerminalHeight(term) {  if (!term || !term.element) return;
   try {
     var rows = term.rows || 0;
     // The same cell height the gutter lines up with: xterm's own renderer
@@ -4086,6 +4424,9 @@ function fitAllTerminals() {
   fitAndSnapTerminal(xterm, xtermFit);
   for (const [, entry] of terminalMap) {
     fitAndSnapTerminal(entry.xterm, entry.xtermFit);
+  }
+  if (state.agentTermXterm) {
+    fitAndSnapTerminal(state.agentTermXterm, state.agentTermFit);
   }
   scheduleLiveLineNumberRefresh();
 }
@@ -5745,6 +6086,11 @@ const AGENT_CONFIRM_REASONS = {
 };
 
 function renderAgentConfirmCard(payload) {
+  // A dangerous command from an embedded agent terminal still asks here. That
+  // terminal may be on screen while this panel is shut, so opening the panel
+  // is what keeps the question answerable instead of timing out into a refusal
+  // the human never saw.
+  if (state.aiPanelCollapsed) { toggleConsolePanel(); }
   const card = addAgentCard('ai 需要你确认', 'agent-confirm');
   if (!card) {
     return;
@@ -6722,6 +7068,7 @@ function applyScrollbackToTerminals(value) {
   terminalMap.forEach((entry) => {
     if (entry?.xterm) { entry.xterm.options.scrollback = scrollback; }
   });
+  if (state.agentTermXterm) { state.agentTermXterm.options.scrollback = scrollback; }
 }
 
 // ── Terminal text zoom ────────────────────────────────────────────────
@@ -6770,6 +7117,7 @@ function applyTerminalFontSizeToTerminals(value) {
   terminalMap.forEach((entry) => {
     if (entry?.xterm) { entry.xterm.options.fontSize = size; }
   });
+  if (state.agentTermXterm) { state.agentTermXterm.options.fontSize = size; }
   fitAllTerminals();
 }
 
@@ -9004,6 +9352,7 @@ function setAppTheme(value, { persist = true } = {}) {
   for (const entry of terminalMap.values()) {
     if (entry?.xterm) entry.xterm.options.theme = appTerminalTheme();
   }
+  if (state.agentTermXterm) state.agentTermXterm.options.theme = appTerminalTheme();
   if (persist) void saveProfile();
 }
 
@@ -11193,6 +11542,10 @@ function connectSocket() {
 }
 
 async function handleSocketMessage(payload) {
+  if (payload.type === 'agent.terminal.started' || payload.type === 'agent.terminal.data' || payload.type === 'agent.terminal.exit') {
+    handleAgentTerminalEvent(payload);
+    return;
+  }
   if (typeof payload.type === 'string' && payload.type.startsWith('agent.')) {
     handleAgentEvent(payload);
     return;
@@ -11268,8 +11621,7 @@ async function handleSocketMessage(payload) {
       logMonitorStopForSession(`session ${payload.state}`);
       autoReplyStopForSession(`session ${payload.state}`);
       scheduleReconnect(`session ${payload.state}`);
-    }
-    // Debounce: WebSocket can fire multiple state messages rapidly during
+    }    // Debounce: WebSocket can fire multiple state messages rapidly during
     // connect/disconnect/delete. Coalesce them into a single refresh.
     refreshSessionsDebounced();
     updateFooterStatus();
@@ -11401,7 +11753,7 @@ function setActiveTab(tab) {
     openAnalysisDock();
     return;
   }
-  const validTabs = ['home', 'terminal', 'iperf', 'sms-pdu', 'file-xfer', 'editor', 'usb-tree'];
+  const validTabs = ['home', 'terminal', 'agent-terminal', 'iperf', 'sms-pdu', 'file-xfer', 'editor', 'usb-tree'];
   const nextTab = validTabs.includes(tab) ? tab : 'terminal';
   state.activeTab = nextTab;
   els.panels.forEach((item) => {
@@ -11429,6 +11781,19 @@ function setActiveTab(tab) {
   // the user did not ask for.
   if (nextTab === 'usb-tree' && !state.usbTree) {
     void loadUsbTree();
+  }
+  // The agent terminal list is server state. Arriving reads it rather than
+  // assuming this renderer is the one that started the CLIs, so a reload lands
+  // back on a running conversation instead of an empty page.
+  if (nextTab === 'agent-terminal') {
+    void refreshAgentTerminals().then(() => {
+      if (!state.agentTermTerminalId) { return; }
+      const term = createAgentTermXterm();
+      if (term) {
+        fitAndSnapTerminal(term, state.agentTermFit);
+        if (typeof term.focus === 'function') { term.focus(); }
+      }
+    });
   }
   // The start view's lists are read from state, so arriving is also the moment
   // to repaint them: recents and ports both move while other modes are on
@@ -12172,6 +12537,10 @@ function bindHomeView() {
   els.homeAssistantCard?.addEventListener('click', () => {
     if (state.aiPanelCollapsed) toggleConsolePanel();
     els.aiQuestionInput?.focus();
+  });
+  els.homeAgentTermCard?.addEventListener('click', () => {
+    setActiveTab('agent-terminal');
+    updateSummary('Agent CLI', 'Ready', state.sessionId || 'No active session');
   });
   els.homePortsCard?.addEventListener('click', () => void refreshPorts());
   els.homeNavList?.addEventListener('click', (event) => {

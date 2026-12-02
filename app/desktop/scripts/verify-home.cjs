@@ -188,6 +188,18 @@ const PROBE = `(async () => {
     state.aiPanelCollapsed === false
       && !document.querySelector('.app-shell').classList.contains('ai-panel-collapsed'));
 
+  // The Agent CLI card is a mode switch, not a panel toggle: the workspace's
+  // data-active-tab is the mode's own state, so reading it proves the card
+  // landed on the embedded terminal rather than simply closing the dialog.
+  el('home-agent-term-card').click();
+  await wait(120);
+  check('the agent CLI card switches the workspace to the embedded terminal',
+    state.activeTab === 'agent-terminal'
+      && document.querySelector('.workspace').getAttribute('data-active-tab') === 'agent-terminal',
+    state.activeTab);
+  setActiveTab('home');
+  await wait(120);
+
   // --- layout sanity ---------------------------------------------------------
   const stage = document.querySelector('.home-stage').getBoundingClientRect();
   const cards = document.querySelector('.home-cards').getBoundingClientRect();
@@ -196,7 +208,9 @@ const PROBE = `(async () => {
   check('the stage is a centred column inside the workspace',
     stage.width > 500 && stage.width <= window.innerWidth,
     Math.round(stage.width) + ' of ' + window.innerWidth);
-  check('the three cards sit in one row at this width',
+  // Four cards: New session, Assistant, Agent CLI, Serial ports. The check is
+  // about height, so it states the rule -- one row -- rather than a count.
+  check('the cards sit in one row at this width',
     cards.height < 200, Math.round(cards.height));
 
   return { checks, fail, metrics };

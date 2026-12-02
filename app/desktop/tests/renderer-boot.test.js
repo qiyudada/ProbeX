@@ -191,6 +191,10 @@ const BOUND_CONTROLS = [
   // AI drive mode: the grant switch, and the only way to take the port back
   // from a running task. A dead stop button would strand the composer locked.
   'ai-drive-toggle', 'ai-agent-stop',
+  // Agent CLI mode: Start/Stop/refresh, the CLI picker and the terminal tab
+  // strip. A dead Start would make the whole mode a blank page.
+  'agent-term-tool', 'agent-term-start', 'agent-term-stop', 'agent-term-refresh',
+  'agent-term-list',
   // External MCP attach: the modal's controls. A modal that cannot be opened
   // or closed, or whose Generate button is dead, offers a capability that
   // silently does nothing.
@@ -203,7 +207,7 @@ const BOUND_CONTROLS = [
   // The quick-navigation start view: its three cards, its two delegated lists
   // and its footer doors. A dead row on the view the app opens on is the first
   // thing every user would click into.
-  'home-new-session', 'home-assistant-card', 'home-ports-card',
+  'home-new-session', 'home-assistant-card', 'home-ports-card', 'home-agent-term-card',
   'home-nav-list', 'home-recent-list', 'home-open-drawer',
   'home-settings-link', 'home-about-link', 'home-shortcuts-link',
   // The Analysis dock's own controls, wired by initAnalysisDock rather than
