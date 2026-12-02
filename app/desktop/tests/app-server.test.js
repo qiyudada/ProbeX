@@ -1473,6 +1473,177 @@ function sampleIperfJson() {
   };
 }
 
+// ── iperf live stream, probe and report files ────────────────────────
+//
+// The streaming route is the one the page actually runs, so it is exercised
+// through the real iperf3 the test puts on PATH: a fake that prints the text
+// table with its summary rows last, exactly as iperf3 does.
+
+function writeFakeIperf3(binDir, script) {
+  const iperfPath = path.join(binDir, 'iperf3');
+  fs.writeFileSync(iperfPath, script, 'utf8');
+  fs.chmodSync(iperfPath, 0o755);
+  return iperfPath;
+}
+
+function withIperfBin(binDir, body) {
+  const originalPath = process.env.PATH || '';
+  process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
+  return body().finally(() => { process.env.PATH = originalPath; });
+}
+
+// POST an SSE route and return the parsed events, in order.
+function requestSse(baseUrl, pathname, body) {
+  const data = JSON.stringify(body || {});
+  return new Promise((resolve, reject) => {
+    const request = http.request(`${baseUrl}${pathname}`, {
+      method: 'POST',
+      agent: false,
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(data),
+        'x-probex-token': TEST_TOKEN,
+      },
+    }, (response) => {
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        const events = [];
+        for (const block of text.split('\n\n')) {
+          const name = block.match(/^event: (.+)$/m);
+          if (!name) continue;
+          const payload = block.match(/^data: (.+)$/m);
+          let parsed = null;
+          if (payload) {
+            try { parsed = JSON.parse(payload[1]); } catch { parsed = null; }
+          }
+          events.push({ event: name[1], data: parsed });
+        }
+        resolve({ status: response.statusCode, events, text });
+      });
+    });
+    request.on('error', reject);
+    request.write(data);
+    request.end();
+  });
+}
+
+test('iperf stream forwards each interval and analyzes the summary at exit', async () => {
+  const binDir = tempUserDataPath();
+  writeFakeIperf3(binDir, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('--version')) { process.stdout.write('iperf 3.22\\n'); process.exit(0); }
+if (args.includes('--help')) {
+  process.stdout.write('  -J, --json  \\n  --forceflush  \\n  --bidir  \\n');
+  process.exit(0);
+}
+const out = [
+  'Connecting to host 192.0.2.10, port 5202',
+  '[ ID] Interval           Transfer     Bitrate         Retr',
+  '[  5]   0.00-1.00   sec  11.2 MBytes  93.8 Mbits/sec    0',
+  '[  5]   1.00-2.00   sec  11.1 MBytes  93.4 Mbits/sec    1',
+  '- - - - - - - - - - - - - - - - - - - - - - - - -',
+  '[  5]   0.00-2.00   sec  22.3 MBytes  93.6 Mbits/sec    1             sender',
+  '[  5]   0.00-2.00   sec  22.2 MBytes  93.2 Mbits/sec                  receiver',
+  ''
+].join('\\n');
+process.stdout.write(out);
+`);
+  await withIperfBin(binDir, async () => {
+    const server = createAppServer({ userDataPath: tempUserDataPath() });
+    await server.start();
+    try {
+      const { status, events } = await requestSse(server.url, '/api/iperf/stream', {
+        host: '192.0.2.10',
+        port: 5202,
+        duration: 2,
+        interval: 1,
+      });
+      assert.equal(status, 200);
+      const started = events.find((event) => event.event === 'started');
+      assert.ok(started, 'the page needs the authoritative command before intervals');
+      assert.ok(started.data.commandText.includes('-c 192.0.2.10'));
+      assert.match(started.data.commandText, /--forceflush/);
+      assert.equal(started.data.mode, 'text');
+      const intervals = events.filter((event) => event.event === 'interval');
+      assert.equal(intervals.length, 2);
+      assert.equal(intervals[0].data.series.clientToServer, 93_800_000);
+      const result = events.find((event) => event.event === 'result');
+      assert.ok(result, 'the summary rows arrive last and must still be analyzed');
+      assert.equal(result.data.analysis.primary.bitsPerSecond, 93_200_000);
+      assert.equal(result.data.path.remote.address, '192.0.2.10');
+      assert.match(result.data.report, /Client → server: 93\.2 Mbps/);
+      assert.ok(events.some((event) => event.event === 'done'));
+    } finally {
+      server.stop();
+    }
+  });
+});
+
+test('iperf probe distinguishes a listening peer from a refused port', async () => {
+  const server = createAppServer({ userDataPath: tempUserDataPath() });
+  await server.start();
+  const listener = http.createServer((req, res) => res.end());
+  const port = await getFreePort();
+  await listen(listener, port);
+  try {
+    const ok = await requestJson(server.url, 'POST', '/api/iperf/probe', { host: '127.0.0.1', port });
+    assert.equal(ok.listening, true);
+    assert.equal(ok.reachable, true);
+
+    listener.close();
+    await sleep(50);
+    const refused = await requestJson(server.url, 'POST', '/api/iperf/probe', { host: '127.0.0.1', port });
+    assert.equal(refused.reachable, true);
+    assert.equal(refused.listening, false);
+    assert.match(refused.message, /refused/);
+  } finally {
+    server.stop();
+    try { listener.close(); } catch { /* already closed */ }
+  }
+});
+
+test('iperf save-report writes the generated markdown without re-deriving it', async () => {
+  const userDataPath = tempUserDataPath();
+  const outputDir = tempUserDataPath();
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const saved = await requestJson(server.url, 'POST', '/api/iperf/save-report', {
+      report: '# pasted report\n\n- Bitrate: 1 Mbps\n',
+      outputDir,
+    });
+    assert.ok(saved.outputPath.startsWith(outputDir));
+    assert.match(saved.outputPath, /iperf3-report-\d{8}-\d{6}\.md$/);
+    assert.equal(fs.readFileSync(saved.outputPath, 'utf8'), '# pasted report\n\n- Bitrate: 1 Mbps\n');
+  } finally {
+    server.stop();
+  }
+});
+
+test('iperf status reports install guidance when the binary is missing', async () => {
+  const server = createAppServer({ userDataPath: tempUserDataPath() });
+  await server.start();
+  const originalPath = process.env.PATH || '';
+  // An empty PATH is not enough on Windows (the binary search also checks the
+  // Program Files hints), but the syntax check lives on POSIX here; the install
+  // payload is what this asserts.
+  process.env.PATH = '';
+  try {
+    const status = await requestJson(server.url, 'GET', '/api/iperf/status');
+    assert.equal(status.available, false);
+    assert.ok(status.install);
+    assert.ok(status.install.commands.length > 0);
+    assert.ok(status.install.downloadUrl.includes('iperf.fr'));
+    assert.ok(Array.isArray(status.localAddresses));
+    assert.equal(typeof status.helpers.ssh, 'boolean');
+  } finally {
+    process.env.PATH = originalPath;
+    server.stop();
+  }
+});
+
 test('scan-log returns matched events for known failure patterns', async () => {
   const userDataPath = tempUserDataPath();
   const server = createAppServer({ userDataPath });

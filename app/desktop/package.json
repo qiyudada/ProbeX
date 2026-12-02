@@ -43,6 +43,7 @@
       "app-server.js",
       "assets/**",
       "index.html",
+      "iperf-model.js",
       "main.js",
       "preload.js",
       "renderer.js",
@@ -50,6 +51,7 @@
       "theme.js",
       "server.js",
       "styles.css",
+      "styles-iperf.css",
       "tracker-model.js",
       "package.json"
     ],
