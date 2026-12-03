@@ -186,9 +186,11 @@ const BOUND_CONTROLS = [
   'usb-tree-list', 'usb-tree-detail-body', 'usb-tree-refresh',
   'usb-tree-expand', 'usb-tree-collapse', 'usb-tree-copy', 'usb-tree-filter',
   'usb-tree-view-devices', 'usb-tree-view-topology',
-  // iPerf3
-  'iperf-run-btn', 'iperf-status-btn', 'iperf-parse-json', 'iperf-clear',
-  'iperf-copy-report', 'iperf-download-report',
+  // iPerf3 controls that affect the run or its saved result.
+  'iperf-run-btn', 'iperf-stop-btn', 'iperf-status-btn', 'iperf-probe-btn',
+  'iperf-parse-json', 'iperf-clear',
+  'iperf-copy-report', 'iperf-download-report', 'iperf-save-report', 'iperf-open-exports',
+  'iperf-copy-command', 'iperf-copy-peer', 'iperf-chart-table-toggle',
   // AI drive mode: the grant switch, and the only way to take the port back
   // from a running task. A dead stop button would strand the composer locked.
   'ai-drive-toggle', 'ai-agent-stop',
@@ -323,7 +325,19 @@ test('every mode panel can be shown by its is-active rule', () => {
   const html = fs.readFileSync(path.join(appRoot, 'index.html'), 'utf8');
   const panels = Array.from(html.matchAll(/\bdata-panel="([^"]+)"/g), (match) => match[1]);
   assert.ok(panels.length > 0, 'index.html declares no mode panels');
-  const rules = baseCssRules(fs.readFileSync(path.join(appRoot, 'styles.css'), 'utf8'));
+  // Every sheet index.html links, in order: a mode's rules may live in its own
+  // file (iPerf3 does), and the test is about the page as a whole, not about
+  // which file a rule happens to sit in.
+  const sheets = Array.from(
+    html.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="\.\/([^"]+)"/g),
+    (match) => match[1].replace(/^node_modules\/.*$/, ''),
+  ).filter((href) => href.endsWith('.css'));
+  const rules = new Map();
+  for (const sheet of sheets) {
+    for (const [selector, declarations] of baseCssRules(fs.readFileSync(path.join(appRoot, sheet), 'utf8'))) {
+      rules.set(selector, declarations);
+    }
+  }
   const missing = panels.filter((name) => {
     const rule = rules.get(`.panel[data-panel="${name}"].is-active`);
     return !rule || !rule.get('display');

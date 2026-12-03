@@ -16,6 +16,9 @@
   <script src="./theme.js"></script>
   <link rel="stylesheet" href="./node_modules/@xterm/xterm/css/xterm.css">
   <link rel="stylesheet" href="./styles.css">
+  <!-- iPerf3's own styles, kept in a second sheet so the mode's chart, path and
+       result rules stay together rather than growing the shared sheet. -->
+  <link rel="stylesheet" href="./styles-iperf.css">
 </head>
 <body>
     <!--
@@ -662,87 +665,232 @@
             </div>
           </section>
 
+          <!-- iPerf3. The page is organised as a measurement workflow, not as a
+               form: environment (can a test run?) → data path (which two
+               endpoints, which way) → test settings → live numbers → the
+               record. iperf3 itself is the measuring instrument; every number
+               shown here comes from its JSON, and the command that produced it
+               is always visible. -->
           <section class="panel" data-panel="iperf">
             <div class="iperf-stage">
-              <div class="iperf-grid">
-                <div class="iperf-card">
-                  <div class="file-xfer-card-head">
-                    <span class="section-label">Run iperf3</span>
-                    <span id="iperf-status" class="info-copy info-copy-sm">Checking…</span>
-                  </div>
-                  <div class="file-xfer-card-body">
-                    <div class="ns-config-row">
-                      <label class="ns-field ns-field-wide">
-                        <span class="ns-field-label">Server Host</span>
-                        <input id="iperf-host" class="compact-input" type="text" placeholder="192.168.1.10">
-                      </label>
-                      <label class="ns-field">
-                        <span class="ns-field-label">Port</span>
-                        <input id="iperf-port" class="compact-input" type="number" value="5201" min="1" max="65535">
-                      </label>
-                    </div>
-                    <div class="ns-config-row">
-                      <label class="ns-field">
-                        <span class="ns-field-label">Protocol</span>
-                        <select id="iperf-protocol" class="compact-select">
-                          <option value="tcp">TCP</option>
-                          <option value="udp">UDP</option>
-                          <option value="sctp">SCTP</option>
-                        </select>
-                      </label>
-                      <label class="ns-field">
-                        <span class="ns-field-label">Duration (s)</span>
-                        <input id="iperf-duration" class="compact-input" type="number" value="10" min="1" max="86400">
-                      </label>
-                      <label class="ns-field">
-                        <span class="ns-field-label">Interval (s)</span>
-                        <input id="iperf-interval" class="compact-input" type="number" value="1" min="0" step="0.5">
-                      </label>
-                    </div>
-                    <div class="ns-config-row">
-                      <label class="ns-field">
-                        <span class="ns-field-label">Parallel</span>
-                        <input id="iperf-parallel" class="compact-input" type="number" value="1" min="1" max="256">
-                      </label>
-                      <label class="ns-field">
-                        <span class="ns-field-label">UDP Bitrate</span>
-                        <input id="iperf-bitrate" class="compact-input" type="text" value="10M" placeholder="10M">
-                      </label>
-                      <label class="ns-field">
-                        <span class="ns-field-label">Omit (s)</span>
-                        <input id="iperf-omit" class="compact-input" type="number" value="0" min="0">
-                      </label>
-                    </div>
-                    <div class="iperf-options-row">
-                      <label class="toggle-label"><input id="iperf-reverse" type="checkbox"> Reverse</label>
-                      <label class="toggle-label"><input id="iperf-bidir" type="checkbox"> Bidirectional</label>
-                      <label class="toggle-label"><input id="iperf-zerocopy" type="checkbox"> Zero-copy</label>
-                    </div>
-                    <div class="iperf-actions-row">
-                      <button id="iperf-run-btn" class="action-btn action-primary">Run Test</button>
-                      <button id="iperf-status-btn" class="action-btn action-small action-neutral">Check iperf3</button>
-                      <button id="iperf-copy-report" class="action-btn action-small action-neutral" disabled>Copy Report</button>
-                      <button id="iperf-download-report" class="action-btn action-small action-neutral" disabled>Download Report</button>
-                    </div>
-                  </div>
+              <!-- Environment strip. Answers "can this machine run a test?"
+                   before the user fills anything in, and carries the install
+                   guidance when the answer is no. -->
+              <div id="iperf-env" class="iperf-env">
+                <span id="iperf-env-dot" class="iperf-env-dot"></span>
+                <div class="iperf-env-text">
+                  <span class="iperf-env-title">iperf3</span>
+                  <span id="iperf-env-detail" class="iperf-env-detail">Checking…</span>
                 </div>
-                <div class="iperf-card">
-                  <div class="file-xfer-card-head">
-                    <span class="section-label">Paste JSON → Report</span>
-                    <span class="info-copy info-copy-sm">Uses iperf3 -J output</span>
-                  </div>
-                  <div class="file-xfer-card-body">
-                    <textarea id="iperf-json-input" class="script-input iperf-json-input" rows="10" placeholder="Paste iperf3 JSON output here…"></textarea>
-                    <div class="iperf-actions-row">
-                      <button id="iperf-parse-json" class="action-btn action-primary">Generate Report</button>
-                      <button id="iperf-clear" class="action-btn action-small action-neutral">Clear</button>
-                    </div>
-                  </div>
-                </div>
+                <span id="iperf-env-helpers" class="iperf-env-helpers"></span>
+                <button id="iperf-status-btn" class="action-btn action-small action-neutral" type="button">Recheck</button>
               </div>
-              <div class="iperf-results-grid">
-                <div class="summary-card iperf-summary" id="iperf-summary">Run a test or paste JSON to generate a bandwidth report.</div>
-                <pre id="iperf-report" class="iperf-report hidden"></pre>
+              <div id="iperf-install" class="iperf-install hidden">
+                <div class="iperf-install-head">
+                  <span class="iperf-install-title">Install iperf3 on this machine</span>
+                  <span id="iperf-install-note" class="iperf-install-note"></span>
+                </div>
+                <div id="iperf-install-commands" class="iperf-install-commands"></div>
+              </div>
+
+              <div class="iperf-columns">
+                <div class="iperf-column">
+                  <!-- Data path: the two endpoints and the direction. This is
+                       the part that makes a number mean something, so it leads
+                       the page rather than sitting in an advanced section. -->
+                  <div class="iperf-card">
+                    <div class="file-xfer-card-head">
+                      <span class="section-label">Data path</span>
+                      <span id="iperf-status" class="info-copy info-copy-sm">Not checked</span>
+                    </div>
+                    <div class="file-xfer-card-body">
+                      <div class="iperf-field-row">
+                        <label class="ns-field">
+                          <span class="ns-field-label">This machine runs</span>
+                          <select id="iperf-role" class="compact-select">
+                            <option value="client">Client — sends the test traffic</option>
+                            <option value="server">Server — receives, peer starts the test</option>
+                          </select>
+                        </label>
+                        <label class="ns-field">
+                          <span class="ns-field-label">Local address</span>
+                          <select id="iperf-bind" class="compact-select">
+                            <option value="">Auto</option>
+                          </select>
+                        </label>
+                      </div>
+                      <div class="iperf-field-row">
+                        <label class="ns-field iperf-field-grow">
+                          <span class="ns-field-label">Peer host</span>
+                          <input id="iperf-host" class="compact-input" type="text" placeholder="192.168.1.10" spellcheck="false">
+                        </label>
+                        <label class="ns-field iperf-field-port">
+                          <span class="ns-field-label">Port</span>
+                          <input id="iperf-port" class="compact-input" type="number" value="5201" min="1" max="65535">
+                        </label>
+                      </div>
+                      <div class="iperf-field-row">
+                        <label class="ns-field iperf-field-grow">
+                          <span class="ns-field-label">Peer label (optional)</span>
+                          <input id="iperf-remote-label" class="compact-input" type="text" placeholder="e.g. module eth0" maxlength="80">
+                        </label>
+                        <label class="ns-field iperf-field-grow">
+                          <span class="ns-field-label">Link (optional)</span>
+                          <input id="iperf-link" class="compact-input" type="text" placeholder="e.g. PC ─eth→ module ─WiFi→ phone" maxlength="120">
+                        </label>
+                      </div>
+                      <div class="iperf-path-row">
+                        <div id="iperf-path-summary" class="iperf-path-summary">Set an endpoint to see the data path.</div>
+                        <button id="iperf-probe-btn" class="action-btn action-small action-neutral" type="button">Probe peer</button>
+                      </div>
+                      <span id="iperf-probe-status" class="iperf-probe-status"></span>
+                    </div>
+                  </div>
+
+                  <!-- Test settings. Direction is a first-class choice here,
+                       not two checkboxes: "which way do the bytes go" is half of
+                       what a throughput number means. -->
+                  <div class="iperf-card">
+                    <div class="file-xfer-card-head">
+                      <span class="section-label">Test</span>
+                      <span class="info-copy info-copy-sm">iperf3 CLI arguments are built from these</span>
+                    </div>
+                    <div class="file-xfer-card-body">
+                      <div class="iperf-field-row">
+                        <label class="ns-field">
+                          <span class="ns-field-label">Direction</span>
+                          <select id="iperf-direction" class="compact-select">
+                            <option value="forward">Forward — client → server</option>
+                            <option value="reverse">Reverse — server → client</option>
+                            <option value="bidir">Bidirectional — both at once</option>
+                          </select>
+                        </label>
+                        <label class="ns-field">
+                          <span class="ns-field-label">Protocol</span>
+                          <select id="iperf-protocol" class="compact-select">
+                            <option value="tcp">TCP</option>
+                            <option value="udp">UDP</option>
+                            <option value="sctp">SCTP</option>
+                          </select>
+                        </label>
+                      </div>
+                      <div class="iperf-field-row">
+                        <label class="ns-field">
+                          <span class="ns-field-label">Duration (s)</span>
+                          <input id="iperf-duration" class="compact-input" type="number" value="10" min="1" max="86400">
+                        </label>
+                        <label class="ns-field">
+                          <span class="ns-field-label">Interval (s)</span>
+                          <input id="iperf-interval" class="compact-input" type="number" value="1" min="0.5" step="0.5">
+                        </label>
+                        <label class="ns-field">
+                          <span class="ns-field-label">Parallel</span>
+                          <input id="iperf-parallel" class="compact-input" type="number" value="1" min="1" max="256">
+                        </label>
+                        <label class="ns-field">
+                          <span class="ns-field-label">Omit (s)</span>
+                          <input id="iperf-omit" class="compact-input" type="number" value="0" min="0">
+                        </label>
+                      </div>
+                      <div class="iperf-field-row">
+                        <label class="ns-field">
+                          <span class="ns-field-label" id="iperf-bitrate-label">UDP bitrate</span>
+                          <input id="iperf-bitrate" class="compact-input" type="text" value="10M" placeholder="10M" spellcheck="false">
+                        </label>
+                        <label class="ns-field iperf-field-grow">
+                          <span class="ns-field-label">Title (optional)</span>
+                          <input id="iperf-title" class="compact-input" type="text" placeholder="e.g. wifi-dl-3" maxlength="80">
+                        </label>
+                        <label class="toggle-label iperf-toggle"><input id="iperf-zerocopy" type="checkbox"> Zero-copy</label>
+                      </div>
+                      <div class="iperf-actions-row">
+                        <button id="iperf-run-btn" class="action-btn action-primary" type="button">Run Test</button>
+                        <button id="iperf-stop-btn" class="action-btn action-small action-danger hidden" type="button">Stop</button>
+                        <span id="iperf-run-status" class="iperf-run-status">Idle</span>
+                      </div>
+                      <div id="iperf-progress" class="iperf-progress hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                        <div class="iperf-progress-track"><div id="iperf-progress-bar" class="iperf-progress-fill"></div></div>
+                        <span id="iperf-progress-label" class="iperf-progress-label">0%</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- The exact commands. Visible so the test can be reproduced
+                       outside the app, and so the peer side is unambiguous. -->
+                  <div class="iperf-card">
+                    <div class="file-xfer-card-head">
+                      <span class="section-label">Command</span>
+                      <span class="info-copy info-copy-sm">Copy to reproduce or to start the peer</span>
+                    </div>
+                    <div class="file-xfer-card-body">
+                      <div class="iperf-command-row">
+                        <span class="ns-field-label">This machine</span>
+                        <button id="iperf-copy-command" class="icon-btn" type="button" title="Copy the command"><svg class="icon"><use href="#i-copy"/></svg></button>
+                      </div>
+                      <pre id="iperf-command" class="iperf-command">iperf3 …</pre>
+                      <div class="iperf-command-row">
+                        <span class="ns-field-label">Peer</span>
+                        <button id="iperf-copy-peer" class="icon-btn" type="button" title="Copy the peer command"><svg class="icon"><use href="#i-copy"/></svg></button>
+                      </div>
+                      <pre id="iperf-peer-command" class="iperf-command">iperf3 …</pre>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="iperf-column">
+                  <!-- Result: KPI tiles, both flows, the interval chart, the
+                       findings. One card, read top to bottom, because the
+                       numbers and what they mean belong together. -->
+                  <div class="iperf-card iperf-result-card">
+                    <div class="file-xfer-card-head">
+                      <span class="section-label">Result</span>
+                      <span id="iperf-result-meta" class="info-copy info-copy-sm">No test yet</span>
+                    </div>
+                    <div class="file-xfer-card-body">
+                      <div class="summary-card iperf-summary" id="iperf-summary">Run a test, or import iperf3 JSON below, to see the measurement.</div>
+                      <div id="iperf-flows" class="iperf-flows hidden"></div>
+                      <div id="iperf-chart-block" class="iperf-chart-block hidden">
+                        <div class="iperf-chart-head">
+                          <span class="iperf-chart-title">Throughput per interval</span>
+                          <span id="iperf-chart-legend" class="iperf-chart-legend"></span>
+                          <button id="iperf-chart-table-toggle" class="action-btn action-small action-neutral" type="button" aria-pressed="false">Table</button>
+                        </div>
+                        <div id="iperf-chart" class="iperf-chart" aria-label="Throughput per interval"></div>
+                        <div id="iperf-chart-tooltip" class="iperf-chart-tooltip hidden" role="status"></div>
+                        <div id="iperf-chart-table-wrap" class="iperf-chart-table-wrap hidden">
+                          <table id="iperf-interval-table" class="iperf-interval-table"></table>
+                        </div>
+                      </div>
+                      <div id="iperf-findings" class="iperf-finding-list"></div>
+                      <div class="iperf-actions-row iperf-report-actions">
+                        <button id="iperf-copy-report" class="action-btn action-small action-neutral" type="button" disabled>Copy report</button>
+                        <button id="iperf-download-report" class="action-btn action-small action-neutral" type="button" disabled>Download .md</button>
+                        <button id="iperf-save-report" class="action-btn action-small action-neutral" type="button" disabled>Save to exports</button>
+                        <button id="iperf-open-exports" class="action-btn action-small action-neutral" type="button">Open exports folder</button>
+                      </div>
+                      <details class="iperf-details">
+                        <summary>Report preview (Markdown)</summary>
+                        <pre id="iperf-report" class="iperf-report hidden"></pre>
+                      </details>
+                    </div>
+                  </div>
+
+                  <!-- Imported results: the same analyzer, for a test run by
+                       someone else's tool. Kept out of the way of the live flow. -->
+                  <details class="iperf-card iperf-details iperf-import">
+                    <summary class="file-xfer-card-head">
+                      <span class="section-label">Import iperf3 JSON</span>
+                      <span class="info-copy info-copy-sm">Analyze a test run elsewhere</span>
+                    </summary>
+                    <div class="file-xfer-card-body">
+                      <textarea id="iperf-json-input" class="script-input iperf-json-input" rows="8" placeholder="Paste iperf3 -J or --json-stream output here…" spellcheck="false"></textarea>
+                      <div class="iperf-actions-row">
+                        <button id="iperf-parse-json" class="action-btn action-primary" type="button">Analyze JSON</button>
+                        <button id="iperf-clear" class="action-btn action-small action-neutral" type="button">Clear result</button>
+                      </div>
+                    </div>
+                  </details>
+                </div>
               </div>
             </div>
           </section>

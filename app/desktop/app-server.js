@@ -7,6 +7,24 @@ const os = require('os');
 const path = require('path');
 const { URL } = require('url');
 const { normalizeStrings } = require('./tracker-model.js');
+const {
+  iperfArgs,
+  iperfTimeoutMs,
+  iperfStreamTimeoutMs,
+  buildCommandText,
+  iperfCapabilitiesFromHelp,
+  iperfVersionInfo,
+  iperfInstallPlan,
+  iperfPeerCommand,
+  analyzeIperfJson,
+  parseIperf3TextOutput,
+  parseIperfTextRow,
+  createJsonStreamAssembler,
+  normalizeIperfInterval,
+  intervalSeries,
+  buildIperfReport,
+  writeIperfReport,
+} = require('./iperf-model.js');
 // Single source of truth for the app version — see scripts/bump-version.mjs.
 const APP_VERSION = require('./package.json').version;
 let nodePty = null;
@@ -653,11 +671,16 @@ async function routeRequest(state) {
   }
 
   // ── iperf3 throughput testing / reporting ───────────────────────────
-  // iperf3's documented integration seam is `-J` JSON output. The app keeps the
-  // measurement engine external and focuses on safe argv construction, result
-  // normalization and report generation from that JSON.
+  // iperf3's documented integration seam is its JSON output: `-J` for a single
+  // document, `--json-stream` for per-interval events while the test runs. The
+  // app keeps the measurement engine external and owns what it can own well:
+  // safe argv construction, a recorded data path, result normalization, live
+  // progress, and a report that says which way the bytes went.
   if (method === 'GET' && url.pathname === '/api/iperf/status') {
-    sendJson(res, 200, iperfStatus());
+    sendJson(res, 200, iperfStatus({
+      hasCommand: (name) => Boolean(findExecutable(name, name === 'iperf3' ? WINDOWS_EXTRA_BIN_DIRS : [])),
+      localAddresses: localAddressList(),
+    }));
     return;
   }
 
@@ -665,6 +688,31 @@ async function routeRequest(state) {
     const body = await readJsonBody(req);
     const result = await runIperf3(body);
     sendJson(res, 200, result);
+    return;
+  }
+
+  // The live path. Same argv as /run, but iperf3 is spawned with a streaming
+  // reader and every interval event is forwarded as SSE, so the page can draw
+  // the curve while the test is still running instead of after it ends. The
+  // stream also makes Stop possible: closing the response kills the child.
+  if (method === 'POST' && url.pathname === '/api/iperf/stream') {
+    const body = await readJsonBody(req);
+    await streamIperf3(req, res, body);
+    return;
+  }
+
+  // Opens a TCP connection to the peer's iperf3 port to tell "server running"
+  // from "host up, port closed". A refused connection is the common cause of a
+  // failed test and the status line should say so before the test is started.
+  if (method === 'POST' && url.pathname === '/api/iperf/probe') {
+    const body = await readJsonBody(req);
+    const host = requiredString(body.host, 'host');
+    const port = Number(body.port || 5201);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      sendJson(res, 400, errorPayload('BAD_REQUEST', 'Port must be an integer in [1, 65535]'));
+      return;
+    }
+    sendJson(res, 200, await probeIperfPeer(host, port, Number(body.connectTimeoutMs) || 3000));
     return;
   }
 
@@ -677,12 +725,28 @@ async function routeRequest(state) {
       sendJson(res, 400, errorPayload('BAD_REQUEST', 'result or rawJson is required'));
       return;
     }
-    const analysis = analyzeIperfJson(payload);
+    const analysis = analyzeIperfJson(payload, { role: body.role, reverse: body.reverse });
     const report = buildIperfReport({ analysis, raw: payload, metadata: body.metadata || {} });
     const saved = body.outputPath || body.outputDir
       ? writeIperfReport(report, body, userDataPath)
       : null;
     sendJson(res, 200, { ok: true, analysis, report, saved });
+    return;
+  }
+
+  // Writes an already-generated report next to the other exports. The page
+  // generates the Markdown itself from the analysis it is showing, so waiting
+  // for the user to press Save must not re-derive it from JSON the server no
+  // longer has; only the write is performed here.
+  if (method === 'POST' && url.pathname === '/api/iperf/save-report') {
+    const body = await readJsonBody(req);
+    const report = String(body.report || '');
+    if (!report.trim()) {
+      sendJson(res, 400, errorPayload('BAD_REQUEST', 'report content is required'));
+      return;
+    }
+    const saved = writeIperfReport(report, body, userDataPath);
+    sendJson(res, 200, { ok: true, ...saved });
     return;
   }
 
@@ -2043,12 +2107,23 @@ function spawnCli(repoRoot, resourcesPath, args) {
   });
 }
 
-function findExecutable(name) {
+// Windows installers rarely edit PATH for an already-open app, and the iperf3
+// zip has no installer at all. These are the locations people actually unpack
+// it into, checked after PATH so a deliberate PATH entry always wins.
+const WINDOWS_EXTRA_BIN_DIRS = [
+  path.join(process.env.ProgramFiles || 'C:\\Program Files', 'iperf3'),
+  path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'iperf3'),
+  'C:\\tools\\iperf3',
+  'C:\\iperf3',
+  'C:\\iperf',
+];
+
+function findExecutable(name, extraDirs = []) {
   const candidates = process.platform === 'win32'
     ? [name, `${name}.exe`, `${name}.cmd`, `${name}.bat`]
     : [name];
   const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  for (const dir of dirs) {
+  for (const dir of [...dirs, ...extraDirs].filter(Boolean)) {
     for (const candidate of candidates) {
       const fullPath = path.join(dir, candidate);
       try {
@@ -2503,20 +2578,46 @@ async function buildPrompt(repoRoot, resourcesPath, userDataPath, body) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// iperf3 — safe execution, JSON normalization and Markdown reporting
+// iperf3 — environment probing, execution, live streaming and reports
 // ═══════════════════════════════════════════════════════════════════════════
+//
+// The model (argv, JSON normalization, diagnostics, Markdown) lives in
+// iperf-model.js and is unit-tested there. This section owns what needs the
+// machine: finding the binary, describing the local end of the path, spawning
+// the process, turning its output into events, and writing files.
 
-function iperfStatus() {
-  const executable = findExecutable('iperf3');
+function iperfExecutable() {
+  return findExecutable('iperf3', WINDOWS_EXTRA_BIN_DIRS);
+}
+
+/**
+ * The environment report the iPerf3 page leads with.
+ *
+ * Three questions decide whether a test can run at all, so all three are
+ * answered here rather than discovered by a failing test: is iperf3 installed
+ * and which version; what can this machine bind and advertise; and which other
+ * tools this mode delegates to (ssh for remote endpoints, adb is reported for
+ * completeness because the page names it in its endpoint choices).
+ */
+function iperfStatus(options = {}) {
+  const hasCommand = typeof options.hasCommand === 'function' ? options.hasCommand : (name) => Boolean(findExecutable(name));
+  const executable = iperfExecutable();
+  const localAddresses = Array.isArray(options.localAddresses) ? options.localAddresses : localAddressList();
   if (!executable) {
     return {
       available: false,
       executable: '',
       version: '',
+      versionInfo: iperfVersionInfo(''),
+      capabilities: iperfCapabilitiesFromHelp(''),
       message: 'iperf3 executable was not found in PATH. Install iperf3 and retry.',
+      install: iperfInstallPlan({ hasCommand }),
+      localAddresses,
+      helpers: iperfHelperTools(),
     };
   }
   let version = '';
+  let help = '';
   try {
     version = cp.execFileSync(executable, ['--version'], {
       encoding: 'utf8',
@@ -2526,15 +2627,83 @@ function iperfStatus() {
   } catch (error) {
     version = error.message;
   }
-  return { available: true, executable, version, message: '' };
+  try {
+    // `--help` exits non-zero on some builds, so execFileSync is not usable;
+    // spawnSync keeps stdout either way.
+    const helpResult = cp.spawnSync(executable, ['--help'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+    help = String(helpResult.stdout || helpResult.stderr || '');
+  } catch {
+    help = '';
+  }
+  return {
+    available: true,
+    executable,
+    version,
+    versionInfo: iperfVersionInfo(version),
+    capabilities: iperfCapabilitiesFromHelp(help),
+    message: '',
+    install: null,
+    localAddresses,
+    helpers: iperfHelperTools(),
+  };
 }
 
+/** The other programs this page's endpoint choices depend on. */
+function iperfHelperTools() {
+  return {
+    ssh: Boolean(findExecutable('ssh')),
+    sshpass: Boolean(findExecutable('sshpass')),
+    adb: Boolean(findExecutable('adb')),
+  };
+}
+
+/**
+ * Non-loopback IPv4 addresses, with the interface name.
+ *
+ * The server form needs an address to advertise and the path card needs one to
+ * name "this machine"; both are easier to read as `eth0 192.168.8.20` than as a
+ * bare address. IPv6 is deliberately left out: iperf3 accepts it, but the JSON
+ * report and the peer command get much harder to type correctly, and every
+ * module bench this app targets runs over IPv4.
+ */
+function localAddressList() {
+  const result = [];
+  const interfaces = os.networkInterfaces();
+  for (const [name, entries] of Object.entries(interfaces || {})) {
+    for (const entry of entries || []) {
+      if (!entry || entry.internal) continue;
+      const family = String(entry.family);
+      if (family !== 'IPv4' && family !== '4') continue;
+      result.push({ name, address: entry.address, netmask: entry.netmask || '' });
+    }
+  }
+  return result;
+}
+
+function iperfInputError(message) {
+  return new HttpError(400, 'BAD_REQUEST', message);
+}
+
+/** argv plus the failure mode: every builder error is the caller's input. */
+function buildIperfInvocation(body) {
+  try {
+    return iperfArgs(body);
+  } catch (error) {
+    throw iperfInputError(error.message);
+  }
+}
+
+/**
+ * A run that buffers the JSON document and answers once. Kept for callers that
+ * only want the result (the pasted-JSON workflow, scripts, tests); the page uses
+ * /api/iperf/stream for the live view.
+ */
 function runIperf3(body) {
-  const executable = findExecutable('iperf3');
+  const executable = iperfExecutable();
   if (!executable) {
     throw new HttpError(422, 'IPERF3_NOT_FOUND', 'iperf3 executable was not found in PATH. Install iperf3 first.');
   }
-  const args = iperfArgs(body);
+  const args = buildIperfInvocation(body);
   const timeout = iperfTimeoutMs(body);
   return new Promise((resolve, reject) => {
     cp.execFile(executable, args, {
@@ -2551,8 +2720,11 @@ function runIperf3(body) {
         reject(new HttpError(502, 'IPERF3_BAD_JSON', `iperf3 did not return valid JSON: ${parseError.message}`));
         return;
       }
-      const analysis = parsed ? analyzeIperfJson(parsed) : null;
-      const report = parsed ? buildIperfReport({ analysis, raw: parsed, metadata: body.metadata || {} }) : '';
+      const analysis = parsed
+        ? analyzeIperfJson(parsed, { role: body.role, reverse: body.reverse, bidirectional: body.bidir })
+        : null;
+      const metadata = iperfReportMetadata(body, executable, args);
+      const report = parsed ? buildIperfReport({ analysis, raw: parsed, metadata }) : '';
       if (error && !parsed) {
         reject(new HttpError(502, 'IPERF3_FAILED', stripAnsi(stderr || error.message)));
         return;
@@ -2560,278 +2732,424 @@ function runIperf3(body) {
       resolve({
         ok: !error,
         command: executable,
+        commandText: buildCommandText(executable, args),
         args,
         exitCode: error && typeof error.code === 'number' ? error.code : 0,
         stderr: stripAnsi(stderr || ''),
         result: parsed,
         analysis,
         report,
+        path: iperfDataPath(body),
       });
     });
   });
 }
 
-function iperfArgs(body) {
-  const mode = String(body.mode || 'client').toLowerCase();
-  const args = [];
-  if (mode === 'server') {
-    args.push('-s');
-    if (body.oneOff !== false) args.push('-1');
-  } else {
-    args.push('-c', requiredString(body.host, 'host'));
+/**
+ * The live run: spawn, parse the JSON event stream, forward every interval.
+ *
+ * iperf3 has two ways to stream. `--json-stream` emits one JSON object per event
+ * (`start`, `interval`, `end`, `error`). Older builds only have `--forceflush`
+ * around a text table, which is parsed by a line reader here — that is the
+ * fallback, not the primary path, and the event stream says which one ran so the
+ * UI can be honest about how live the numbers are.
+ *
+ * Cancellation is the response closing: the page aborts the fetch, `res` emits
+ * `close`, and the child is killed. The end document that did arrive is still
+ * analyzed and sent as a `result` event, so Stop forfeits the remaining time,
+ * not the measurements already taken.
+ */
+function streamIperf3(req, res, body) {
+  const executable = iperfExecutable();
+  if (!executable) {
+    throw new HttpError(422, 'IPERF3_NOT_FOUND', 'iperf3 executable was not found in PATH. Install iperf3 first.');
   }
-  args.push('-J');
-  addPositiveIntegerOption(args, '-p', body.port, 1, 65535);
-  addPositiveNumberOption(args, '-i', body.interval, 0, 3600);
-  if (mode !== 'server') {
-    addPositiveNumberOption(args, '-t', body.duration, 1, 86400);
-    addPositiveNumberOption(args, '-O', body.omit, 0, 3600);
-    addPositiveIntegerOption(args, '-P', body.parallel, 1, 256);
-    addSizeOption(args, '-b', body.bitrate);
-    addSizeOption(args, '-l', body.length);
-    addSizeOption(args, '-w', body.window);
-    addPositiveIntegerOption(args, '--connect-timeout', body.connectTimeoutMs, 1, 600000);
-    if (body.protocol === 'udp') args.push('-u');
-    if (body.protocol === 'sctp') args.push('--sctp');
-    if (body.reverse === true) args.push('-R');
-    if (body.bidir === true) args.push('--bidir');
-    if (body.zerocopy === true) args.push('-Z');
-    if (body.noDelay === true) args.push('-N');
-    if (body.getServerOutput === true) args.push('--get-server-output');
-  }
-  addSafeTextOption(args, '-B', body.bind);
-  addSafeTextOption(args, '-T', body.title);
-  addSafeTextOption(args, '--extra-data', body.extraData);
-  return args;
-}
-
-function addPositiveIntegerOption(args, flag, value, min, max) {
-  if (value === undefined || value === null || value === '') return;
-  const number = Number(value);
-  if (!Number.isInteger(number) || number < min || number > max) {
-    throw new HttpError(400, 'BAD_REQUEST', `${flag} must be an integer in [${min}, ${max}]`);
-  }
-  args.push(flag, String(number));
-}
-
-function addPositiveNumberOption(args, flag, value, min, max) {
-  if (value === undefined || value === null || value === '') return;
-  const number = Number(value);
-  if (!Number.isFinite(number) || number < min || number > max) {
-    throw new HttpError(400, 'BAD_REQUEST', `${flag} must be a number in [${min}, ${max}]`);
-  }
-  args.push(flag, String(number));
-}
-
-function addSizeOption(args, flag, value) {
-  if (value === undefined || value === null || value === '') return;
-  const text = String(value).trim();
-  if (!/^\d+(?:\.\d+)?[kKmMgGtT]?$/.test(text)) {
-    throw new HttpError(400, 'BAD_REQUEST', `${flag} must be a number with optional K/M/G/T suffix`);
-  }
-  args.push(flag, text);
-}
-
-function addSafeTextOption(args, flag, value) {
-  if (value === undefined || value === null || value === '') return;
-  const text = String(value).trim();
-  if (text.length > 256 || /[\u0000-\u001f]/.test(text)) {
-    throw new HttpError(400, 'BAD_REQUEST', `${flag} contains unsupported characters`);
-  }
-  args.push(flag, text);
-}
-
-function iperfTimeoutMs(body) {
-  const seconds = Number(body.duration || 10) + Number(body.omit || 0) + 20;
-  return Math.min(900000, Math.max(15000, Math.ceil(seconds * 1000)));
-}
-
-function analyzeIperfJson(raw) {
-  const intervals = Array.isArray(raw.intervals) ? raw.intervals.map(normalizeIperfInterval).filter(Boolean) : [];
-  const end = raw.end && typeof raw.end === 'object' ? raw.end : {};
-  const start = raw.start && typeof raw.start === 'object' ? raw.start : {};
-  const testStart = start.test_start || {};
-  const summaries = extractIperfSummary(end);
-  const primary = choosePrimaryIperfSummary(summaries);
-  const bitrateSeries = intervals.map((item) => item.bitsPerSecond).filter((value) => Number.isFinite(value));
-  return {
-    version: String(start.version || ''),
-    systemInfo: String(start.system_info || ''),
-    timestamp: start.timestamp || {},
-    protocol: String(testStart.protocol || '').toUpperCase() || inferIperfProtocol(primary),
-    remoteHost: String(testStart.remote_host || ''),
-    port: Number(testStart.server_port || testStart.port || 0) || 0,
-    durationSeconds: Number(testStart.duration || primary.seconds || 0) || 0,
-    reverse: testStart.reverse === 1 || testStart.reverse === true,
-    bidirectional: testStart.bidir === 1 || testStart.bidir === true,
-    parallel: Number(testStart.num_streams || 1) || 1,
-    primary,
-    summaries,
-    intervals,
-    intervalStats: summarizeSeries(bitrateSeries),
-    findings: iperfFindings(primary, intervals),
-    serverOutputText: String(raw.server_output_text || ''),
-    error: raw.error ? String(raw.error) : '',
-  };
-}
-
-function normalizeIperfInterval(interval) {
-  const sum = interval && interval.sum ? interval.sum : null;
-  if (!sum) return null;
-  return {
-    start: Number(sum.start || 0),
-    end: Number(sum.end || 0),
-    seconds: Number(sum.seconds || 0),
-    bytes: Number(sum.bytes || 0),
-    bitsPerSecond: Number(sum.bits_per_second || 0),
-    retransmits: Number(sum.retransmits || 0),
-    jitterMs: Number(sum.jitter_ms || 0),
-    lostPackets: Number(sum.lost_packets || 0),
-    packets: Number(sum.packets || 0),
-    lostPercent: Number(sum.lost_percent || 0),
-    omitted: sum.omitted === true,
-  };
-}
-
-function extractIperfSummary(end) {
-  const candidates = [
-    ['sum', end.sum],
-    ['sum_sent', end.sum_sent],
-    ['sum_received', end.sum_received],
-    ['sum_bidir_reverse', end.sum_bidir_reverse],
-  ];
-  return candidates.filter(([, value]) => value && typeof value === 'object').map(([name, value]) => ({
-    name,
-    sender: value.sender === true,
-    receiver: value.receiver === true,
-    seconds: Number(value.seconds || 0),
-    bytes: Number(value.bytes || 0),
-    bitsPerSecond: Number(value.bits_per_second || 0),
-    retransmits: Number(value.retransmits || 0),
-    jitterMs: Number(value.jitter_ms || 0),
-    lostPackets: Number(value.lost_packets || 0),
-    packets: Number(value.packets || 0),
-    lostPercent: Number(value.lost_percent || 0),
-    omitted: value.omitted === true,
-  }));
-}
-
-function choosePrimaryIperfSummary(summaries) {
-  return summaries.find((item) => item.name === 'sum_received')
-    || summaries.find((item) => item.name === 'sum')
-    || summaries.find((item) => item.receiver)
-    || summaries[0]
-    || { name: 'none', seconds: 0, bytes: 0, bitsPerSecond: 0, retransmits: 0, lostPercent: 0, jitterMs: 0, lostPackets: 0, packets: 0 };
-}
-
-function inferIperfProtocol(summary) {
-  return Number(summary.packets || 0) > 0 || Number(summary.jitterMs || 0) > 0 ? 'UDP' : 'TCP';
-}
-
-function summarizeSeries(values) {
-  if (!values.length) return { min: 0, max: 0, avg: 0, count: 0 };
-  const sum = values.reduce((acc, value) => acc + value, 0);
-  return { min: Math.min(...values), max: Math.max(...values), avg: sum / values.length, count: values.length };
-}
-
-function iperfFindings(primary, intervals) {
-  const findings = [];
-  if (primary.lostPercent > 1) findings.push(`UDP packet loss is ${formatPercent(primary.lostPercent)}, above the 1% warning threshold.`);
-  if (primary.retransmits > 0) findings.push(`TCP retransmits observed: ${primary.retransmits}. Check congestion, errors, window sizing, or path quality.`);
-  const stats = summarizeSeries(intervals.map((item) => item.bitsPerSecond).filter((value) => value > 0));
-  if (stats.avg > 0 && stats.min > 0 && stats.min < stats.avg * 0.7) {
-    findings.push('Throughput has interval dips below 70% of the average; inspect per-interval data for instability.');
-  }
-  if (!findings.length) findings.push('No obvious loss/retransmit anomaly found in the iperf summary.');
-  return findings;
-}
-
-function buildIperfReport({ analysis, raw, metadata = {} }) {
-  const lines = [];
-  const title = String(metadata.title || raw?.start?.test_start?.title || 'iperf3 Report').trim() || 'iperf3 Report';
-  lines.push(`# ${title}`);
-  lines.push('');
-  lines.push(`Generated: ${new Date().toISOString()}`);
-  if (analysis.timestamp?.time) lines.push(`Test time: ${analysis.timestamp.time}`);
-  if (analysis.version) lines.push(`iperf3: ${analysis.version}`);
-  lines.push('');
-  lines.push('## Summary');
-  lines.push('');
-  lines.push(`- Protocol: ${analysis.protocol || 'Unknown'}`);
-  if (analysis.remoteHost) lines.push(`- Remote: ${analysis.remoteHost}${analysis.port ? `:${analysis.port}` : ''}`);
-  lines.push(`- Direction: ${analysis.bidirectional ? 'Bidirectional' : (analysis.reverse ? 'Reverse (server → client)' : 'Client → server')}`);
-  lines.push(`- Parallel streams: ${analysis.parallel}`);
-  lines.push(`- Duration: ${formatSeconds(analysis.durationSeconds || analysis.primary.seconds)}`);
-  lines.push(`- Transfer: ${formatBytes(analysis.primary.bytes)}`);
-  lines.push(`- Bitrate: ${formatBits(analysis.primary.bitsPerSecond)}`);
-  if (analysis.primary.retransmits) lines.push(`- Retransmits: ${analysis.primary.retransmits}`);
-  if (analysis.primary.packets) lines.push(`- Packets: ${analysis.primary.packets}, lost ${analysis.primary.lostPackets} (${formatPercent(analysis.primary.lostPercent)})`);
-  if (analysis.primary.jitterMs) lines.push(`- Jitter: ${formatMs(analysis.primary.jitterMs)}`);
-  lines.push('');
-  lines.push('## Findings');
-  lines.push('');
-  analysis.findings.forEach((finding) => lines.push(`- ${finding}`));
-  lines.push('');
-  if (analysis.intervals.length) {
-    lines.push('## Per-interval Throughput');
-    lines.push('');
-    lines.push('| Interval | Transfer | Bitrate | Retrans | Loss | Jitter |');
-    lines.push('| --- | ---: | ---: | ---: | ---: | ---: |');
-    analysis.intervals.slice(0, 120).forEach((item) => {
-      lines.push(`| ${formatSeconds(item.start)}-${formatSeconds(item.end)} | ${formatBytes(item.bytes)} | ${formatBits(item.bitsPerSecond)} | ${item.retransmits || 0} | ${item.packets ? `${item.lostPackets}/${item.packets} (${formatPercent(item.lostPercent)})` : '—'} | ${item.jitterMs ? formatMs(item.jitterMs) : '—'} |`);
+  // `jsonStream` is asked for explicitly by the page and honoured only when the
+  // binary has the flag. The client runs in text mode with `--forceflush`, which
+  // is what `iperfctl` does too: iperf3's client-side `--json-stream` support is
+  // less dependable than the server's, and the text table carries the same
+  // per-interval numbers. Whichever ran is reported in the `started` event, so
+  // the UI can say how live its numbers are.
+  const caps = iperfStreamCapabilities(executable);
+  const useJsonStream = body.jsonStream === true && caps.jsonStream;
+  const useForceflush = caps.forceflush;
+  let args;
+  try {
+    args = iperfArgs({
+      ...body,
+      jsonStream: useJsonStream,
+      forceflush: useForceflush,
     });
-    if (analysis.intervals.length > 120) lines.push(`\n_Only first 120 intervals shown (${analysis.intervals.length} total)._`);
-    lines.push('');
+  } catch (error) {
+    throw iperfInputError(error.message);
   }
-  if (analysis.error) {
-    lines.push('## iperf Error');
-    lines.push('');
-    lines.push(analysis.error);
-    lines.push('');
+  return new Promise((resolve) => {
+    const emit = beginSse(res);
+    const pathInfo = iperfDataPath(body);
+    const startedAt = Date.now();
+    let finished = false;
+    let cancelled = false;
+    let emittedIntervals = 0;
+    let lastError = '';
+    const child = cp.spawn(executable, args, {
+      windowsHide: true,
+      env: { ...process.env, NO_COLOR: '1', LC_ALL: 'C' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const timeout = setTimeout(() => {
+      if (finished) return;
+      lastError = 'iperf3 timed out.';
+      if (!child.killed) child.kill('SIGTERM');
+    }, iperfStreamTimeoutMs(body));
+
+    res.on('close', () => {
+      if (finished) return;
+      cancelled = true;
+      if (!child.killed) child.kill('SIGTERM');
+      // The child's exit handler still runs, so the promise settles there.
+    });
+
+    emit('started', {
+      command: executable,
+      commandText: buildCommandText(executable, args),
+      args,
+      path: pathInfo,
+      mode: useJsonStream ? 'json-stream' : 'text',
+      live: useJsonStream || useForceflush,
+      startedAt: new Date(startedAt).toISOString(),
+    });
+
+    // One capture buffer per mode. The text reader needs the whole table for
+    // its summary rows; the JSON stream assembler needs every event. Both end up
+    // as one `-J`-shaped document, so the analyzer below has a single input.
+    const textChunks = [];
+    let textBuffer = '';
+    const assembler = useJsonStream ? createJsonStreamAssembler() : null;
+    if (useJsonStream) {
+      pumpIperfJsonStream(child.stdout, {
+        onEvent(event, payload) {
+          const accepted = assembler.push(event, payload);
+          if (!accepted) return;
+          if (accepted === 'start') {
+            const testStart = ((payload && (payload.data || payload)) || {}).test_start || {};
+            emit('peer', {
+              remoteHost: testStart.remote_host || pathInfo.remote.address || '',
+              protocol: testStart.protocol || '',
+            });
+            return;
+          }
+          if (accepted === 'interval') {
+            const interval = assembler.lastInterval();
+            const point = normalizeIperfInterval(interval);
+            if (!point) return;
+            emittedIntervals += 1;
+            emit('interval', {
+              index: emittedIntervals,
+              series: intervalSeries(interval, { reverse: body.direction === 'reverse', bidirectional: body.direction === 'bidir' }),
+              raw: point,
+            });
+          }
+        },
+      });
+    } else {
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => {
+        textChunks.push(chunk);
+        textBuffer += chunk;
+        const lines = textBuffer.split(/\r?\n/);
+        textBuffer = lines.pop();
+        for (const line of lines) {
+          const point = parseIperfTextRow(line);
+          if (!point || point.sender || point.receiver) continue;
+          emittedIntervals += 1;
+          emit('interval', {
+            index: emittedIntervals,
+            series: intervalSeries(point, { reverse: body.direction === 'reverse', bidirectional: body.direction === 'bidir' }),
+            raw: point,
+            text: true,
+          });
+        }
+      });
+    }
+
+    child.stderr.on('data', (chunk) => {
+      const text = stripAnsi(String(chunk || '')).trim();
+      if (!text) return;
+      lastError = text;
+      emit('stderr', { message: text });
+    });
+
+    let settled = false;
+    const finish = (code, signal) => {
+      if (settled) return;
+      settled = true;
+      finished = true;
+      clearTimeout(timeout);
+      // In text mode the summary rows arrive last, so the document is built
+      // once at exit from everything captured; in JSON-stream mode the
+      // assembler already holds the same shape.
+      let doc = null;
+      if (useJsonStream) {
+        doc = assembler.document();
+      } else {
+        doc = parseIperf3TextOutput(textChunks.join('') + textBuffer, {
+          direction: body.direction,
+        }).document;
+      }
+      const analysis = doc
+        ? analyzeIperfJson(doc, { role: body.role, reverse: body.direction === 'reverse', bidirectional: body.direction === 'bidir' })
+        : null;
+      const metadata = iperfReportMetadata(body, executable, args);
+      const report = analysis ? buildIperfReport({ analysis, raw: doc, metadata }) : '';
+      const exitCode = typeof code === 'number' ? code : (cancelled ? 130 : 1);
+      if (analysis) {
+        emit('result', {
+          ok: exitCode === 0 || Boolean(analysis.primary && analysis.primary.bitsPerSecond > 0),
+          command: executable,
+          commandText: buildCommandText(executable, args),
+          args,
+          exitCode,
+          stderr: lastError,
+          result: doc,
+          analysis,
+          report,
+          path: pathInfo,
+          durationMs: Date.now() - startedAt,
+          intervals: emittedIntervals,
+          cancelled,
+        });
+      } else {
+        emit('error', {
+          message: lastError || (signal ? `iperf3 stopped by ${signal}.` : `iperf3 exited with code ${exitCode} before reporting results.`),
+          exitCode,
+          cancelled,
+          intervals: emittedIntervals,
+        });
+      }
+      emit('done', { exitCode, cancelled });
+      if (!res.writableEnded) res.end();
+      resolve();
+    };
+    child.on('error', (error) => {
+      lastError = error.message;
+      finish(1, null);
+    });
+    child.on('close', (code, signal) => finish(code, signal));
+  });
+}
+
+// Capability probing is a process launch; once per stream is enough and the
+// page's status call has usually warmed it already.
+const iperfCapsCache = new Map();
+function iperfStreamCapabilities(executable) {
+  const cached = iperfCapsCache.get(executable);
+  if (cached && Date.now() - cached.at < 60000) return cached.caps;
+  let caps = iperfCapabilitiesFromHelp('');
+  try {
+    const result = cp.spawnSync(executable, ['--help'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+    caps = iperfCapabilitiesFromHelp(String(result.stdout || result.stderr || ''));
+  } catch {
+    caps = iperfCapabilitiesFromHelp('');
   }
-  return `${lines.join('\n')}\n`;
+  iperfCapsCache.set(executable, { at: Date.now(), caps });
+  return caps;
 }
 
-function writeIperfReport(report, body, userDataPath) {
-  const outputPath = body.outputPath
-    ? path.resolve(String(body.outputPath))
-    : path.join(path.resolve(String(body.outputDir || path.join(userDataPath, 'exports'))), `iperf3-report-${formatFileTimestamp(new Date())}.md`);
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  fs.writeFileSync(outputPath, report, 'utf8');
-  return { outputPath, bytes: Buffer.byteLength(report) };
+/**
+ * Reader for `--json-stream`.
+ *
+ * The stream is newline-delimited JSON *or* concatenated objects depending on
+ * the build, and a chunk can split either. So the buffer is scanned with
+ * `JSON.parse` over balanced braces rather than split on newlines: an object is
+ * handed on the moment its closing brace arrives, and a partial object stays
+ * buffered. Each object is tagged by its `event` field.
+ */
+function pumpIperfJsonStream(stream, { onEvent }) {
+  let buffer = '';
+  const flush = () => {
+    for (;;) {
+      const start = buffer.indexOf('{');
+      if (start < 0) { buffer = ''; return; }
+      if (start > 0) buffer = buffer.slice(start);
+      const end = findJsonObjectEnd(buffer);
+      if (end < 0) return;
+      const text = buffer.slice(0, end + 1);
+      buffer = buffer.slice(end + 1);
+      let payload;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        continue;
+      }
+      if (!payload || typeof payload !== 'object') continue;
+      onEvent(String(payload.event || (payload.end ? 'end' : payload.intervals ? 'interval' : 'start')), payload);
+    }
+  };
+  stream.setEncoding('utf8');
+  stream.on('data', (chunk) => {
+    buffer += chunk;
+    flush();
+  });
+  // A truncated final object is a cancelled run, not a parse bug: it is dropped
+  // and the end document that did arrive is what gets analyzed.
 }
 
-function formatBits(value) {
-  const number = Number(value) || 0;
-  const units = ['bps', 'Kbps', 'Mbps', 'Gbps', 'Tbps'];
-  let scaled = number;
-  let unit = 0;
-  while (Math.abs(scaled) >= 1000 && unit < units.length - 1) { scaled /= 1000; unit += 1; }
-  return `${scaled.toFixed(scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2)} ${units[unit]}`;
+function findJsonObjectEnd(text) {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '"') { inString = false; }
+      continue;
+    }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === '{') { depth += 1; continue; }
+    if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
 }
 
-function formatBytes(value) {
-  const number = Number(value) || 0;
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  let scaled = number;
-  let unit = 0;
-  while (Math.abs(scaled) >= 1024 && unit < units.length - 1) { scaled /= 1024; unit += 1; }
-  return `${scaled.toFixed(scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2)} ${units[unit]}`;
+/**
+ * Reader for a build without `--json-stream`: the text table iperf3 prints with
+ * `--forceflush`, one interval line at a time.
+ *
+ * Only the live per-interval rows are fed from here — the summary rows arrive
+ * last and are read as a whole document at exit by the parser in
+ * iperf-model.js, which is the only place that decides totals and directions.
+ */
+const IPERF_TEXT_LINE = /^\[\s*(?:SUM|\d+)\]\s+([\d.]+)-([\d.]+)\s+sec\s+([\d.,]+)\s+([KMG]?Bytes)\s+([\d.,]+)\s+(\S+bits\/sec)(.*)$/;
+const IPERF_BYTE_UNITS = { Bytes: 1, KBytes: 1024, MBytes: 1024 ** 2, GBytes: 1024 ** 3 };
+const IPERF_RATE_UNITS = { 'bits/sec': 1, 'Kbits/sec': 1e3, 'Mbits/sec': 1e6, 'Gbits/sec': 1e9 };
+
+function parseIperfTextInterval(line) {
+  const match = IPERF_TEXT_LINE.exec(String(line || '').trim());
+  if (!match) return null;
+  const rest = match[7] || '';
+  // The summary rows end the table and repeat the totals; they are not intervals.
+  if (/\b(sender|receiver)\b/.test(rest)) return null;
+  const bytes = Math.round(Number(String(match[3]).replace(/,/g, '')) * (IPERF_BYTE_UNITS[match[4]] || 1));
+  const rate = Number(String(match[5]).replace(/,/g, '')) * (IPERF_RATE_UNITS[match[6]] || 1);
+  const point = {
+    start: Number(match[1]),
+    end: Number(match[2]),
+    seconds: Number(match[2]) - Number(match[1]),
+    bytes,
+    bitsPerSecond: rate,
+    retransmits: 0,
+    jitterMs: 0,
+    lostPackets: 0,
+    packets: 0,
+    lostPercent: 0,
+    omitted: false,
+    sender: false,
+    receiver: false,
+    streams: [],
+  };
+  if (/\bms\b/.test(rest)) {
+    const jitter = /([\d.]+)\s*ms/.exec(rest);
+    if (jitter) point.jitterMs = Number(jitter[1]);
+    const loss = /(\d+)\/(\d+)\s*\(([\d.]+)%\)/.exec(rest);
+    if (loss) {
+      point.lostPackets = Number(loss[1]);
+      point.packets = Number(loss[2]);
+      point.lostPercent = Number(loss[3]);
+    }
+  } else {
+    const retrans = /\s(\d+)\s*$/.exec(rest);
+    if (retrans) point.retransmits = Number(retrans[1]);
+  }
+  return point;
 }
 
-function formatPercent(value) {
-  const number = Number(value) || 0;
-  return `${number.toFixed(number >= 10 ? 1 : 2)}%`;
+/** A connection attempt, for "is the server actually listening". */
+function probeIperfPeer(host, port, timeoutMs) {
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    const socket = net.connect({ host, port });
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve({ host, port, latencyMs: Date.now() - startedAt, ...result });
+    };
+    socket.setTimeout(Math.min(10000, Math.max(500, timeoutMs)));
+    socket.once('connect', () => finish({ reachable: true, listening: true, message: 'TCP connection accepted — an iperf3 server (or another listener) is on this port.' }));
+    socket.once('timeout', () => finish({ reachable: false, listening: false, message: `No answer within ${Math.round(timeoutMs / 1000)}s. Check the address, routing and firewall.` }));
+    socket.once('error', (error) => {
+      const code = String(error.code || '');
+      if (code === 'ECONNREFUSED') {
+        finish({ reachable: true, listening: false, message: 'Host answered but refused the port. Start `iperf3 -s` on the peer.' });
+        return;
+      }
+      if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+        finish({ reachable: false, listening: false, message: `Host name did not resolve (${code}).` });
+        return;
+      }
+      if (code === 'EHOSTUNREACH' || code === 'ENETUNREACH') {
+        finish({ reachable: false, listening: false, message: 'No route to the peer. Check the cable, interface and route table.' });
+        return;
+      }
+      finish({ reachable: false, listening: false, message: error.message || code || 'Connection failed.' });
+    });
+  });
 }
 
-function formatSeconds(value) {
-  const number = Number(value) || 0;
-  return `${number.toFixed(number >= 10 ? 1 : 2)}s`;
+/**
+ * The data path, as one object carried through the run, the analysis and the
+ * report. It is deliberately descriptive rather than authoritative: `local` is
+ * always this machine, `remote` is whatever the user typed, and `direction`
+ * decides which flow is the measured one.
+ */
+function iperfDataPath(body = {}) {
+  const mode = String(body.mode || 'client').toLowerCase() === 'server' ? 'server' : 'client';
+  const direction = ['reverse', 'bidir'].includes(String(body.direction || '')) ? String(body.direction) : 'forward';
+  const peerCommand = iperfPeerCommand(body, {
+    localAddress: (localAddressList()[0] || {}).address || '',
+  });
+  return {
+    local: {
+      label: 'This machine',
+      address: String(body.bind || '').trim() || (mode === 'server' ? (localAddressList()[0] || {}).address || '' : ''),
+      role: mode,
+    },
+    remote: {
+      label: String(body.remoteLabel || 'Peer').trim() || 'Peer',
+      address: String(body.host || '').trim(),
+      role: mode === 'server' ? 'client' : 'server',
+    },
+    link: String(body.link || '').trim(),
+    direction,
+    directionText: iperfDirectionText({ mode, direction, protocol: body.protocol }),
+    peerCommand,
+    protocol: String(body.protocol || 'tcp').toLowerCase(),
+    port: Number(body.port) || 5201,
+  };
 }
 
-function formatMs(value) {
-  const number = Number(value) || 0;
-  return `${number.toFixed(number >= 10 ? 1 : 2)} ms`;
+function iperfDirectionText({ mode, direction, protocol }) {
+  const local = mode === 'server' ? 'this machine (server)' : 'this machine (client)';
+  const peer = mode === 'server' ? 'the peer (client)' : 'the peer (server)';
+  if (direction === 'bidir') return `Both directions at once: ${local} ↔ ${peer}.`;
+  if (direction === 'reverse') return `Peer → this machine: ${peer} sends, ${local} receives.`;
+  if (mode === 'server') return `Peer → this machine: ${peer} sends, ${local} receives.`;
+  if (protocol === 'udp') return `This machine → peer: ${local} sends UDP, ${peer} measures loss and jitter.`;
+  return `This machine → peer: ${local} sends, ${peer} receives.`;
+}
+
+function iperfReportMetadata(body, executable, args) {
+  return {
+    title: body.title ? String(body.title) : '',
+    command: buildCommandText(executable, args),
+    path: iperfDataPath(body),
+  };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

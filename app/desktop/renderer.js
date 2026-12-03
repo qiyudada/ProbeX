@@ -1315,28 +1315,65 @@ const els = {
   fxDeleteRemote: document.getElementById('fx-delete-remote'),
   fxDeleteBtn: document.getElementById('fx-delete-btn'),
   fxDeleteOutput: document.getElementById('fx-delete-output'),
-  // iPerf3
+  // iPerf3. The page is a measurement workflow, so the elements follow it:
+  // environment (can a test run?), path (which endpoints, which way), settings,
+  // the live result, and the record.
   iperfHeadStatus: document.getElementById('iperf-head-status'),
   iperfStatus: document.getElementById('iperf-status'),
   iperfStatusBtn: document.getElementById('iperf-status-btn'),
+  iperfEnv: document.getElementById('iperf-env'),
+  iperfEnvDetail: document.getElementById('iperf-env-detail'),
+  iperfEnvHelpers: document.getElementById('iperf-env-helpers'),
+  iperfInstall: document.getElementById('iperf-install'),
+  iperfInstallNote: document.getElementById('iperf-install-note'),
+  iperfInstallCommands: document.getElementById('iperf-install-commands'),
+  iperfRole: document.getElementById('iperf-role'),
+  iperfBind: document.getElementById('iperf-bind'),
   iperfHost: document.getElementById('iperf-host'),
   iperfPort: document.getElementById('iperf-port'),
+  iperfRemoteLabel: document.getElementById('iperf-remote-label'),
+  iperfLink: document.getElementById('iperf-link'),
+  iperfPathSummary: document.getElementById('iperf-path-summary'),
+  iperfProbeBtn: document.getElementById('iperf-probe-btn'),
+  iperfProbeStatus: document.getElementById('iperf-probe-status'),
+  iperfDirection: document.getElementById('iperf-direction'),
   iperfProtocol: document.getElementById('iperf-protocol'),
   iperfDuration: document.getElementById('iperf-duration'),
   iperfInterval: document.getElementById('iperf-interval'),
   iperfParallel: document.getElementById('iperf-parallel'),
   iperfBitrate: document.getElementById('iperf-bitrate'),
+  iperfBitrateLabel: document.getElementById('iperf-bitrate-label'),
   iperfOmit: document.getElementById('iperf-omit'),
-  iperfReverse: document.getElementById('iperf-reverse'),
-  iperfBidir: document.getElementById('iperf-bidir'),
+  iperfTitle: document.getElementById('iperf-title'),
   iperfZerocopy: document.getElementById('iperf-zerocopy'),
   iperfRunBtn: document.getElementById('iperf-run-btn'),
+  iperfStopBtn: document.getElementById('iperf-stop-btn'),
+  iperfRunStatus: document.getElementById('iperf-run-status'),
+  iperfProgress: document.getElementById('iperf-progress'),
+  iperfProgressBar: document.getElementById('iperf-progress-bar'),
+  iperfProgressLabel: document.getElementById('iperf-progress-label'),
+  iperfCommand: document.getElementById('iperf-command'),
+  iperfPeerCommand: document.getElementById('iperf-peer-command'),
+  iperfCopyCommand: document.getElementById('iperf-copy-command'),
+  iperfCopyPeer: document.getElementById('iperf-copy-peer'),
+  iperfResultMeta: document.getElementById('iperf-result-meta'),
+  iperfSummary: document.getElementById('iperf-summary'),
+  iperfFlows: document.getElementById('iperf-flows'),
+  iperfFindings: document.getElementById('iperf-findings'),
+  iperfChartBlock: document.getElementById('iperf-chart-block'),
+  iperfChart: document.getElementById('iperf-chart'),
+  iperfChartLegend: document.getElementById('iperf-chart-legend'),
+  iperfChartTooltip: document.getElementById('iperf-chart-tooltip'),
+  iperfChartTableToggle: document.getElementById('iperf-chart-table-toggle'),
+  iperfChartTableWrap: document.getElementById('iperf-chart-table-wrap'),
+  iperfIntervalTable: document.getElementById('iperf-interval-table'),
   iperfJsonInput: document.getElementById('iperf-json-input'),
   iperfParseJson: document.getElementById('iperf-parse-json'),
   iperfClear: document.getElementById('iperf-clear'),
   iperfCopyReport: document.getElementById('iperf-copy-report'),
   iperfDownloadReport: document.getElementById('iperf-download-report'),
-  iperfSummary: document.getElementById('iperf-summary'),
+  iperfSaveReport: document.getElementById('iperf-save-report'),
+  iperfOpenExports: document.getElementById('iperf-open-exports'),
   iperfReport: document.getElementById('iperf-report'),
   // Remote file editor
   editorPath: document.getElementById('editor-path'),
@@ -4217,6 +4254,11 @@ function initWindowResizeHandler() {
     applyAnalysisDockChrome();
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(fitAllTerminals, RESIZE_DEBOUNCE_MS);
+    // The throughput chart is an SVG sized from its host's client box, so a
+    // resize has to redraw it — a viewBox does not rescale an explicit width.
+    if (state.iperf?.chartSeries?.length && state.activeTab === 'iperf') {
+      renderIperfChart(state.iperf.chartSeries);
+    }
   });
 }
 
@@ -11676,8 +11718,17 @@ function setActiveTab(tab) {
   highlightRailAction(nextTab);
   // Every route into the mode — rail, app menu, command palette — lands here,
   // so the availability probe lives here too rather than on one entry point.
-  if (nextTab === 'iperf' && !state.iperfStatusChecked) {
+  if (nextTab === 'iperf' && !iperfState().statusChecked) {
     void refreshIperfStatus();
+  }
+  if (nextTab === 'iperf') {
+    // The result card and the chart are already painted; a visit just has to
+    // redraw the command preview (it follows the form, not the tab) and give the
+    // chart its real width, which is zero while the panel is display:none.
+    syncIperfCommand();
+    if (iperfState().chartSeries?.length) {
+      renderIperfChart(iperfState().chartSeries);
+    }
   }
   // First visit loads; later visits reuse what is already on screen, because the
   // backend caches for 15s and a rescan on every tab switch would be a bus read
@@ -12788,83 +12839,982 @@ async function requestJson(pathname, options = {}) {
 }
 
 // ── iPerf3 ───────────────────────────────────────────────────────────────
+//
+// The page is a measurement workflow, not a form: environment → data path →
+// settings → live result → record. Two rules decide what it shows.
+//
+//   * The app measures nothing itself. Every number comes from iperf3's JSON
+//     or text output, the command that produced it is on screen, and the
+//     analysis is the server's (iperf-model.js) — the renderer formats and
+//     arranges, it does not reinterpret.
+//   * A number is shown next to the direction it belongs to. The flow chips in
+//     the result are named "client → server" / "server → client"; the path card
+//     says which end is this machine. Nothing here calls a direction "up" or
+//     "down" without the endpoints saying so.
+
+// The two flow series. Validated categorical slots 1 and 2 (blue, orange) on
+// this dark surface; the same values are in styles-iperf.css, and the legend and
+// chart read them from here so the two cannot drift.
+const IPERF_FLOW_COLORS = { forward: '#338ced', backward: '#e76624', combined: '#8b99ac' };
+
+const IPERF_FLOW_LABELS = {
+  clientToServer: 'Client → server',
+  serverToClient: 'Server → client',
+};
+
+function iperfElements() {
+  return els;
+}
 
 function bindIperfUi() {
   els.iperfStatusBtn?.addEventListener('click', () => void refreshIperfStatus());
   els.iperfRunBtn?.addEventListener('click', () => void runIperfTest());
+  els.iperfStopBtn?.addEventListener('click', () => stopIperfTest());
   els.iperfParseJson?.addEventListener('click', () => void parseIperfJsonReport());
-  els.iperfClear?.addEventListener('click', clearIperfReport);
+  els.iperfClear?.addEventListener('click', () => clearIperfReport());
   els.iperfCopyReport?.addEventListener('click', () => void copyIperfReport());
   els.iperfDownloadReport?.addEventListener('click', () => downloadIperfReport());
+  els.iperfSaveReport?.addEventListener('click', () => void saveIperfReport());
+  els.iperfOpenExports?.addEventListener('click', () => void openIperfExports());
+  els.iperfCopyCommand?.addEventListener('click', () => {
+    writeClipboardText(String(state.iperf.command || ''));
+    setIperfRunStatus('Command copied', 'ok');
+  });
+  els.iperfCopyPeer?.addEventListener('click', () => {
+    writeClipboardText(String(state.iperf.peerCommand || ''));
+    setIperfRunStatus('Peer command copied', 'ok');
+  });
+  els.iperfProbeBtn?.addEventListener('click', () => void probeIperfPeer());
+  els.iperfChartTableToggle?.addEventListener('click', () => setIperfChartTableVisible(!state.iperf.chartTable));
+  // Every input that changes the path or the command redraws the summary, so
+  // what is about to be sent is always the thing on screen.
+  for (const element of [
+    els.iperfRole, els.iperfBind, els.iperfHost, els.iperfPort, els.iperfRemoteLabel,
+    els.iperfLink, els.iperfDirection, els.iperfProtocol, els.iperfDuration, els.iperfInterval,
+    els.iperfParallel, els.iperfBitrate, els.iperfOmit, els.iperfTitle, els.iperfZerocopy,
+  ]) {
+    element?.addEventListener('change', () => {
+      syncIperfCommand();
+    });
+    element?.addEventListener('input', () => {
+      syncIperfCommand();
+    });
+  }
 }
 
+function iperfState() {
+  state.iperf = state.iperf || {
+    statusChecked: false,
+    available: false,
+    status: null,
+    running: false,
+    controller: null,
+    lastAnalysis: null,
+    lastReport: '',
+    lastCommand: '',
+    lastPath: null,
+    liveSeries: [],
+    liveStartedAt: 0,
+    liveDurationMs: 0,
+    chartTable: false,
+    lastError: '',
+  };
+  return state.iperf;
+}
+
+// ── environment ──────────────────────────────────────────────────────
+
 async function refreshIperfStatus() {
+  const iperf = iperfState();
   setIperfStatus('Checking iperf3…', 'muted');
+  setIperfEnv('pending', 'Checking iperf3…');
   try {
     const status = await requestJson('/api/iperf/status');
-    state.iperfStatusChecked = true;
-    state.iperfAvailable = status.available === true;
+    iperf.statusChecked = true;
+    iperf.available = status.available === true;
+    iperf.status = status;
+    renderIperfEnvironment(status);
+    const versionText = status.versionInfo?.text || status.version || '';
     if (status.available) {
-      setIperfStatus(status.version || status.executable || 'iperf3 available', 'ok');
-      return;
+      const recommended = status.versionInfo?.recommended === false
+        ? ' · older than 3.7: live per-second progress may be unavailable'
+        : '';
+      setIperfStatus(`iperf3 ready${versionText ? ` · ${versionText}` : ''}`, 'ok');
+      setIperfEnv('ok', `${versionText || 'iperf3'} · ${status.executable}${recommended}`, status.versionInfo?.recommended === false ? 'warn' : 'ok');
+    } else {
+      setIperfStatus(status.message || 'iperf3 not found', 'error');
+      setIperfEnv('error', status.message || 'iperf3 was not found on PATH');
     }
-    setIperfStatus(status.message || 'iperf3 not found', 'error');
   } catch (error) {
+    iperf.statusChecked = false;
     setIperfStatus(`Check failed: ${error.message}`, 'error');
+    setIperfEnv('error', `Environment check failed: ${error.message}`);
   }
+  syncIperfCommand();
+}
+
+function setIperfEnv(level, detail, tone) {
+  if (els.iperfEnv) {
+    els.iperfEnv.classList.toggle('is-ok', level === 'ok' && tone !== 'warn');
+    els.iperfEnv.classList.toggle('is-warn', level === 'warn' || tone === 'warn');
+    els.iperfEnv.classList.toggle('is-error', level === 'error');
+  }
+  if (els.iperfEnvDetail) els.iperfEnvDetail.textContent = String(detail || '');
+}
+
+function renderIperfEnvironment(status) {
+  const iperf = iperfState();
+  // The helper tools are what the endpoint choices depend on: ssh for a remote
+  // endpoint, adb for a device endpoint. Saying which is missing is more useful
+  // than disabling the control with no explanation.
+  if (els.iperfEnvHelpers) {
+    const helpers = status.helpers || {};
+    const parts = [
+      ['ssh', helpers.ssh],
+      ['sshpass', helpers.sshpass],
+      ['adb', helpers.adb],
+    ].map(([name, present]) => `<span class="${present ? 'iperf-helper-ok' : 'iperf-helper-missing'}" title="${escapeHtml(name + (present ? ' found' : ' not found'))}">${escapeHtml(name)}${present ? '' : ' ✗'}</span>`);
+    els.iperfEnvHelpers.innerHTML = parts.join('');
+  }
+  if (els.iperfInstall) {
+    const show = status.available === false && status.install;
+    els.iperfInstall.classList.toggle('hidden', !show);
+    if (show) renderIperfInstallPlan(status.install);
+  }
+  // The local-address picker: "Auto" plus every non-loopback IPv4, interface
+  // first because that is how the user thinks about which NIC to bind.
+  if (els.iperfBind) {
+    const current = String(els.iperfBind.value || '');
+    const options = ['<option value="">Auto</option>'].concat(
+      (status.localAddresses || []).map((entry) => `<option value="${escapeHtml(entry.address)}">${escapeHtml(entry.name)} · ${escapeHtml(entry.address)}</option>`)
+    );
+    els.iperfBind.innerHTML = options.join('');
+    els.iperfBind.value = (status.localAddresses || []).some((entry) => entry.address === current) ? current : '';
+  }
+  iperfState().localAddresses = status.localAddresses || [];
+}
+
+function renderIperfInstallPlan(plan) {
+  if (els.iperfInstallNote) els.iperfInstallNote.textContent = plan.note || '';
+  if (!els.iperfInstallCommands) return;
+  els.iperfInstallCommands.innerHTML = (plan.commands || []).map((entry) => {
+    if (!entry.command) {
+      return `<div class="iperf-install-command">`
+        + `<span class="iperf-install-command-label">${escapeHtml(entry.label)}</span>`
+        + `<span class="iperf-install-command-note">${escapeHtml(entry.note || '')}</span>`
+        + `</div>`;
+    }
+    return `<div class="iperf-install-command">`
+      + `<span class="iperf-install-command-label">${escapeHtml(entry.label)}</span>`
+      + `<code>${escapeHtml(entry.command)}</code>`
+      + `<button class="icon-btn" type="button" data-iperf-copy-install="${escapeHtml(entry.command)}" title="Copy command"><svg class="icon"><use href="#i-copy"/></svg></button>`
+      + (entry.note ? `<span class="iperf-install-command-note">${escapeHtml(entry.note)}</span>` : '')
+      + `</div>`;
+  }).join('');
+  els.iperfInstallCommands.querySelectorAll?.('[data-iperf-copy-install]').forEach((button) => {
+    button.addEventListener('click', () => writeClipboardText(button.getAttribute('data-iperf-copy-install') || ''));
+  });
 }
 
 function setIperfStatus(text, level) {
   const value = String(text || '');
-  if (els.iperfStatus) {
-    els.iperfStatus.textContent = value;
-    els.iperfStatus.classList.toggle('is-error', level === 'error');
-    els.iperfStatus.classList.toggle('is-ok', level === 'ok');
-  }
-  if (els.iperfHeadStatus) {
-    els.iperfHeadStatus.textContent = value;
-    els.iperfHeadStatus.classList.toggle('is-error', level === 'error');
-    els.iperfHeadStatus.classList.toggle('is-ok', level === 'ok');
+  for (const element of [els.iperfStatus, els.iperfHeadStatus]) {
+    if (!element) continue;
+    element.textContent = value;
+    element.classList.toggle('is-error', level === 'error');
+    element.classList.toggle('is-ok', level === 'ok');
+    element.classList.toggle('is-muted', level === 'muted');
   }
 }
 
+// ── data path and command ────────────────────────────────────────────
+
+/** The request body for /api/iperf/*, shared by the run, the preview and the probe. */
 function iperfRequestBody() {
   const protocol = String(els.iperfProtocol?.value || 'tcp');
+  const direction = String(els.iperfDirection?.value || 'forward');
+  const mode = String(els.iperfRole?.value || 'client') === 'server' ? 'server' : 'client';
   const body = {
-    mode: 'client',
+    mode,
+    role: mode,
     host: String(els.iperfHost?.value || '').trim(),
+    remoteLabel: String(els.iperfRemoteLabel?.value || '').trim(),
+    link: String(els.iperfLink?.value || '').trim(),
     port: Number(els.iperfPort?.value || 5201),
+    bind: String(els.iperfBind?.value || '').trim(),
     protocol,
+    direction,
     duration: Number(els.iperfDuration?.value || 10),
     interval: Number(els.iperfInterval?.value || 1),
     parallel: Number(els.iperfParallel?.value || 1),
     omit: Number(els.iperfOmit?.value || 0),
-    reverse: Boolean(els.iperfReverse?.checked),
-    bidir: Boolean(els.iperfBidir?.checked),
+    title: String(els.iperfTitle?.value || '').trim(),
     zerocopy: Boolean(els.iperfZerocopy?.checked),
   };
+  if (mode === 'server') {
+    // The server form waits for one client and stops; a long-lived listener is
+    // a different tool (the CLI / iperfctl), not this page's job.
+    body.oneOff = true;
+    body.waitTimeoutMs = Math.max(60000, (Number(body.duration) || 10) * 60000);
+    delete body.direction;
+  }
   const bitrate = String(els.iperfBitrate?.value || '').trim();
   if (protocol === 'udp' && bitrate) body.bitrate = bitrate;
+  // A TCP run with a bitrate is a rate limit, not an error — iperf3 accepts -b
+  // there too, so it is passed through only when the user typed one.
+  if (protocol !== 'udp' && bitrate && body.rateLimit !== false) body.bitrate = bitrate;
   return body;
 }
 
-async function runIperfTest() {
+/**
+ * Redraws the path summary and both command previews.
+ *
+ * The client argv is built here as a *preview* only; the server builds the
+ * authoritative argv and returns it in the `started` event, which then replaces
+ * this text. Keeping a preview means the user can inspect the command before a
+ * test starts, which is the point of showing it at all.
+ */
+function syncIperfCommand() {
+  const body = iperfRequestBody();
+  const isServer = body.mode === 'server';
+  if (els.iperfDirection) els.iperfDirection.disabled = isServer;
+  if (els.iperfBitrateLabel) els.iperfBitrateLabel.textContent = body.protocol === 'udp' ? 'UDP bitrate' : 'Rate limit (optional)';
+  const local = (iperfState().localAddresses || [])[0] || null;
+  const localText = body.bind || (local ? local.address : 'this machine');
+  const peerText = body.host || (isServer ? '<peer address>' : '<peer host>');
+  if (isServer) {
+    setIperfPathSummary(`<strong>Peer client</strong> → <strong>this machine (server)</strong> · ${escapeHtml(peerText)} → ${escapeHtml(localText)}`);
+  } else if (body.direction === 'bidir') {
+    setIperfPathSummary(`<strong>Client</strong> ↔ <strong>Server</strong> · this machine ↔ ${escapeHtml(peerText)} · both directions at once`);
+  } else if (body.direction === 'reverse') {
+    setIperfPathSummary(`<strong>Server → client</strong> · ${escapeHtml(peerText)} → this machine · <span class="iperf-path-dir">reverse</span>`);
+  } else {
+    setIperfPathSummary(`<strong>Client → server</strong> · this machine → ${escapeHtml(peerText)} · <span class="iperf-path-dir">forward</span>`);
+  }
+  const command = iperfPreviewCommand(body);
+  const peer = iperfPreviewPeerCommand(body);
+  if (els.iperfCommand) els.iperfCommand.textContent = command;
+  if (els.iperfPeerCommand) els.iperfPeerCommand.textContent = peer;
+  iperfState().command = command;
+  iperfState().peerCommand = peer;
+  if (els.iperfProbeBtn) els.iperfProbeBtn.disabled = isServer || !body.host;
+}
+
+function setIperfPathSummary(html) {
+  if (els.iperfPathSummary) els.iperfPathSummary.innerHTML = html;
+}
+
+function iperfPreviewArgs(body) {
+  const args = body.mode === 'server' ? ['-s', '-1'] : ['-c', body.host || '<peer>'];
+  args.push('-J', '-p', String(body.port));
+  if (body.mode !== 'server') {
+    args.push('-t', String(body.duration), '-i', String(body.interval));
+    if (body.parallel > 1) args.push('-P', String(body.parallel));
+    if (body.omit > 0) args.push('-O', String(body.omit));
+    if (body.protocol === 'udp') args.push('-u');
+    if (body.protocol === 'sctp') args.push('--sctp');
+    if (body.bitrate) args.push('-b', body.bitrate);
+    if (body.direction === 'bidir') args.push('--bidir');
+    else if (body.direction === 'reverse') args.push('-R');
+    if (body.zerocopy) args.push('-Z');
+    if (body.title) args.push('-T', body.title);
+  }
+  if (body.bind) args.push('-B', body.bind);
+  return args;
+}
+
+function iperfPreviewCommand(body) {
+  return ['iperf3'].concat(iperfPreviewArgs(body)).map(iperfShellArg).join(' ');
+}
+
+/** The command the peer must run — the other half of the path. */
+function iperfPreviewPeerCommand(body) {
+  if (body.mode === 'server') {
+    const local = body.bind || ((iperfState().localAddresses || [])[0] || {}).address || '<this-machine-ip>';
+    const args = ['-c', local, '-p', String(body.port), '-t', String(body.duration)];
+    if (body.parallel > 1) args.push('-P', String(body.parallel));
+    if (body.protocol === 'udp') {
+      args.push('-u');
+      if (body.bitrate) args.push('-b', body.bitrate);
+    } else if (body.protocol === 'sctp') {
+      args.push('--sctp');
+    }
+    if (body.direction === 'reverse') args.push('-R');
+    if (body.direction === 'bidir') args.push('--bidir');
+    return ['iperf3'].concat(args).map(iperfShellArg).join(' ');
+  }
+  const args = ['-s', '-p', String(body.port)];
+  if (body.protocol === 'sctp') args.push('--sctp');
+  return ['iperf3'].concat(args).map(iperfShellArg).join(' ');
+}
+
+function iperfShellArg(value) {
+  const text = String(value);
+  return /^[A-Za-z0-9_./:=+@%-]+$/.test(text) ? text : `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
+async function probeIperfPeer() {
   const body = iperfRequestBody();
   if (!body.host) {
+    setIperfProbeStatus('Enter the peer host first.', 'error');
+    els.iperfHost?.focus();
+    return;
+  }
+  setIperfProbeStatus('Probing…', 'muted');
+  try {
+    const result = await requestJson('/api/iperf/probe', {
+      method: 'POST',
+      body: { host: body.host, port: body.port, connectTimeoutMs: 3000 },
+    });
+    const tone = result.listening ? 'ok' : (result.reachable ? 'warn' : 'error');
+    const latency = Number.isFinite(result.latencyMs) ? ` · ${result.latencyMs} ms` : '';
+    setIperfProbeStatus(`${result.message}${latency}`, tone);
+  } catch (error) {
+    setIperfProbeStatus(`Probe failed: ${error.message}`, 'error');
+  }
+}
+
+function setIperfProbeStatus(text, tone) {
+  if (!els.iperfProbeStatus) return;
+  els.iperfProbeStatus.textContent = String(text || '');
+  els.iperfProbeStatus.classList.toggle('is-ok', tone === 'ok');
+  els.iperfProbeStatus.classList.toggle('is-warn', tone === 'warn');
+  els.iperfProbeStatus.classList.toggle('is-error', tone === 'error');
+}
+
+// ── run ──────────────────────────────────────────────────────────────
+
+async function runIperfTest() {
+  const iperf = iperfState();
+  if (iperf.running) return;
+  const body = iperfRequestBody();
+  if (body.mode === 'client' && !body.host) {
     renderIperfError('Server Host is required.');
     els.iperfHost?.focus();
     return;
   }
-  setIperfBusy(true, 'Running iperf3…');
+  if (body.mode === 'server' && !body.host) {
+    // A server needs no host, but the peer command needs to name this machine;
+    // without an address the page would show a command the peer cannot use.
+    const local = body.bind || ((iperf.localAddresses || [])[0] || {}).address || '';
+    if (!local) {
+      renderIperfError('Pick a local address first: the peer needs one to connect to.');
+      els.iperfBind?.focus();
+      return;
+    }
+  }
+  startIperfRun(body);
+}
+
+function startIperfRun(body) {
+  const iperf = iperfState();
+  iperf.running = true;
+  iperf.lastError = '';
+  iperf.liveSeries = [];
+  iperf.liveStartedAt = Date.now();
+  iperf.liveDurationMs = Math.max(1000, (Number(body.duration) || 10) * 1000);
+  setIperfRunningUi(true, body.mode === 'server' ? 'Waiting for the peer…' : 'Connecting…');
+  renderIperfEmptyResult('Test running…');
+  showIperfProgress(0);
+  const controller = new AbortController();
+  iperf.controller = controller;
+  let terminalEvent = null;
+  requestSseStream('/api/iperf/stream', body, {
+    signal: controller.signal,
+    onEvent(event, data) {
+      if (event === 'started') {
+        iperf.lastPath = data?.path || null;
+        if (data?.commandText && els.iperfCommand) els.iperfCommand.textContent = data.commandText;
+        setIperfRunStatus(data?.live ? 'Running · live' : 'Running · progress at the end', 'running');
+        showIperfProgress(0);
+        return;
+      }
+      if (event === 'peer') {
+        if (data?.remoteHost && els.iperfResultMeta) {
+          els.iperfResultMeta.textContent = `Connected to ${data.remoteHost}${data.protocol ? ` · ${data.protocol}` : ''}`;
+        }
+        return;
+      }
+      if (event === 'interval') {
+        appendIperfLiveInterval(data);
+        return;
+      }
+      if (event === 'stderr' && data?.message) {
+        // iperf3 writes its progress to stderr in text mode; it is shown as the
+        // run status rather than treated as an error on its own.
+        if (data.message) setIperfRunStatus(String(data.message).slice(0, 140), 'running');
+        return;
+      }
+      if (event === 'result') {
+        terminalEvent = { event, data };
+        return;
+      }
+      if (event === 'error') {
+        terminalEvent = { event, data };
+        return;
+      }
+      if (event === 'done') {
+        terminalEvent = terminalEvent || { event, data };
+      }
+    },
+  }).then(() => {
+    iperf.running = false;
+    iperf.controller = null;
+    setIperfRunningUi(false);
+    hideIperfProgress();
+    if (terminalEvent?.event === 'result' && terminalEvent.data?.analysis) {
+      renderIperfResult(terminalEvent.data);
+      const cancelled = terminalEvent.data.cancelled === true;
+      setIperfRunStatus(cancelled ? 'Stopped — partial result kept' : 'Completed', cancelled ? 'ok' : 'ok');
+      setIperfStatus(cancelled ? 'Stopped · partial result' : `Completed · ${terminalEvent.data.exitCode === 0 ? 'exit 0' : `exit ${terminalEvent.data.exitCode}`}`, 'ok');
+    } else {
+      const message = terminalEvent?.data?.message || iperf.lastError || 'iperf3 ended without results.';
+      iperf.lastError = message;
+      renderIperfError(message);
+      setIperfRunStatus('Failed', 'error');
+      setIperfStatus(message, 'error');
+    }
+  }).catch((error) => {
+    iperf.running = false;
+    iperf.controller = null;
+    setIperfRunningUi(false);
+    hideIperfProgress();
+    if (error && error.name === 'AbortError') {
+      // The user pressed Stop: whatever arrived before the abort is already in
+      // the chart and stays there, with the status saying it is partial.
+      setIperfRunStatus('Stopped — no result document', 'error');
+      setIperfStatus('Stopped', 'error');
+      if (!iperf.lastAnalysis) renderIperfError('Stopped before iperf3 reported a result.');
+      return;
+    }
+    iperf.lastError = error.message || String(error);
+    renderIperfError(`iperf3 failed: ${iperf.lastError}`);
+    setIperfRunStatus('Failed', 'error');
+    setIperfStatus(`Run failed: ${iperf.lastError}`, 'error');
+  });
+}
+
+function stopIperfTest() {
+  const iperf = iperfState();
+  if (!iperf.running) return;
+  setIperfRunStatus('Stopping…', 'running');
+  // Aborting the fetch closes the response, which is what tells the server to
+  // kill the child; the end document it already produced is still analyzed.
+  iperf.controller?.abort();
+}
+
+function appendIperfLiveInterval(data) {
+  const iperf = iperfState();
+  const series = data?.series || null;
+  if (!series) return;
+  iperf.liveSeries.push(series);
+  const elapsed = Math.max(0, (Date.now() - iperf.liveStartedAt) / 1000);
+  const progress = Math.min(100, Math.round((elapsed / (iperf.liveDurationMs / 1000)) * 100));
+  showIperfProgress(progress, `${progress}% · ${formatIperfBits(series.clientToServer + series.serverToClient)}`);
+  renderIperfLiveSummary(series, iperf.liveSeries.length);
+  setIperfChartData(iperf.liveSeries, { live: true });
+}
+
+// ── result rendering ─────────────────────────────────────────────────
+
+function renderIperfEmptyResult(message) {
+  if (els.iperfSummary) els.iperfSummary.textContent = message;
+  if (els.iperfFlows) els.iperfFlows.classList.add('hidden');
+  if (els.iperfFindings) els.iperfFindings.innerHTML = '';
+  if (els.iperfChartBlock) els.iperfChartBlock.classList.add('hidden');
+  if (els.iperfResultMeta) els.iperfResultMeta.textContent = 'No test yet';
+  setIperfReportActions(false);
+}
+
+function renderIperfLiveSummary(series, count) {
+  const iperf = iperfState();
+  const last = series;
+  const total = last.clientToServer + last.serverToClient;
+  const dataPath = iperf.lastPath || iperfDataPathFromForm();
+  if (els.iperfSummary) {
+    els.iperfSummary.innerHTML = [
+      '<div class="iperf-kpi-row">',
+      iperfKpi('Live throughput', formatIperfBits(total), { headline: true, sub: `${count} interval${count === 1 ? '' : 's'}` }),
+      iperfKpi('Client → server', formatIperfBits(last.clientToServer), { sub: last.combined ? 'combined with reverse' : '' }),
+      iperfKpi('Server → client', formatIperfBits(last.serverToClient)),
+      '</div>',
+    ].join('');
+  }
+  if (els.iperfFlows) {
+    els.iperfFlows.classList.add('hidden');
+  }
+  if (els.iperfResultMeta) {
+    const link = dataPath?.link ? ` · ${dataPath.link}` : '';
+    els.iperfResultMeta.textContent = `Running${link}`;
+  }
+}
+
+function renderIperfResult(payload) {
+  const iperf = iperfState();
+  const analysis = payload.analysis || {};
+  iperf.lastAnalysis = analysis;
+  iperf.lastReport = String(payload.report || '');
+  iperf.lastPath = payload.path || iperf.lastPath || iperfDataPathFromForm();
+  iperf.liveSeries = [];
+  const primary = analysis.primary || {};
+  const flows = analysis.directions || {};
+  const forward = flows.clientToServer || null;
+  const backward = flows.serverToClient || null;
+
+  if (els.iperfResultMeta) {
+    const bits = [
+      analysis.protocol || '',
+      analysis.role === 'server' ? 'this machine was the server' : 'this machine was the client',
+      analysis.durationSeconds ? `${formatIperfSeconds(analysis.durationSeconds)} test` : '',
+    ].filter(Boolean);
+    els.iperfResultMeta.textContent = bits.join(' · ') || 'Result';
+  }
+
+  if (els.iperfSummary) {
+    const kpis = [
+      iperfKpi('Throughput', formatIperfBits(primary.bitsPerSecond), {
+        headline: true,
+        sub: iperfDirectionLabel(analysis),
+      }),
+      iperfKpi('Transfer', formatIperfBytes(primary.bytes), {
+        sub: primary.seconds ? `over ${formatIperfSeconds(primary.seconds)}` : '',
+      }),
+    ];
+    if (analysis.intervalStats?.count) {
+      kpis.push(iperfKpi('Peak interval', formatIperfBits(analysis.intervalStats.max), {
+        sub: `avg ${formatIperfBits(analysis.intervalStats.avg)}`,
+      }));
+    }
+    if (String(analysis.protocol).toUpperCase() === 'UDP') {
+      kpis.push(iperfKpi('Loss', `${formatIperfPercent(primary.lostPercent)}`, {
+        sub: `${primary.lostPackets || 0}/${primary.packets || 0} packets`,
+      }));
+      kpis.push(iperfKpi('Jitter', formatIperfMs(primary.jitterMs)));
+    } else {
+      kpis.push(iperfKpi('Retransmits', String(primary.retransmits || 0)));
+    }
+    if (analysis.cpu && analysis.cpu.localTotal !== null) {
+      kpis.push(iperfKpi('IPerf CPU', `${Number(analysis.cpu.localTotal).toFixed(0)}%`, { sub: 'local process' }));
+    }
+    els.iperfSummary.innerHTML = `<div class="iperf-kpi-row">${kpis.join('')}</div>`;
+  }
+
+  renderIperfFlows(analysis);
+  renderIperfFindings(analysis.findings || []);
+  setIperfChartData(buildIperfChartSeries(analysis));
+  if (els.iperfReport) {
+    els.iperfReport.textContent = iperf.lastReport || 'No report content.';
+    els.iperfReport.classList.remove('hidden');
+  }
+  setIperfReportActions(Boolean(iperf.lastReport));
+}
+
+function renderIperfLiveOrResult() {
+  const iperf = iperfState();
+  if (iperf.lastAnalysis) renderIperfResult({ analysis: iperf.lastAnalysis, report: iperf.lastReport, path: iperf.lastPath });
+}
+
+function iperfKpi(label, value, options = {}) {
+  return `<span class="iperf-kpi${options.headline ? ' is-headline' : ''}">`
+    + `<span class="iperf-kpi-label">${escapeHtml(label)}</span>`
+    + `<strong>${escapeHtml(value)}</strong>`
+    + (options.sub ? `<span class="iperf-kpi-sub">${escapeHtml(options.sub)}</span>` : '')
+    + `</span>`;
+}
+
+/**
+ * The two flows, each named by direction and each with its own colour key —
+ * the same colours the chart uses, so the card and the curve are read as one.
+ * A bidirectional run with no split in the JSON shows one combined chip that
+ * says so rather than two identical halves.
+ */
+function renderIperfFlows(analysis) {
+  if (!els.iperfFlows) return;
+  const flows = analysis.directions || {};
+  const forward = flows.clientToServer || null;
+  const backward = flows.serverToClient || null;
+  if (!forward && !backward) {
+    els.iperfFlows.classList.add('hidden');
+    return;
+  }
+  els.iperfFlows.classList.remove('hidden');
+  const chips = [];
+  if (forward?.combined) {
+    chips.push(iperfFlowChip('forward', 'Both directions', forward, 'combined by iperf3'));
+  } else {
+    if (forward) chips.push(iperfFlowChip('forward', IPERF_FLOW_LABELS.clientToServer, forward));
+    if (backward) chips.push(iperfFlowChip('backward', IPERF_FLOW_LABELS.serverToClient, backward));
+  }
+  els.iperfFlows.innerHTML = chips.join('');
+}
+
+function iperfFlowChip(kind, label, flow, note) {
+  const measured = flow.receiverMeasured ? 'receiver-measured' : (flow.senderMeasured ? 'sender-measured' : '');
+  const meta = [
+    formatIperfBytes(flow.bytes),
+    flow.packets ? `loss ${formatIperfPercent(flow.lostPercent)}` : '',
+    flow.retransmits ? `${flow.retransmits} retrans` : '',
+    note || measured,
+  ].filter(Boolean).join(' · ');
+  return `<div class="iperf-flow">`
+    + `<div class="iperf-flow-head"><span class="iperf-flow-key is-${kind}"></span>${escapeHtml(label)}</div>`
+    + `<div class="iperf-flow-value">${escapeHtml(formatIperfBits(flow.bitsPerSecond))}</div>`
+    + (meta ? `<div class="iperf-flow-meta">${escapeHtml(meta)}</div>` : '')
+    + `</div>`;
+}
+
+function renderIperfFindings(findings) {
+  if (!els.iperfFindings) return;
+  const iconByLevel = {
+    ok: '<path d="M20 6 9 17l-5-5"/>',
+    warning: '<path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>',
+    error: '<circle cx="12" cy="12" r="9"/><path d="M12 8v4.5"/><path d="M12 16h.01"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/>',
+  };
+  els.iperfFindings.innerHTML = (findings || []).map((finding) => {
+    const level = ['ok', 'warning', 'error'].includes(finding.level) ? finding.level : 'info';
+    const text = typeof finding === 'string' ? finding : finding.text;
+    return `<div class="iperf-finding is-${level}">`
+      + `<svg class="iperf-finding-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconByLevel[level]}</svg>`
+      + `<span>${escapeHtml(text)}</span>`
+      + `</div>`;
+  }).join('');
+}
+
+function renderIperfError(message) {
+  const iperf = iperfState();
+  if (els.iperfSummary) {
+    els.iperfSummary.innerHTML = `<div class="iperf-error">${escapeHtml(message)}</div>`;
+  }
+  if (els.iperfFlows) els.iperfFlows.classList.add('hidden');
+  if (els.iperfFindings) els.iperfFindings.innerHTML = '';
+  if (els.iperfChartBlock) els.iperfChartBlock.classList.add('hidden');
+  if (!iperf.lastAnalysis) setIperfReportActions(false);
+}
+
+function iperfDirectionLabel(analysis) {
+  if (analysis.bidirectional) return 'both directions combined';
+  if (analysis.reverse) return 'server → client';
+  return 'client → server';
+}
+
+// ── chart ────────────────────────────────────────────────────────────
+//
+// An inline SVG line chart over the intervals. Two series at most (the two
+// flows), 2px lines, a hairline grid, a crosshair tooltip listing both series,
+// and a table view of the same numbers — the chart never gates a value.
+//
+// The y axis is a single linear scale in bits/s. No dual axis: throughput and
+// loss are different measures, and the loss numbers live in the table and the
+// KPI tiles instead of a second y scale.
+
+function buildIperfChartSeries(analysis) {
+  const points = Array.isArray(analysis.series) ? analysis.series : [];
+  return points.map((point) => ({
+    start: point.start,
+    end: point.end,
+    clientToServer: Number(point.clientToServer) || 0,
+    serverToClient: Number(point.serverToClient) || 0,
+    combined: point.combined === true,
+    retransmits: point.retransmits || 0,
+    lostPercent: point.lostPercent || 0,
+    jitterMs: point.jitterMs || 0,
+  }));
+}
+
+function setIperfChartData(series, options = {}) {
+  const iperf = iperfState();
+  iperf.chartSeries = Array.isArray(series) ? series : [];
+  if (!els.iperfChartBlock) return;
+  const points = iperf.chartSeries;
+  const hasData = points.some((point) => point.clientToServer > 0 || point.serverToClient > 0);
+  els.iperfChartBlock.classList.toggle('hidden', !hasData);
+  if (!hasData) {
+    if (els.iperfChart) els.iperfChart.innerHTML = '';
+    return;
+  }
+  renderIperfChart(points, options);
+  renderIperfChartLegend(points);
+  renderIperfIntervalTable(points);
+}
+
+function renderIperfChartLegend(points) {
+  if (!els.iperfChartLegend) return;
+  const hasForward = points.some((point) => point.clientToServer > 0);
+  const hasBackward = points.some((point) => point.serverToClient > 0);
+  const combined = points.some((point) => point.combined);
+  const items = [];
+  if (combined) items.push(['is-combined', 'Both directions']);
+  else {
+    if (hasForward) items.push(['is-forward', IPERF_FLOW_LABELS.clientToServer]);
+    if (hasBackward) items.push(['is-backward', IPERF_FLOW_LABELS.serverToClient]);
+  }
+  // A single series needs no legend box — the card's KPI already says what is
+  // plotted — but keeping the one item here names the direction explicitly,
+  // which is the whole point of the page.
+  els.iperfChartLegend.innerHTML = items.map(([kind, label]) => `<span class="iperf-legend-item"><span class="iperf-legend-swatch ${kind}"></span>${escapeHtml(label)}</span>`).join('');
+}
+
+/**
+ * Draws the chart. Width/height come from the element's own client size so the
+ * SVG scales with the card; a zero-size element (the panel not yet laid out)
+ * draws nothing and the next render call — on a resize or the next interval —
+ * catches up.
+ */
+function renderIperfChart(points, options = {}) {
+  const host = els.iperfChart;
+  if (!host) return;
+  const width = Math.max(240, Math.round(host.clientWidth || 480));
+  const height = Math.max(140, Math.round(host.clientHeight || 190));
+  const margin = { top: 10, right: 10, bottom: 20, left: 48 };
+  const plotW = width - margin.left - margin.right;
+  const plotH = height - margin.top - margin.bottom;
+  const times = points.map((point) => Number(point.end) || 0);
+  const maxTime = Math.max(1, ...times);
+  const values = [];
+  for (const point of points) {
+    if (point.combined) values.push(point.clientToServer);
+    else values.push(point.clientToServer, point.serverToClient);
+  }
+  const maxValue = Math.max(1, ...values);
+  const yMax = niceIperfAxisMax(maxValue);
+  const x = (time) => margin.left + (Math.max(0, time) / maxTime) * plotW;
+  const y = (value) => margin.top + plotH - (Math.max(0, value) / yMax) * plotH;
+  const ticks = niceIperfTicks(yMax, 4);
+  const svg = [];
+  svg.push(`<svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="Throughput per interval">`);
+  for (const tick of ticks) {
+    const yPos = y(tick);
+    svg.push(`<line class="iperf-grid-line" x1="${margin.left}" y1="${yPos.toFixed(1)}" x2="${width - margin.right}" y2="${yPos.toFixed(1)}"/>`);
+    svg.push(`<text class="iperf-axis-label" x="${margin.left - 6}" y="${(yPos + 3).toFixed(1)}" text-anchor="end">${escapeHtml(formatIperfBits(tick))}</text>`);
+  }
+  const xTickCount = Math.min(5, Math.max(2, Math.round(maxTime / Math.max(1, maxTime / 5))));
+  for (let index = 0; index <= xTickCount; index += 1) {
+    const seconds = (maxTime / xTickCount) * index;
+    const xPos = x(seconds);
+    svg.push(`<text class="iperf-axis-label" x="${xPos.toFixed(1)}" y="${height - 6}" text-anchor="middle">${escapeHtml(`${Math.round(seconds)}s`)}</text>`);
+  }
+  const linePath = (key) => points
+    .map((point, index) => `${index === 0 ? 'M' : 'L'}${x(point.end).toFixed(1)},${y(point[key]).toFixed(1)}`)
+    .join(' ');
+  const areaPath = (key) => points.length
+    ? `M${x(points[0].end).toFixed(1)},${y(0).toFixed(1)} `
+      + points.map((point) => `L${x(point.end).toFixed(1)},${y(point[key]).toFixed(1)}`).join(' ')
+      + ` L${x(points[points.length - 1].end).toFixed(1)},${y(0).toFixed(1)} Z`
+    : '';
+  const combined = points.some((point) => point.combined);
+  if (combined) {
+    svg.push(`<path class="iperf-area is-forward" d="${areaPath('clientToServer')}"/>`);
+    svg.push(`<path class="iperf-line is-combined" d="${linePath('clientToServer')}"/>`);
+  } else {
+    if (points.some((point) => point.clientToServer > 0)) {
+      svg.push(`<path class="iperf-area is-forward" d="${areaPath('clientToServer')}"/>`);
+      svg.push(`<path class="iperf-line is-forward" d="${linePath('clientToServer')}"/>`);
+    }
+    if (points.some((point) => point.serverToClient > 0)) {
+      svg.push(`<path class="iperf-area is-backward" d="${areaPath('serverToClient')}"/>`);
+      svg.push(`<path class="iperf-line is-backward" d="${linePath('serverToClient')}"/>`);
+    }
+  }
+  // End markers: filled, 8px, ringed in the surface colour so they read on top
+  // of the line and each other.
+  for (const [key, cls] of combined
+    ? [['clientToServer', 'is-combined']]
+    : [['clientToServer', 'is-forward'], ['serverToClient', 'is-backward']]) {
+    const last = points[points.length - 1];
+    if (!last || !(last[key] > 0)) continue;
+    svg.push(`<circle cx="${x(last.end).toFixed(1)}" cy="${y(last[key]).toFixed(1)}" r="4" fill="${IPERF_FLOW_COLORS[cls === 'is-combined' ? 'combined' : (cls === 'is-forward' ? 'forward' : 'backward')]}" stroke="#05090d" stroke-width="2"/>`);
+  }
+  svg.push(`<line class="iperf-crosshair" x1="0" y1="${margin.top}" x2="0" y2="${margin.top + plotH}" opacity="0"/>`);
+  svg.push(`<rect class="iperf-hit" x="${margin.left}" y="${margin.top}" width="${plotW}" height="${plotH}"/>`);
+  svg.push('</svg>');
+  host.innerHTML = svg.join('');
+  bindIperfChartHover({ points, width, height, margin, plotW, plotH, x, y, maxTime, combined });
+}
+
+function bindIperfChartHover({ points, width, margin, plotW, plotH, x, y, maxTime, combined, height }) {
+  const host = els.iperfChart;
+  const tooltip = els.iperfChartTooltip;
+  if (!host || !tooltip) return;
+  const svg = host.querySelector('svg');
+  if (!svg) return;
+  const crosshair = svg.querySelector('.iperf-crosshair');
+  const hit = svg.querySelector('.iperf-hit');
+  if (!hit) return;
+  const pointAt = (clientX) => {
+    const rect = host.getBoundingClientRect();
+    const ratio = rect.width ? (clientX - rect.left) / rect.width : 0;
+    const svgX = ratio * width;
+    const time = ((svgX - margin.left) / plotW) * maxTime;
+    let best = points[0];
+    for (const point of points) {
+      if (Math.abs(point.end - time) < Math.abs(best.end - time)) best = point;
+    }
+    return best;
+  };
+  hit.addEventListener('pointermove', (event) => {
+    const point = pointAt(event.clientX);
+    if (!point) return;
+    crosshair.setAttribute('x1', x(point.end).toFixed(1));
+    crosshair.setAttribute('x2', x(point.end).toFixed(1));
+    crosshair.setAttribute('opacity', '1');
+    const rows = [];
+    const total = point.clientToServer + point.serverToClient;
+    if (combined) {
+      rows.push(iperfTooltipRow('combined', 'Both directions', total));
+    } else {
+      rows.push(iperfTooltipRow('forward', IPERF_FLOW_LABELS.clientToServer, point.clientToServer));
+      if (point.serverToClient > 0) rows.push(iperfTooltipRow('backward', IPERF_FLOW_LABELS.serverToClient, point.serverToClient));
+    }
+    if (point.retransmits) rows.push(`<div class="iperf-tip-row"><span class="iperf-tip-name">Retransmits</span><span class="iperf-tip-value">${point.retransmits}</span></div>`);
+    if (point.packets) rows.push(`<div class="iperf-tip-row"><span class="iperf-tip-name">Loss</span><span class="iperf-tip-value">${formatIperfPercent(point.lostPercent)}</span></div>`);
+    tooltip.innerHTML = `<div class="iperf-tip-time">${escapeHtml(`${formatIperfSeconds(point.start)} – ${formatIperfSeconds(point.end)}`)}</div>${rows.join('')}`;
+    tooltip.classList.remove('hidden');
+    const rect = host.getBoundingClientRect();
+    const left = Math.min(rect.width - 168, Math.max(4, (x(point.end) / width) * rect.width + 10));
+    const top = Math.max(4, Math.min(rect.height - 70, (y(total) / height) * rect.height - 10));
+    tooltip.style.left = `${left}px`;
+    tooltip.style.top = `${top}px`;
+  });
+  hit.addEventListener('pointerleave', () => {
+    crosshair.setAttribute('opacity', '0');
+    tooltip.classList.add('hidden');
+  });
+}
+
+function iperfTooltipRow(kind, label, value) {
+  return `<div class="iperf-tip-row">`
+    + `<span class="iperf-tip-key" style="background:${IPERF_FLOW_COLORS[kind]}"></span>`
+    + `<span class="iperf-tip-name">${escapeHtml(label)}</span>`
+    + `<span class="iperf-tip-value">${escapeHtml(formatIperfBits(value))}</span>`
+    + `</div>`;
+}
+
+function niceIperfAxisMax(maxValue) {
+  if (!Number.isFinite(maxValue) || maxValue <= 0) return 1;
+  const magnitude = 10 ** Math.floor(Math.log10(maxValue));
+  const steps = [1, 2, 2.5, 5, 10];
+  for (const step of steps) {
+    const candidate = step * magnitude;
+    if (candidate >= maxValue * 1.05) return candidate;
+  }
+  return 10 * magnitude;
+}
+
+function niceIperfTicks(maxValue, count) {
+  const step = niceIperfAxisMax(maxValue) / Math.max(1, count);
+  const ticks = [];
+  for (let value = 0; value <= niceIperfAxisMax(maxValue) + step * 0.001; value += step) {
+    ticks.push(value);
+  }
+  return ticks;
+}
+
+function renderIperfIntervalTable(points) {
+  if (!els.iperfIntervalTable) return;
+  const rows = points.map((point) => {
+    const total = point.clientToServer + point.serverToClient;
+    const cells = [
+      `${formatIperfSeconds(point.start)} – ${formatIperfSeconds(point.end)}`,
+      point.combined ? formatIperfBits(total) : formatIperfBits(point.clientToServer),
+      point.combined ? '—' : formatIperfBits(point.serverToClient),
+      point.retransmits || 0,
+      point.packets ? formatIperfPercent(point.lostPercent) : '—',
+      point.jitterMs ? formatIperfMs(point.jitterMs) : '—',
+    ];
+    return `<tr>${cells.map((cell) => `<td>${escapeHtml(cell)}</td>`).join('')}</tr>`;
+  });
+  els.iperfIntervalTable.innerHTML = '<thead><tr>'
+    + ['Interval', 'Client → server', 'Server → client', 'Retrans', 'Loss', 'Jitter']
+      .map((label) => `<th>${escapeHtml(label)}</th>`).join('')
+    + '</tr></thead><tbody>' + rows.join('') + '</tbody>';
+}
+
+function setIperfChartTableVisible(visible) {
+  const iperf = iperfState();
+  iperf.chartTable = Boolean(visible);
+  if (els.iperfChartTableWrap) els.iperfChartTableWrap.classList.toggle('hidden', !iperf.chartTable);
+  if (els.iperfChart) els.iperfChart.classList.toggle('hidden', iperf.chartTable);
+  if (els.iperfChartTableToggle) {
+    els.iperfChartTableToggle.setAttribute('aria-pressed', String(iperf.chartTable));
+    els.iperfChartTableToggle.textContent = iperf.chartTable ? 'Chart' : 'Table';
+  }
+  if (!iperf.chartTable) renderIperfChart(iperf.chartSeries || []);
+}
+
+// ── run status and progress ──────────────────────────────────────────
+
+function setIperfRunningUi(running, label) {
+  const iperf = iperfState();
+  iperf.running = Boolean(running);
+  if (els.iperfRunBtn) els.iperfRunBtn.disabled = Boolean(running);
+  if (els.iperfParseJson) els.iperfParseJson.disabled = Boolean(running);
+  if (els.iperfStopBtn) els.iperfStopBtn.classList.toggle('hidden', !running);
+  if (running && label) setIperfRunStatus(label, 'running');
+}
+
+function setIperfRunStatus(text, tone) {
+  if (!els.iperfRunStatus) return;
+  els.iperfRunStatus.textContent = String(text || '');
+  els.iperfRunStatus.classList.toggle('is-running', tone === 'running');
+  els.iperfRunStatus.classList.toggle('is-ok', tone === 'ok');
+  els.iperfRunStatus.classList.toggle('is-error', tone === 'error');
+}
+
+function showIperfProgress(percent, label) {
+  if (!els.iperfProgress) return;
+  const value = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+  els.iperfProgress.classList.remove('hidden');
+  els.iperfProgress.setAttribute('aria-valuenow', String(value));
+  if (els.iperfProgressBar) els.iperfProgressBar.style.width = `${value}%`;
+  if (els.iperfProgressLabel) els.iperfProgressLabel.textContent = label || `${value}%`;
+}
+
+function hideIperfProgress() {
+  els.iperfProgress?.classList.add('hidden');
+  if (els.iperfProgressBar) els.iperfProgressBar.style.width = '0%';
+}
+
+// ── reports and imported JSON ────────────────────────────────────────
+
+function setIperfReportActions(enabled) {
+  const on = Boolean(enabled);
+  [els.iperfCopyReport, els.iperfDownloadReport, els.iperfSaveReport].forEach((button) => {
+    if (button) button.disabled = !on;
+  });
+}
+
+async function copyIperfReport() {
+  const report = String(iperfState().lastReport || '');
+  if (!report) return;
+  writeClipboardText(report);
+  setIperfRunStatus('Report copied', 'ok');
+}
+
+function downloadIperfReport() {
+  const report = String(iperfState().lastReport || '');
+  if (!report) return;
+  downloadTextFile(report, `iperf3-report-${timeStampForFileCompact()}.md`, 'text/markdown;charset=utf-8');
+  setIperfRunStatus('Report downloaded', 'ok');
+}
+
+async function saveIperfReport() {
+  const report = String(iperfState().lastReport || '');
+  if (!report) return;
+  setIperfRunStatus('Saving…', 'running');
   try {
-    const payload = await requestJson('/api/iperf/run', { method: 'POST', body });
-    renderIperfResult(payload);
-    setIperfStatus(payload.ok ? 'Test completed' : `Test completed with exit ${payload.exitCode}`, payload.ok ? 'ok' : 'error');
+    const saved = await requestJson('/api/iperf/save-report', { method: 'POST', body: { report } });
+    setIperfRunStatus(`Saved · ${saved.outputPath}`, 'ok');
   } catch (error) {
-    renderIperfError(`iperf3 failed: ${error.message}`);
-    setIperfStatus(`Run failed: ${error.message}`, 'error');
-  } finally {
-    setIperfBusy(false);
+    setIperfRunStatus(`Save failed: ${error.message}`, 'error');
+  }
+}
+
+async function openIperfExports() {
+  try {
+    await requestJson('/api/system/open-path', { method: 'POST', body: { kind: 'exports' } });
+  } catch (error) {
+    setIperfRunStatus(`Open failed: ${error.message}`, 'error');
   }
 }
 
@@ -12874,13 +13824,22 @@ async function parseIperfJsonReport() {
     renderIperfError('Paste iperf3 JSON output first.');
     return;
   }
-  setIperfBusy(true, 'Generating report…');
+  setIperfBusy(true, 'Analyzing JSON…');
   try {
-    const payload = await requestJson('/api/iperf/report', { method: 'POST', body: { rawJson } });
+    const payload = await requestJson('/api/iperf/report', {
+      method: 'POST',
+      body: {
+        rawJson,
+        role: iperfRequestBody().mode,
+        reverse: String(els.iperfDirection?.value || '') === 'reverse',
+      },
+    });
     renderIperfResult(payload);
-    setIperfStatus('Report generated from pasted JSON', 'ok');
+    setIperfRunStatus('Analyzed imported JSON', 'ok');
+    setIperfStatus('Report generated from imported JSON', 'ok');
   } catch (error) {
-    renderIperfError(`JSON report failed: ${error.message}`);
+    renderIperfError(`JSON analysis failed: ${error.message}`);
+    setIperfRunStatus('Import failed', 'error');
     setIperfStatus(`Report failed: ${error.message}`, 'error');
   } finally {
     setIperfBusy(false);
@@ -12888,90 +13847,31 @@ async function parseIperfJsonReport() {
 }
 
 function setIperfBusy(busy, label) {
-  state.iperfBusy = Boolean(busy);
-  [els.iperfRunBtn, els.iperfParseJson, els.iperfStatusBtn].forEach((button) => {
-    if (button) button.disabled = Boolean(busy);
-  });
-  if (busy && els.iperfSummary) {
-    els.iperfSummary.textContent = label || 'Working…';
+  if (busy) {
+    setIperfRunStatus(label || 'Working…', 'running');
+    if (els.iperfSummary) els.iperfSummary.textContent = label || 'Working…';
   }
-}
-
-function renderIperfResult(payload) {
-  const analysis = payload.analysis || {};
-  state.iperfLastReport = String(payload.report || '');
-  if (els.iperfSummary) {
-    const primary = analysis.primary || {};
-    els.iperfSummary.innerHTML = [
-      '<div class="iperf-kpi-row">',
-      iperfKpi('Protocol', analysis.protocol || '—'),
-      iperfKpi('Bitrate', formatIperfBits(primary.bitsPerSecond)),
-      iperfKpi('Transfer', formatIperfBytes(primary.bytes)),
-      iperfKpi('Loss', primary.packets ? `${primary.lostPackets || 0}/${primary.packets} (${formatIperfPercent(primary.lostPercent)})` : '—'),
-      iperfKpi('Retrans', primary.retransmits || 0),
-      '</div>',
-      '<div class="iperf-finding-list">',
-      (analysis.findings || []).map((item) => `<div class="iperf-finding">${escapeHtml(item)}</div>`).join(''),
-      '</div>',
-    ].join('');
-  }
-  if (els.iperfReport) {
-    els.iperfReport.textContent = state.iperfLastReport || 'No report content.';
-    els.iperfReport.classList.remove('hidden');
-  }
-  setIperfReportActions(Boolean(state.iperfLastReport));
-}
-
-function iperfKpi(label, value) {
-  return `<span class="iperf-kpi"><span class="iperf-kpi-label">${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></span>`;
-}
-
-function renderIperfError(message) {
-  state.iperfLastReport = '';
-  if (els.iperfSummary) {
-    els.iperfSummary.innerHTML = `<div class="iperf-error">${escapeHtml(message)}</div>`;
-  }
-  if (els.iperfReport) {
-    els.iperfReport.textContent = '';
-    els.iperfReport.classList.add('hidden');
-  }
-  setIperfReportActions(false);
+  if (els.iperfParseJson) els.iperfParseJson.disabled = Boolean(busy);
+  if (els.iperfClear) els.iperfClear.disabled = Boolean(busy);
 }
 
 function clearIperfReport() {
-  state.iperfLastReport = '';
-  if (els.iperfSummary) els.iperfSummary.textContent = 'Run a test or paste JSON to generate a bandwidth report.';
+  const iperf = iperfState();
+  iperf.lastAnalysis = null;
+  iperf.lastReport = '';
+  iperf.liveSeries = [];
+  if (els.iperfJsonInput) els.iperfJsonInput.value = '';
+  renderIperfEmptyResult('Run a test, or import iperf3 JSON below, to see the measurement.');
+  renderIperfFindings([]);
   if (els.iperfReport) {
     els.iperfReport.textContent = '';
     els.iperfReport.classList.add('hidden');
   }
-  if (els.iperfJsonInput) els.iperfJsonInput.value = '';
-  setIperfReportActions(false);
+  setIperfRunStatus('Idle', '');
+  setIperfStatus('Ready', 'ok');
 }
 
-function setIperfReportActions(enabled) {
-  if (els.iperfCopyReport) els.iperfCopyReport.disabled = !enabled;
-  if (els.iperfDownloadReport) els.iperfDownloadReport.disabled = !enabled;
-}
-
-async function copyIperfReport() {
-  const report = String(state.iperfLastReport || '');
-  if (!report) return;
-  try {
-    await navigator.clipboard.writeText(report);
-    setIperfStatus('Report copied', 'ok');
-  } catch {
-    copyTextFallback(report);
-    setIperfStatus('Report copied with fallback', 'ok');
-  }
-}
-
-function downloadIperfReport() {
-  const report = String(state.iperfLastReport || '');
-  if (!report) return;
-  downloadTextFile(report, `iperf3-report-${timeStampForFileCompact()}.md`, 'text/markdown;charset=utf-8');
-  setIperfStatus('Report downloaded', 'ok');
-}
+// ── formatting ───────────────────────────────────────────────────────
 
 function formatIperfBits(value) {
   const number = Number(value) || 0;
@@ -12995,6 +13895,75 @@ function formatIperfPercent(value) {
   const number = Number(value) || 0;
   return `${number.toFixed(number >= 10 ? 1 : 2)}%`;
 }
+
+function formatIperfSeconds(value) {
+  const number = Number(value) || 0;
+  return `${number.toFixed(number >= 10 ? 1 : 2)}s`;
+}
+
+function formatIperfMs(value) {
+  const number = Number(value) || 0;
+  return `${number.toFixed(number >= 10 ? 1 : 2)} ms`;
+}
+
+/** The path from the form, for labelling a live run before its `started` event. */
+function iperfDataPathFromForm() {
+  const body = iperfRequestBody();
+  return {
+    local: { label: 'This machine', address: body.bind || '', role: body.mode },
+    remote: { label: body.remoteLabel || 'Peer', address: body.host, role: body.mode === 'server' ? 'client' : 'server' },
+    link: body.link,
+    direction: body.direction || 'forward',
+  };
+}
+
+/**
+ * POST an SSE endpoint and dispatch each event. `streamSse` owns the send-file
+ * abort slot, so this one keeps its own AbortController — the run's Stop button
+ * must not also cancel a file transfer.
+ */
+async function requestSseStream(pathname, body, options = {}) {
+  const response = await fetch(`${apiBaseUrl}${pathname}`, {
+    method: 'POST',
+    headers: authHeaders({ 'content-type': 'application/json', 'x-probex-client': 'desktop-renderer' }),
+    body: JSON.stringify(body || {}),
+    signal: options.signal,
+  });
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const payload = await response.json();
+      detail = payload?.error?.message || payload?.message || detail;
+    } catch { /* non-JSON error body */ }
+    throw new Error(detail);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const onEvent = typeof options.onEvent === 'function' ? options.onEvent : function () {};
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const blocks = buffer.split('\n\n');
+    buffer = blocks.pop();
+    for (const block of blocks) {
+      const nameMatch = block.match(/^event: (.+)$/m);
+      if (!nameMatch) continue;
+      const dataMatch = block.match(/^data: (.+)$/m);
+      let data = null;
+      if (dataMatch) {
+        try {
+          data = JSON.parse(dataMatch[1]);
+        } catch {
+          data = null;
+        }
+      }
+      onEvent(nameMatch[1], data);
+    }
+  }
+}
+
 
 // ── USB device tree ──────────────────────────────────────────────────────
 //
