@@ -228,3 +228,161 @@ def format_tree_text(tree: m.UsbTree, *, show_empty_ports: bool = False) -> str:
     """The CLI's indented text tree, including the note about what is missing."""
 
     return tree.format_text(show_empty_ports=show_empty_ports)
+
+
+#: Interface classes that are never a way in to a module's AT/DIAG/log channel: HID,
+#: mass storage, video, audio, printer, hub, smart card. A device made only of these
+#: is a keyboard, a stick or a camera, and listing it under "no serial port" would bury
+#: the one module that actually lost its ports.
+_NON_MODULE_CLASSES = frozenset({0x01, 0x03, 0x07, 0x08, 0x09, 0x0B, 0x0E})
+
+#: Kernel drivers that turn an interface into a network device rather than a tty.
+_NETWORK_DRIVERS = frozenset({
+    "cdc_ncm", "cdc_mbim", "cdc_ether", "rndis_host", "qmi_wwan", "cdc_eem", "usbnet",
+    "ipheth", "r8152", "ax88179_178a", "netusb", "rndis", "wdi_ncm", "usbncm",
+})
+
+STATUS_SERIAL = "serial"
+STATUS_NO_SERIAL = "no-serial"
+STATUS_OTHER = "other"
+
+
+def usb_device_summaries(tree: m.UsbTree) -> list[dict[str, Any]]:
+    """One entry per physical USB device (hubs excluded), in bus order.
+
+    This is the "which ports belong to which module" view: each entry carries the
+    device's identity, where it is plugged in, and every interface with its tty, its
+    network interface and its role. ``status`` says whether the device offers a serial
+    port (``serial``), looks like a module that offers none (``no-serial``, with a
+    ``hint`` explaining the likely cause), or is unrelated hardware (``other``).
+    """
+
+    summaries: list[dict[str, Any]] = []
+
+    def walk(node: m.UsbNode, parent: m.UsbNode | None, trail: list[str]) -> None:
+        if node.kind == m.DEVICE:
+            summaries.append(_summarise_device(tree, node, trail))
+        label = _trail_label(node, parent)
+        next_trail = trail + [label] if label else trail
+        for child in node.children:
+            walk(child, node, next_trail)
+
+    for host in tree.hosts:
+        walk(host, None, [])
+    return summaries
+
+
+def _trail_label(node: m.UsbNode, parent: m.UsbNode | None) -> str:
+    if node.kind == m.HOST:
+        return node.label
+    # A root hub is the host controller seen from the bus side; naming both says the
+    # same thing twice.
+    if node.kind == m.HUB and (parent is None or parent.kind != m.HOST):
+        return node.product or node.label
+    if node.kind == m.PORT:
+        return f"端口 {node.port_number}" if node.port_number is not None else node.label
+    return ""
+
+
+def _summarise_device(tree: m.UsbTree, node: m.UsbNode, trail: list[str]) -> dict[str, Any]:
+    interfaces = [child for child in node.children if child.kind == m.INTERFACE]
+    net: list[str] = []
+    for iface in interfaces:
+        net.extend(name for name in iface.net if name not in net)
+    status, hint = _device_status(tree, node, interfaces, net)
+    entry: dict[str, Any] = {
+        "id": node.id,
+        "label": node.product or node.label,
+        "usb_path": node.usb_path,
+        "bus": node.bus,
+        "address": node.address,
+        "port_number": node.port_number,
+        "speed": node.speed,
+        "vid_pid": node.vid_pid,
+        "manufacturer": node.manufacturer,
+        "product": node.product,
+        "serial": node.serial,
+        "location": " › ".join(trail),
+        "tty": list(node.tty),
+        "net": net,
+        "status": status,
+        "hint": hint,
+        "interfaces": [_summarise_interface(iface) for iface in interfaces],
+    }
+    return {key: value for key, value in entry.items() if value not in ("", None)}
+
+
+def _summarise_interface(iface: m.UsbNode) -> dict[str, Any]:
+    role = iface.roles[0] if iface.roles else None
+    entry: dict[str, Any] = {
+        "id": iface.id,
+        "number": iface.interface_number,
+        "name": iface.product,
+        "class_triple": iface.class_triple,
+        "driver": iface.driver,
+        "tty": list(iface.tty),
+        "net": list(iface.net),
+    }
+    if role is not None:
+        entry.update({
+            "role": role.kind,
+            "role_label": role.label,
+            "role_confidence": role.confidence,
+        })
+    return {key: value for key, value in entry.items() if value not in ("", None)}
+
+
+def _class_code(triple: str) -> int | None:
+    head = (triple or "").split("/", 1)[0]
+    try:
+        return int(head, 16)
+    except ValueError:
+        return None
+
+
+def _device_status(
+    tree: m.UsbTree, node: m.UsbNode, interfaces: list[m.UsbNode], net: list[str]
+) -> tuple[str, str]:
+    if node.tty:
+        return STATUS_SERIAL, ""
+
+    classes = {_class_code(iface.class_triple) for iface in interfaces}
+    classes.discard(None)
+    if not classes:
+        own = _class_code(node.class_triple)
+        if own is not None:
+            classes = {own}
+    if classes and classes <= _NON_MODULE_CLASSES:
+        return STATUS_OTHER, ""
+
+    unbound = [iface for iface in interfaces if not iface.driver]
+    networked = [
+        iface for iface in interfaces if iface.net or iface.driver.lower() in _NETWORK_DRIVERS
+    ]
+    if unbound:
+        numbers = ", ".join(
+            str(iface.interface_number) for iface in unbound if iface.interface_number is not None
+        )
+        lead = f"{len(unbound)} 个接口（If {numbers}）未绑定驱动" if numbers else "有接口未绑定驱动"
+        if tree.platform == PLATFORM_WINDOWS:
+            return STATUS_NO_SERIAL, f"{lead}，系统没有为它创建 COM 口。请安装模块厂商的 USB 串口驱动。"
+        vid_pid = node.vid_pid.replace(":", " ") if node.vid_pid else "<vid> <pid>"
+        return STATUS_NO_SERIAL, (
+            f"{lead}，内核没有为它创建 tty。通常是 option 驱动尚未收录该 PID，可临时执行："
+            f"sudo modprobe option && echo {vid_pid} | sudo tee /sys/bus/usb-serial/drivers/option1/new_id"
+        )
+    if networked and len(networked) == len(interfaces):
+        drivers = sorted({iface.driver for iface in networked if iface.driver})
+        what = "/".join(drivers) or "网卡"
+        netdev = f"（网卡 {', '.join(net)}）" if net else ""
+        return STATUS_NO_SERIAL, (
+            f"当前 USB 组合只暴露网络接口 {what}{netdev}，没有 AT/DIAG 串口。"
+            "需要把模块切换到包含串口的 USB 模式/组合，重新枚举后才会出现串口。"
+        )
+    return STATUS_NO_SERIAL, "该设备当前没有暴露串口接口。"
+
+
+def devices_without_serial(tree: m.UsbTree) -> list[dict[str, Any]]:
+    """The modules that are on the bus but offer no serial port, with the reason."""
+
+    return [entry for entry in usb_device_summaries(tree) if entry.get("status") == STATUS_NO_SERIAL]

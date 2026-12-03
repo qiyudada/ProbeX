@@ -2831,15 +2831,19 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   white-space: nowrap;
 }
 
-/* The pill does not take part in shrinking; the scan result beside it absorbs
-   the squeeze instead. Shrinking it is a trap: the label is `nowrap`, so losing
-   even a pixel to a proportional share ellipsizes it, and "ttyUSB0 @ 115…"
-   reads as a broken port. max-width still bounds a by-id label, and the label
-   itself ellipsizes inside that. Wide pills are why the terminal context is
-   the first thing to drop out at narrow widths, below. */
-.header-context .terminal-session-badge {
-  flex-shrink: 0;
-  max-width: 200px;
+/* Open sessions sit between the mode name and Copy/Export. Three pills at most
+   are painted; the rest live in the +N menu. The strip may give width back
+   before the action buttons, while each label ellipsizes inside its own pill. */
+.header-context .terminal-session-tabs {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 510px;
+}
+
+.header-context .terminal-session-tab {
+  flex: 0 1 164px;
+  min-width: 88px;
+  max-width: 164px;
 }
 
 /* The editor's path, likewise: capped so a deep path cannot park Save and
@@ -2858,15 +2862,11 @@ html:not(.has-custom-titlebar) .header-palette-btn {
    out of room before the window does. With the tab strip gone the box competes
    only with the toolbar's 177px and the header's own 8px gap, so both tiers sit
    far below where they used to.
-   Measured floors: the terminal group is 447px with Clear and 375px without it
-   (name 75 + pill 142 + three buttons 212), and the editor is 285px. Scan
-   results need no tier of their own — they are the terminal group's elastic
-   item and flex shrink already collapses them to nothing first.
-   Everything else holds its width, so a group one pixel too wide would have
-   its right edge — Export, or the editor's ✕ — silently clipped by
-   .header-context's overflow. The tiers exist to prevent that, and they are
-   sized for the pill at its 200px cap rather than at the 142px the usual port
-   measures, so a long by-id label cannot clip the buttons either. */
+   The terminal group no longer has one fixed-width pill: up to three session
+   tabs shrink together before the group runs out of room. Scan results remain
+   its elastic item, and labels ellipsize inside the 88px pill floor. Everything
+   else holds its width, so the tiers below keep Export and the editor's ✕ from
+   being silently clipped by .header-context's overflow. */
 @container (max-width: 700px) {
   /* Clear Range is the widest of the terminal's three and has the line context
      menu and Esc as equivalents. Dropping it takes that group's floor from
@@ -4511,7 +4511,238 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 }
 
 .usb-filter {
-  width: 150px;
+  width: 170px;
+}
+
+.usb-view-switch {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.usb-view-btn {
+  padding: 3px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.usb-view-btn + .usb-view-btn {
+  border-left: 1px solid var(--border);
+}
+
+.usb-view-btn:hover {
+  color: var(--text);
+}
+
+.usb-view-btn.is-active {
+  background: rgba(var(--accent-rgb), 0.14);
+  color: var(--accent);
+}
+
+/* ── USB device view: one card per physical device ── */
+
+.usb-list.is-device-view {
+  padding: 8px 10px 14px;
+}
+
+.usb-dev-section + .usb-dev-section {
+  margin-top: 12px;
+}
+
+.usb-dev-section-title {
+  margin: 0 2px 6px;
+  color: #91a3b8;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  user-select: none;
+}
+
+.usb-dev-section-title.is-toggle {
+  cursor: pointer;
+}
+
+.usb-dev-section-title.is-toggle:hover {
+  color: var(--text);
+}
+
+.usb-dev-caret {
+  display: inline-block;
+  width: 12px;
+}
+
+.usb-dev-count {
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: rgba(116, 135, 158, 0.16);
+  color: var(--text-dim);
+  font-weight: 600;
+}
+
+.usb-dev-section.is-no-serial .usb-dev-section-title {
+  color: #ff9f7a;
+}
+
+.usb-dev-card {
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(116, 135, 158, 0.2);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: rgba(20, 28, 36, 0.7);
+  cursor: pointer;
+}
+
+.usb-dev-card:hover {
+  border-color: rgba(var(--accent-rgb), 0.35);
+  border-left-color: var(--accent);
+}
+
+.usb-dev-card.is-selected {
+  background: rgba(var(--accent-rgb), 0.1);
+  border-color: rgba(var(--accent-rgb), 0.55);
+}
+
+.usb-dev-card.is-no-serial {
+  border-left-color: #ff9f7a;
+}
+
+.usb-dev-card.is-other {
+  border-left-color: rgba(116, 135, 158, 0.45);
+  opacity: 0.85;
+}
+
+.usb-dev-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.usb-dev-name {
+  color: #e2edf8;
+  font-size: 13px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usb-dev-chip {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border: 1px solid rgba(116, 135, 158, 0.28);
+  border-radius: var(--radius-xs);
+  color: var(--text-dim);
+  font-size: 10px;
+  line-height: 15px;
+}
+
+.usb-dev-chip.is-path {
+  margin-left: auto;
+  color: #79c8ff;
+  border-color: rgba(121, 200, 255, 0.3);
+}
+
+.usb-dev-sub,
+.usb-dev-loc {
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usb-dev-ifaces {
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px dashed rgba(116, 135, 158, 0.2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.usb-dev-iface {
+  display: grid;
+  grid-template-columns: 34px minmax(120px, auto) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px;
+  border-radius: var(--radius-xs);
+  font-size: 11px;
+}
+
+.usb-dev-iface:hover {
+  background: rgba(116, 135, 158, 0.1);
+}
+
+.usb-dev-iface.is-selected {
+  background: rgba(var(--accent-rgb), 0.16);
+}
+
+.usb-dev-ifnum {
+  color: var(--text-muted);
+}
+
+.usb-dev-endpoints {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.usb-dev-tty {
+  padding: 0 6px;
+  border: 1px solid rgba(var(--accent-rgb), 0.4);
+  border-radius: var(--radius-xs);
+  background: rgba(var(--accent-rgb), 0.1);
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  cursor: pointer;
+}
+
+.usb-dev-tty:hover {
+  background: rgba(var(--accent-rgb), 0.22);
+}
+
+.usb-dev-net {
+  padding: 0 6px;
+  border: 1px solid rgba(143, 214, 160, 0.35);
+  border-radius: var(--radius-xs);
+  color: #8fd6a0;
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.usb-dev-none {
+  color: var(--text-muted);
+}
+
+.usb-dev-ifname {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usb-dev-hint {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  background: rgba(255, 159, 122, 0.08);
+  color: #ffbf9f;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: normal;
+  user-select: text;
 }
 
 /* The degradation banner. Amber rather than red: the topology below it is
@@ -5554,6 +5785,14 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 /* ── Terminal session badge ───────────────────────────────────────── */
 
+.terminal-session-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
 .terminal-session-badge {
   display: inline-flex;
   align-items: center;
@@ -5575,6 +5814,65 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+}
+
+.terminal-session-tab {
+  flex-shrink: 0;
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+}
+
+.terminal-session-tab:hover,
+.terminal-session-tab:focus-visible {
+  border-color: rgba(var(--accent-rgb), 0.42);
+  background: rgba(var(--accent-rgb), 0.1);
+}
+
+.terminal-session-tab.is-active {
+  font-weight: 800;
+  box-shadow: inset 0 -2px 0 currentColor;
+}
+
+.terminal-session-tab:not(.is-active) {
+  color: var(--text-dim);
+  border-color: rgba(116, 135, 158, 0.2);
+  background: rgba(17, 22, 28, 0.48);
+}
+
+.terminal-session-tab:not(.is-active)::before {
+  opacity: 0.55;
+  box-shadow: none;
+}
+
+.terminal-session-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  flex-shrink: 0;
+  min-width: 34px;
+  height: 23px;
+  padding: 0 5px;
+  border: 1px dashed rgba(116, 135, 158, 0.3);
+  border-radius: var(--radius-lg);
+  background: rgba(17, 22, 28, 0.58);
+  color: var(--text-dim);
+  font: 700 10px var(--mono);
+  cursor: pointer;
+}
+
+.terminal-session-more:hover,
+.terminal-session-more:focus-visible {
+  border-color: rgba(var(--accent-rgb), 0.48);
+  background: rgba(var(--accent-rgb), 0.1);
+  color: var(--accent);
+  outline: none;
+}
+
+.terminal-session-more .icon {
+  width: 11px;
+  height: 11px;
 }
 
 /* Tuck the pill's right edge in when the ✕ is showing. */
@@ -6319,6 +6617,11 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   transition: color 0.15s, border-color 0.15s;
 }
 
+.ns-type-tab:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
 .ns-type-tab:hover {
   color: var(--text-dim);
 }
@@ -6627,6 +6930,39 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   border: 1px solid rgba(116, 135, 158, 0.18);
 }
 
+.ns-port-badge-none {
+  color: #ff9f7a;
+  background: rgba(255, 159, 122, 0.1);
+  border: 1px solid rgba(255, 159, 122, 0.3);
+}
+
+/* A module on the bus with nothing to open: visible, but not a choice. */
+.ns-port-item-portless {
+  cursor: default;
+  align-items: flex-start;
+  border-style: dashed;
+  background: rgba(20, 28, 36, 0.4);
+}
+
+.ns-port-item-portless:hover {
+  border-color: rgba(116, 135, 158, 0.18);
+  background: rgba(20, 28, 36, 0.4);
+}
+
+.ns-port-item-portless .ns-port-dot {
+  margin-top: 4px;
+  border-style: dashed;
+}
+
+.ns-port-hint {
+  color: #c9b48a;
+  font-size: 10px;
+  line-height: 1.45;
+  white-space: normal;
+  word-break: break-word;
+  user-select: text;
+}
+
 .ns-no-ports {
   padding: 12px 10px;
   color: var(--text-muted);
@@ -6732,10 +7068,21 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   gap: 8px;
 }
 
+.ns-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .ns-connect-btn {
   min-width: 100px;
   min-height: 30px;
   font-weight: 700;
+}
+
+.ns-save-btn {
+  min-width: 72px;
+  min-height: 30px;
 }
 
 /* ── Highlight rules editor ───────────────────────────────────────── */

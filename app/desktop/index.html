@@ -372,10 +372,9 @@
             <!-- Terminal: live session + the log actions that act on it. -->
             <div class="header-context-group" data-context="terminal">
               <span class="header-mode-name">Terminal</span>
-              <span id="terminal-session-badge" class="terminal-session-badge no-session">
-                <span id="terminal-session-badge-text" class="terminal-session-badge-text">No session</span>
-                <button id="close-terminal-session" class="session-close-btn hidden" title="Close current terminal session"><svg class="icon"><use href="#i-x"/></svg></button>
-              </span>
+              <div id="terminal-session-tabs" class="terminal-session-tabs" role="tablist" aria-label="Open terminal sessions">
+                <span class="terminal-session-badge no-session">No session</span>
+              </div>
               <!-- Empty until a scan runs. It is the group's flex sponge, so
                    when it does hold text it ellipsizes instead of pushing the
                    buttons right. -->
@@ -1005,7 +1004,11 @@
                   <span class="info-copy info-copy-sm" id="usb-tree-meta"></span>
                 </div>
                 <div class="usb-bar-actions">
-                  <input id="usb-tree-filter" class="compact-input usb-filter" type="text" placeholder="Filter nodes…" aria-label="Filter USB tree nodes">
+                  <div class="usb-view-switch" role="group" aria-label="USB view">
+                    <button id="usb-tree-view-devices" type="button" class="usb-view-btn is-active" data-usb-view="devices" title="One card per physical device, listing its ports">按设备</button>
+                    <button id="usb-tree-view-topology" type="button" class="usb-view-btn" data-usb-view="topology" title="Raw bus topology: controllers, hubs, ports, interfaces">拓扑</button>
+                  </div>
+                  <input id="usb-tree-filter" class="compact-input usb-filter" type="text" placeholder="Filter: name, tty, VID:PID…" aria-label="Filter USB devices">
                   <button id="usb-tree-expand" class="icon-btn has-label" title="Expand all branches">Expand</button>
                   <button id="usb-tree-collapse" class="icon-btn has-label" title="Collapse to host controllers">Collapse</button>
                   <button id="usb-tree-copy" class="icon-btn" title="Copy the tree as indented text"><svg class="icon"><use href="#i-copy"/></svg></button>
@@ -1022,7 +1025,7 @@
                 <div id="usb-tree-list" class="usb-list" role="tree" aria-label="USB device tree"></div>
                 <div id="usb-tree-detail" class="usb-detail">
                   <div class="usb-detail-empty" id="usb-tree-detail-empty">
-                    Select a node to see its descriptors, its driver and the evidence behind each label.
+                    Select a device or interface to see its descriptors, its driver and the evidence behind each label.
                   </div>
                   <div id="usb-tree-detail-body" class="usb-detail-body hidden"></div>
                 </div>
@@ -1141,7 +1144,7 @@
             </select>
             <!-- Hands a scoped token to an agent running outside probeX. The
                  modal is the only place that token is ever shown. -->
-            <button id="mcp-attach-open" class="icon-btn has-label" type="button" title="Attach an external MCP agent to the current session">MCP</button>
+            <button id="mcp-attach-open" class="icon-btn has-label" type="button" title="Attach an external MCP agent to connected serial sessions">MCP</button>
             <button id="toggle-console" class="icon-btn" title="Collapse/Expand AI panel"><svg class="icon"><use href="#i-chevron-right"/></svg></button>
           </div>
         </div>
@@ -1761,7 +1764,7 @@
         <div class="settings-page-stack">
           <section class="settings-card">
             <h3 class="settings-card-title">1 · Session and access</h3>
-            <p class="settings-card-desc">The agent gets its own scoped token for one live serial session — not the app's master token. Read-only can observe and read the log; read + write also sends commands, with dangerous ones still held for your approval. The token dies when you detach or close the session.</p>
+            <p class="settings-card-desc">The agent gets its own scoped token — not the app's master token — for all serial sessions currently open in probeX. One MCP server uses the selected port by default; the agent can name another open port without scanning or opening ports itself. Read-only can observe and read logs; read + write can also send commands, with dangerous ones still held for your approval. The token is revoked when detached or when any covered session closes; sessions opened later are not included.</p>
             <div class="settings-card-body">
               <div id="mcp-attach-session" class="info-copy">No serial session connected.</div>
               <div class="mcp-attach-form">
@@ -1824,7 +1827,7 @@
     <div id="new-session-modal" class="ns-overlay hidden" role="dialog" aria-modal="true" aria-label="New Session">
       <div class="ns-panel">
         <div class="ns-header">
-          <span class="ns-title">New Session</span>
+          <span class="ns-title" id="ns-title">New Session</span>
           <button id="ns-close" class="icon-btn ns-close-btn" title="Close"><svg class="icon"><use href="#i-x"/></svg></button>
         </div>
 
@@ -2073,7 +2076,10 @@
 
         <div class="ns-footer">
           <button id="ns-refresh" class="toolbar-btn"><svg class="icon"><use href="#i-refresh"/></svg>Refresh</button>
-          <button id="ns-connect" class="action-btn action-primary ns-connect-btn">Connect</button>
+          <div class="ns-footer-actions">
+            <button id="ns-save" class="action-btn action-neutral ns-save-btn hidden">Save</button>
+            <button id="ns-connect" class="action-btn action-primary ns-connect-btn">Connect</button>
+          </div>
         </div>
       </div>
     </div>

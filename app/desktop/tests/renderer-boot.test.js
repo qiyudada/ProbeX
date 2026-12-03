@@ -156,7 +156,7 @@ const BOUND_CONTROLS = [
   'send-command', 'at-text-mode', 'at-hex-mode',
   'send-script', 'import-script-file',
   'send-file-select', 'send-file-send', 'send-file-cancel', 'send-file-protocol',
-  'header-clear-terminal', 'close-terminal-session',
+  'header-clear-terminal', 'terminal-session-tabs',
   'copy-terminal-log', 'export-terminal-log',
   'decode-toggle', 'toggle-console', 'open-command-palette', 'header-command-palette',
   // log monitor / tracker
@@ -185,6 +185,7 @@ const BOUND_CONTROLS = [
   // no listener on the container leaves a tree nobody can click.
   'usb-tree-list', 'usb-tree-detail-body', 'usb-tree-refresh',
   'usb-tree-expand', 'usb-tree-collapse', 'usb-tree-copy', 'usb-tree-filter',
+  'usb-tree-view-devices', 'usb-tree-view-topology',
   // iPerf3
   'iperf-run-btn', 'iperf-status-btn', 'iperf-parse-json', 'iperf-clear',
   'iperf-copy-report', 'iperf-download-report',

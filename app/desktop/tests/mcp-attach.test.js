@@ -1,8 +1,8 @@
 // External MCP attachments: the scoped-token path.
 //
 // The in-app agent is covered elsewhere. What matters here is the boundary:
-// an outside agent must get a token that reaches exactly one session at
-// exactly the access level the user chose, and detaching must actually revoke
+// an outside agent must get a token that reaches the connected-session
+// snapshot at exactly the access level the user chose, and detaching must revoke
 // it. A regression that widened the scope would otherwise look like a working
 // feature in every other test.
 
@@ -17,7 +17,7 @@ const { createAppServer } = require('../app-server');
 const TEST_TOKEN = 'test-token-mcp-attach';
 process.env.PROBEX_API_TOKEN = TEST_TOKEN;
 
-test('an attachment config is scoped to one session and carries no token in argv', async () => {
+test('an attachment config covers connected serial sessions and carries no token in argv', async () => {
   const userDataPath = tempUserDataPath();
   const bridgeDir = tempUserDataPath();
   const cliPath = writeEchoBridge(bridgeDir);
@@ -58,6 +58,60 @@ test('an attachment config is scoped to one session and carries no token in argv
     assert.equal(listed.body.attachments.length, 1);
     assert.equal(listed.body.attachments[0].attachId, attachment.attachId);
     assert.equal(listed.body.attachments[0].token, undefined, 'the list must not re-expose the token');
+  } finally {
+    server.stop();
+    restoreCliPath(previous);
+  }
+});
+
+test('a write attachment routes to each connected port, but not sessions opened later', async () => {
+  const userDataPath = tempUserDataPath();
+  const bridgeDir = tempUserDataPath();
+  const cliPath = writeEchoBridge(bridgeDir);
+  const previous = process.env.PROBEX_CLI_PATH;
+  process.env.PROBEX_CLI_PATH = cliPath;
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const first = await connectSession(server, '/dev/ttyFAKE0');
+    const second = await connectSession(server, '/dev/ttyFAKE1');
+    const created = await request(server.url, 'POST', '/api/mcp/attach', {
+      body: { sessionId: first.sessionId, mode: 'write' },
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+
+    const mcpServers = created.body.config.mcpServers;
+    assert.deepEqual(Object.keys(mcpServers), ['probex']);
+    assert.equal(created.body.attachment.sessionIds.length, 2);
+    assert.match(created.body.command, /mcp__probex__\*/);
+    const serverEntry = mcpServers.probex;
+    assert.match(serverEntry.args.join(' '), new RegExp(`--session-id ${first.sessionId}`));
+    assert.deepEqual(JSON.parse(serverEntry.env.PROBEX_SESSION_TARGETS), [
+      { session_id: first.sessionId, port: '/dev/ttyFAKE0', baudrate: 115200 },
+      { session_id: second.sessionId, port: '/dev/ttyFAKE1', baudrate: 115200 },
+    ]);
+    const conflictingAgent = await request(server.url, 'POST', '/api/agent/run', {
+      body: { sessionId: second.sessionId, question: 'check status' },
+    });
+    assert.equal(conflictingAgent.status, 409);
+    assert.equal(conflictingAgent.body.error.code, 'SESSION_BUSY');
+
+    for (const session of [first, second]) {
+      const sent = await request(server.url, 'POST', `/api/serial/${session.sessionId}/agent-exec`, {
+        token: created.body.token,
+        body: { agentId: created.body.attachment.attachId, text: 'AT', responseTimeoutMs: 500 },
+      });
+      assert.equal(sent.status, 200, JSON.stringify(sent.body));
+      assert.match(sent.body.response, /OK/);
+    }
+
+    const later = await connectSession(server, '/dev/ttyFAKE2');
+    const outsideScope = await request(server.url, 'POST', `/api/serial/${later.sessionId}/agent-session`, {
+      token: created.body.token,
+      body: {},
+    });
+    assert.equal(outsideScope.status, 403);
+    assert.equal(outsideScope.body.error.code, 'ATTACH_SCOPE');
   } finally {
     server.stop();
     restoreCliPath(previous);

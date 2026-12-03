@@ -67,6 +67,10 @@ class UsbNode:
     #: node carries its own; device and hub nodes carry the union of their children's,
     #: which is what the page shows as "this device offers these ports".
     tty: list[str] = field(default_factory=list)
+    #: Network interfaces this interface node registered (``enx5ae7c54b08a5``,
+    #: ``wwan0``). A module in an NCM/RNDIS/MBIM-only composition has no tty at all,
+    #: and the netdev name is then the only thing that tells the reader it is alive.
+    net: list[str] = field(default_factory=list)
     #: Roles of the interfaces this node carries. Interface nodes hold exactly one.
     roles: list[InterfaceRole] = field(default_factory=list)
     #: Raw descriptors. Empty when the platform cannot supply them or the caller asked
@@ -123,6 +127,7 @@ class UsbNode:
             "serial": self.serial,
             "driver": self.driver,
             "tty": self.tty,
+            "net": self.net,
         }
         payload.update({key: value for key, value in optional.items() if value not in ("", None, [])})
         if self.roles:
@@ -188,6 +193,8 @@ class UsbNode:
             parts.append(f"{self.speed} Mbps")
         if self.tty:
             parts.append("tty=" + ",".join(self.tty))
+        if self.net:
+            parts.append("net=" + ",".join(self.net))
         parts.extend(f"[{role.label}·{confidence_label(role.confidence)}]" for role in self.roles)
         return " · ".join(parts)
 

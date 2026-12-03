@@ -53,7 +53,7 @@ from .hwinfo import collect_hwinfo, format_hwinfo
 from .usb.descriptors import UsbDescriptor
 from .usb.model import UsbNode, UsbTree
 from .usb.roles import confidence_label
-from .usb.tree import collect_usb_tree, format_tree_text
+from .usb.tree import collect_usb_tree, devices_without_serial, format_tree_text, usb_device_summaries
 from .failure_patterns import FailureMatcher
 from .log_tracker import LogTracker
 from .logging_utils import SessionLogger
@@ -70,7 +70,7 @@ from .workspace_paths import (
     resolve_sessions_dir,
     tool_manifest_roots,
 )
-from .serial_engine import SerialEngine, format_hex, parse_hex_bytes
+from .serial_engine import SerialEngine, format_hex, parse_hex_bytes, usb_tree_or_none
 from .serial_transfer import SerialTransferError, send_file as transfer_serial_file
 from .skill_kb import SkillKnowledgeBase
 from .sms_pdu_codec import decode_pdu, encode_pdu
@@ -175,15 +175,29 @@ def list_ports(
 ) -> None:
     """List available serial ports."""
 
-    ports = SerialEngine.list_available_ports(enrich=not no_enrich)
+    tree = usb_tree_or_none()
+    ports = SerialEngine.list_available_ports(enrich=not no_enrich, usb_tree=tree)
+    # Modules that are on the bus but expose no tty. Without these, a module in a
+    # network-only USB composition (or one no driver claimed) is simply absent from
+    # the listing, which reads as "not plugged in".
+    portless = devices_without_serial(tree) if tree is not None else []
     if json_output:
-        payload: object = {"ports": ports, "groups": _build_device_tree_groups(ports)} if device_tree else ports
+        payload: object = (
+            {
+                "ports": ports,
+                "groups": _build_device_tree_groups(ports),
+                "devices_without_ports": portless,
+            }
+            if device_tree
+            else ports
+        )
         sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2))
         sys.stdout.write("\n")
         return
 
     if not ports:
         console.print("[yellow]No serial ports found.[/yellow]")
+        _print_portless_devices(portless)
         return
 
     if device_tree:
@@ -206,6 +220,7 @@ def list_ports(
                     item.get("location_path", ""),
                 )
             console.print(table)
+        _print_portless_devices(portless)
         return
 
     table = Table(title="Available Serial Ports")
@@ -1010,6 +1025,18 @@ def sms_pdu_decode(
     console.print(table)
 
 
+def _print_portless_devices(devices: list[dict[str, Any]]) -> None:
+    for entry in devices:
+        net = ", ".join(entry.get("net", []))
+        console.print(
+            f"[yellow]! {entry.get('label', entry.get('id'))}[/yellow] "
+            f"({entry.get('vid_pid', '')} @ USB {entry.get('usb_path', entry.get('id'))})"
+            f"{f' net={net}' if net else ''}: 无串口"
+        )
+        if entry.get("hint"):
+            console.print(f"  {entry['hint']}", markup=False)
+
+
 def _build_device_tree_groups(ports: list[dict[str, str]]) -> list[dict[str, object]]:
     grouped: dict[str, list[dict[str, str]]] = {}
     for port in ports:
@@ -1732,10 +1759,16 @@ def bridge(
                 target=_bridge_monitor_modem_lines,
                 args=(engine, stop_event),
             )
-            bridge_threads.extend([reader, writer, line_monitor])
+            baud_guard = threading.Thread(
+                target=_bridge_guard_baudrate,
+                args=(engine, stop_event),
+                daemon=True,
+            )
+            bridge_threads.extend([reader, writer, line_monitor, baud_guard])
             reader.start()
             writer.start()
             line_monitor.start()
+            baud_guard.start()
             while not stop_event.is_set():
                 if not reader.is_alive() or not writer.is_alive():
                     stop_event.set()
@@ -1927,6 +1960,18 @@ def _handle_bridge_control_frame(engine: SerialEngine, payload: bytes) -> None:
         dtr=dtr if isinstance(dtr, bool) else None,
         rts=rts if isinstance(rts, bool) else None,
     )
+
+
+def _bridge_guard_baudrate(engine: SerialEngine, stop_event: threading.Event) -> None:
+    while not stop_event.wait(1.0):
+        try:
+            if engine.restore_baudrate_if_drifted():
+                sys.stderr.write(
+                    f"Serial bridge: baud rate was changed externally; restored to {engine.config.baudrate}.\n"
+                )
+                sys.stderr.flush()
+        except (OSError, SerialException):
+            return
 
 
 def _bridge_monitor_modem_lines(engine: SerialEngine, stop_event: threading.Event) -> None:
@@ -3767,6 +3812,7 @@ def usb_tree(
 
     if json_output:
         payload = tree.to_dict(include_descriptors=not no_descriptors)
+        payload["devices"] = usb_device_summaries(tree)
         sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         return
 

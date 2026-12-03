@@ -309,6 +309,7 @@ class _Walker:
         interface_string = _read_text(iface_dir / "interface")
         driver = _link_name(iface_dir / "driver")
         tty = _tty_names(iface_dir)
+        net = _net_names(iface_dir)
 
         node = m.UsbNode(
             id=name,
@@ -323,6 +324,7 @@ class _Walker:
             driver=driver,
             product=interface_string,
             tty=tty,
+            net=net,
         )
         if not driver and not tty:
             node.notes.append(
@@ -492,6 +494,15 @@ def _tty_names(iface_dir: Path) -> list[str]:
         elif entry.is_dir() or entry.is_symlink():
             names.append(entry.name)
     return sorted(set(names))
+
+
+def _net_names(iface_dir: Path) -> list[str]:
+    """The network interfaces this interface registered (``<iface>/net/<name>``)."""
+
+    try:
+        return sorted(entry.name for entry in (iface_dir / "net").iterdir())
+    except OSError:
+        return []
 
 
 def _port_child(port_dir: Path) -> str:

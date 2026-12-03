@@ -79,6 +79,15 @@ aliases / sort_key` 外，还带上 USB 拓扑与角色（**原有 key 的语义
 终端表格里的 Role 列只在置信度不是 `high` 时补一个 `·中` / `·低` 标记；完整依据见
 `probex usb`。
 
+`--device-tree --json` 额外带一个 `devices_without_ports` 列表：**已经在 USB 总线上、但
+没有任何串口**的模组（例如 USB 组合只暴露 NCM/RNDIS/MBIM 网卡，或接口没绑上驱动）。每项
+带 `label` / `vid_pid` / `usb_path` / `location` / `net`（网卡名）/ `interfaces` 和一条
+`hint` 说明原因。终端输出会在表格后面用 `!` 列出这些设备，避免"插上了却看不到"被误判成
+没插好。
+
+`probex usb --json` 的顶层同样多一个 `devices`：每个物理设备（不含 hub）一项，列出它的
+每个接口及其 tty / 网卡 / 角色，`status` 为 `serial` / `no-serial` / `other`。
+
 ## `probex usb`
 
 显示 USB 设备树：主机控制器 → 根 hub → 端口 → 设备 → 接口 → 端点。每个串口接口都带

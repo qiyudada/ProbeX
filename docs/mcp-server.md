@@ -16,6 +16,23 @@ probex-mcp
 
 服务端通过 stdio 使用换行分隔的 JSON-RPC 2.0，与 MCP 协议一致。
 
+## 接入 probeX 已打开的串口
+
+在桌面端 Assistant 面板点 **MCP** 生成外部 Agent 配置。配置会为生成时
+配置只启动一个 `probex` MCP server，避免每个端口各启动一个 MCP 进程。工具默认
+使用生成配置时当前选中的串口；`session_info`、`serial_read`、`serial_capture`、
+`serial_send` 都可传 `port` 来选择配置时已打开的其他端口。Agent 可直接按当前端口
+或用户点名的端口操作；工具复用 probeX 已有连接，不会扫描后另开串口。
+
+对 Agent 说“用 probeX 当前串口检查状态”或“通过 probeX 的 COM5 检查状态”即可；
+Agent 应先调用 `session_info`（指定端口时传 `port`），再用 `serial_read`、
+`serial_capture` 或 `serial_send`。probeX 路由模式会隐藏 `serial_list_ports`，
+`usb_device_tree` 等本机端口发现工具，避免 Agent 为已连接会话重复扫描端口。
+
+只读授权可查看会话信息和日志；**Read + write** 还允许发送命令，危险命令仍需
+在 probeX 中人工确认。授权只包含生成配置时已连接的串口；之后新连接的会话不会
+自动加入。关闭任一已授权会话会撤销整份附件，随时也可在 MCP 面板中 detach。
+
 ## 暴露的工具
 
 采集与验证：

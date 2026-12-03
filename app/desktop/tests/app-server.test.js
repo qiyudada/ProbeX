@@ -2235,6 +2235,53 @@ test('recent-sessions API returns empty list initially', async () => {
   }
 });
 
+test('recent-sessions PUT saves edited parameters and preserves connection metadata', async () => {
+  const userDataPath = tempUserDataPath();
+  fs.mkdirSync(userDataPath, { recursive: true });
+  fs.writeFileSync(path.join(userDataPath, 'recent-sessions.json'), JSON.stringify([{
+    type: 'serial',
+    port: '/dev/ttyUSB9',
+    baudrate: 57600,
+    bytesize: 7,
+    parity: 'E',
+    stopbits: 2,
+    lineEnding: 'cr',
+    flowControl: { rtscts: true, xonxoff: false },
+    lastSessionId: 'sess_old',
+    lastConnectedAt: '2026-01-02T03:04:05.000Z',
+    connectionCount: 6,
+  }]));
+
+  const server = createAppServer({ userDataPath });
+  await server.start();
+  try {
+    const originalKey = encodeURIComponent('serial:/dev/ttyUSB9:57600');
+    const saved = await requestJson(server.url, 'PUT', `/api/recent-sessions/${originalKey}`, {
+      type: 'serial',
+      port: '/dev/ttyUSB9',
+      baudrate: 38400,
+      bytesize: 8,
+      parity: 'N',
+      stopbits: 1,
+      lineEnding: 'lf',
+      flowControl: { rtscts: false, xonxoff: true },
+    });
+
+    assert.equal(saved.entry.baudrate, 38400);
+    assert.equal(saved.entry.lineEnding, 'lf');
+    assert.equal(saved.entry.lastSessionId, 'sess_old');
+    assert.equal(saved.entry.lastConnectedAt, '2026-01-02T03:04:05.000Z');
+    assert.equal(saved.entry.connectionCount, 6);
+
+    const loaded = await requestJson(server.url, 'GET', '/api/recent-sessions');
+    assert.equal(loaded.recentSessions.length, 1, 'editing a key must replace the old entry');
+    assert.equal(loaded.recentSessions[0].baudrate, 38400);
+    assert.equal(loaded.recentSessions[0].lineEnding, 'lf');
+  } finally {
+    server.stop();
+  }
+});
+
 test('recent-sessions persists and can be deleted', async () => {
   const userDataPath = tempUserDataPath();
   const server = createAppServer({ userDataPath });
@@ -2592,6 +2639,19 @@ test('the WebSocket still rejects a non-/ws path that carries a valid token', as
     const result = await tryUpgrade(server.url, '/ws-anything?token=secret-token');
 
     assert.equal(result.upgraded, false);
+  } finally {
+    server.stop();
+  }
+});
+
+test('the usb hot-plug signature is stable while nothing is plugged', async () => {
+  const server = createAppServer({ userDataPath: tempUserDataPath() });
+  await server.start();
+  try {
+    const first = await requestJson(server.url, 'GET', '/api/usb/signature');
+    const second = await requestJson(server.url, 'GET', '/api/usb/signature');
+    assert.equal(first.supported, process.platform === 'linux');
+    assert.equal(first.signature, second.signature);
   } finally {
     server.stop();
   }

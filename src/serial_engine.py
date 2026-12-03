@@ -29,13 +29,21 @@ class SerialEngine:
         self._serial: serial.Serial | None = None
 
     @staticmethod
-    def list_available_ports(enrich: bool = True) -> list[dict[str, Any]]:
+    def list_available_ports(
+        enrich: bool = True, *, usb_tree: UsbTree | None | bool = True
+    ) -> list[dict[str, Any]]:
+        """List serial ports.
+
+        ``usb_tree`` lets a caller that also needs the tree build it once and pass it
+        in; ``True`` (the default) builds one here, ``None`` lists without it.
+        """
+
         ports_by_identity: dict[str, dict[str, Any]] = {}
         # Built once for the whole listing: the same bus serves every port on it, and a
         # per-port build would read the same sysfs entries six times. Descriptors are
         # left out because placing a port needs the topology, not the field tables --
         # ``probex usb`` is where those are wanted.
-        tree = _usb_tree()
+        tree = usb_tree_or_none() if usb_tree is True else (usb_tree or None)
 
         for port in list_ports.comports():
             device = getattr(port, "device", "") or ""
@@ -139,6 +147,32 @@ class SerialEngine:
         if rts is not None:
             self._serial.rts = bool(rts)
 
+    def restore_baudrate_if_drifted(self) -> bool:
+        """Re-apply the configured baud rate if another process changed the tty's.
+
+        termios state belongs to the tty, not to our file descriptor, so anything that
+        opens the same node afterwards (ModemManager probing, ``stty``, another tool)
+        can silently reset it. Returns True when a correction was made. POSIX only.
+        """
+
+        if not self._serial or not self._serial.is_open:
+            return False
+        try:
+            import termios
+        except ImportError:
+            return False
+        expected = getattr(termios, f"B{self.config.baudrate}", None)
+        if expected is None:
+            return False
+        try:
+            attrs = termios.tcgetattr(self._serial.fileno())
+        except (OSError, termios.error, ValueError):
+            return False
+        if attrs[4] == expected and attrs[5] == expected:
+            return False
+        self._serial.baudrate = self.config.baudrate
+        return True
+
     def modem_status(self) -> dict[str, bool | None]:
         if not self._serial or not self._serial.is_open:
             return {}
@@ -229,7 +263,7 @@ class SerialEngine:
         self.close()
 
 
-def _usb_tree() -> UsbTree | None:
+def usb_tree_or_none() -> UsbTree | None:
     """The USB tree, or ``None`` when even asking for it failed.
 
     Listing serial ports must keep working on a machine where the tree cannot be built

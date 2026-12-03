@@ -21,10 +21,10 @@ const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const PROFILE_FILE = 'desktop-profile.json';
 const RECENT_SESSIONS_FILE = 'recent-sessions.json';
 const API_TOKEN_FILE = 'api-token';
-// External MCP attachments: a scoped token bound to one live session, handed to
-// an agent running outside probeX. Deliberately not the master API token -- an
-// external agent must never be able to reach another session, the profile, or
-// the port list.
+// External MCP attachments: a scoped token bound to a snapshot of connected
+// serial sessions, handed to an agent running outside probeX. Deliberately not
+// the master API token -- it cannot reach later sessions, the profile, or the
+// serial-port enumeration API.
 const MCP_ATTACHMENT_DIR = 'mcp';
 const MCP_ATTACHMENT_DEFAULT_TTL_MS = 2 * 60 * 60 * 1000;
 const MCP_ATTACHMENT_MIN_TTL_MS = 5 * 60 * 1000;
@@ -186,18 +186,39 @@ function addRecentSession(userDataPath, sessionPublicInfo) {
   const list = readRecentSessions(userDataPath);
   const key = recentSessionKey(sessionPublicInfo);
   if (!key) return;
+  const existing = list.find(function (item) {
+    return recentSessionKey(item) === key;
+  }) || {};
   // Remove existing entry with same key
   const filtered = list.filter(function (item) {
     return recentSessionKey(item) !== key;
   });
   filtered.unshift({
+    ...existing,
     ...sessionPublicInfo,
     lastConnectedAt: new Date().toISOString(),
-    connectionCount: ((list.find(function (item) {
-      return recentSessionKey(item) === key;
-    }) || {}).connectionCount || 0) + 1,
+    connectionCount: (existing.connectionCount || 0) + 1,
   });
   writeRecentSessions(userDataPath, filtered);
+}
+
+function updateRecentSession(userDataPath, originalKey, updates) {
+  if (!originalKey || !updates || typeof updates !== 'object') return null;
+  const list = readRecentSessions(userDataPath);
+  const index = list.findIndex(function (item) {
+    return recentSessionKey(item) === originalKey;
+  });
+  if (index < 0) return null;
+
+  const updated = { ...list[index], ...updates };
+  const updatedKey = recentSessionKey(updated);
+  if (!updatedKey) return null;
+  const filtered = list.filter(function (item, itemIndex) {
+    return itemIndex !== index && recentSessionKey(item) !== updatedKey;
+  });
+  filtered.unshift(updated);
+  writeRecentSessions(userDataPath, filtered);
+  return { entry: updated, key: updatedKey };
 }
 
 function removeRecentSession(userDataPath, sessionPublicInfo) {
@@ -229,7 +250,7 @@ function createAppServer(options = {}) {
   // answered by another's UI.
   const agentApprovals = new Map();
   // External agent attachments, keyed by attachId. Each holds a scoped token
-  // for exactly one session; the token is never the master API token.
+  // for its connected serial sessions; the token is never the master API token.
   const agentAttachments = new Map();
   // One entry per (repo, resources, enrich) combination so the fast and
   // enriched passes don't evict each other on every refresh.
@@ -400,10 +421,10 @@ function presentedToken(req) {
 // ── External agent attachments ────────────────────────────────────────
 //
 // An attachment is how an agent outside probeX -- Claude Code, Codex, anything
-// that speaks MCP -- drives a session the app already holds. It gets its own
-// token, bound to one session and one capability level, instead of the master
-// token the UI holds. Detaching is therefore a real revocation: the token stops
-// matching anything, without disturbing the human's own access.
+// that speaks MCP -- drives serial sessions the app already holds. It gets its
+// own token, bound to the connected sessions and one capability level, instead
+// of the master token the UI holds. Detaching is therefore a real revocation:
+// the token stops matching anything, without disturbing the human's own access.
 
 function newAttachmentId() {
   return `atc_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
@@ -417,6 +438,7 @@ function publicAttachment(attachment) {
   return {
     attachId: attachment.attachId,
     sessionId: attachment.sessionId,
+    sessionIds: attachment.sessionIds || [attachment.sessionId],
     mode: attachment.mode,
     label: attachment.label,
     createdAt: attachment.createdAt,
@@ -487,7 +509,8 @@ function attachmentAllowsRoute(attachment, method, pathname) {
   if (!match) {
     return false;
   }
-  if (decodeURIComponent(match[1]) !== attachment.sessionId) {
+  const allowedSessions = attachment.sessionIds || [attachment.sessionId];
+  if (!allowedSessions.includes(decodeURIComponent(match[1]))) {
     return false;
   }
   // Read-only attachments can observe and ask what the session is; they cannot
@@ -513,19 +536,22 @@ function removeAgentAttachment({ attachments, sockets, approvals, attachId, reas
   // is no longer accepted, so the card can never be answered honestly again --
   // and the MCP call waiting behind it must be released rather than left to its
   // own timeout. `attachId` is the agent id the attachment used in `agent-exec`.
-  releaseAgentApprovals({
-    approvals,
-    sockets,
-    agentId: attachId,
-    sessionId: attachment.sessionId,
-    reason: ATTACHMENT_APPROVAL_REASONS[reason] || 'attachment_detached',
-  });
+  for (const sessionId of attachment.sessionIds || [attachment.sessionId]) {
+    releaseAgentApprovals({
+      approvals,
+      sockets,
+      agentId: attachId,
+      sessionId,
+      reason: ATTACHMENT_APPROVAL_REASONS[reason] || 'attachment_detached',
+    });
+  }
   fs.promises.unlink(attachment.configPath).catch(() => {});
   if (sockets) {
     broadcast(sockets, {
       type: 'agent.detached',
       attachId,
       sessionId: attachment.sessionId,
+      sessionIds: attachment.sessionIds || [attachment.sessionId],
       reason,
     });
   }
@@ -534,7 +560,7 @@ function removeAgentAttachment({ attachments, sockets, approvals, attachId, reas
 
 function detachSessionAttachments({ attachments, sockets, approvals, sessionId, reason = 'session_closed' }) {
   for (const attachment of Array.from(attachments.values())) {
-    if (attachment.sessionId === sessionId) {
+    if ((attachment.sessionIds || [attachment.sessionId]).includes(sessionId)) {
       removeAgentAttachment({ attachments, sockets, approvals, attachId: attachment.attachId, reason });
     }
   }
@@ -601,7 +627,7 @@ async function routeRequest(state) {
     if (!attachmentAllowsRoute(attachment, method, url.pathname)) {
       sendJson(res, 403, errorPayload(
         'ATTACH_SCOPE',
-        `Attachment ${attachment.attachId} is limited to ${attachment.mode === 'write' ? 'read/write' : 'read-only'} access on session ${attachment.sessionId}.`
+        `Attachment ${attachment.attachId} is limited to ${attachment.mode === 'write' ? 'read/write' : 'read-only'} access on sessions ${(attachment.sessionIds || [attachment.sessionId]).join(', ')}.`
       ));
       return;
     }
@@ -749,15 +775,25 @@ async function routeRequest(state) {
 
   // ── External MCP attach ─────────────────────────────────────────────
   // Hands an outside agent a scoped token plus a ready-to-run MCP config for
-  // one live session. Master-token only: an attachment can never mint another
-  // attachment, so the scope cannot be widened by the agent itself.
+  // all currently connected serial sessions. Master-token only: an attachment
+  // can never mint another attachment, so the scope cannot be widened by the
+  // agent itself.
   if (method === 'GET' && url.pathname === '/api/mcp/attachments') {
     pruneExpiredAgentAttachments({ attachments: agentAttachments, sockets, approvals: agentApprovals });
     const attachments = Array.from(agentAttachments.values()).map((attachment) => {
+      const sessionIds = attachment.sessionIds || [attachment.sessionId];
+      const attachedSessions = sessionIds
+        .map((sessionId) => sessions.get(sessionId))
+        .filter(Boolean);
       const session = sessions.get(attachment.sessionId);
       return {
         ...publicAttachment(attachment),
         sessionState: session ? session.state : 'missing',
+        sessions: attachedSessions.map((item) => ({
+          sessionId: item.sessionId,
+          port: item.port || null,
+          state: item.state,
+        })),
       };
     });
     sendJson(res, 200, { attachments });
@@ -777,6 +813,16 @@ async function routeRequest(state) {
     if (session.state !== 'connected') {
       throw new HttpError(409, 'SESSION_NOT_CONNECTED', `Session ${sessionId} is not connected (state: ${session.state})`);
     }
+    const targetSessions = Array.from(sessions.values()).filter((item) => (
+      item.type === 'serial' && item.state === 'connected'
+    ));
+    if (!targetSessions.some((item) => item.sessionId === sessionId)) {
+      throw new HttpError(409, 'SESSION_NOT_CONNECTED', `Session ${sessionId} is not an available connected serial session`);
+    }
+    targetSessions.sort((left, right) => (
+      left.sessionId === sessionId ? -1 : right.sessionId === sessionId ? 1 : 0
+    ));
+    const targetSessionIds = targetSessions.map((item) => item.sessionId);
     const mode = body.mode === 'write' ? 'write' : 'read';
     const label = String(body.label || '').trim().slice(0, 80) || 'external agent';
     const ttlMinutes = agentClampInt(
@@ -788,15 +834,16 @@ async function routeRequest(state) {
 
     pruneExpiredAgentAttachments({ attachments: agentAttachments, sockets, approvals: agentApprovals });
 
-    for (const agent of agents.values()) {
-      if (agent.sessionId === sessionId) {
-        throw new HttpError(409, 'SESSION_BUSY', `An internal agent task (${agent.agentId}) already holds this session; stop it before attaching an external agent`);
-      }
-    }
     if (mode === 'write') {
+      for (const agent of agents.values()) {
+        if (targetSessionIds.includes(agent.sessionId)) {
+          throw new HttpError(409, 'SESSION_BUSY', `An internal agent task (${agent.agentId}) already holds session ${agent.sessionId}; stop it before attaching an external agent`);
+        }
+      }
       for (const existing of agentAttachments.values()) {
-        if (existing.sessionId === sessionId && existing.mode === 'write') {
-          throw new HttpError(409, 'ATTACH_EXISTS', `Attachment ${existing.attachId} already has write access to this session; detach it first`);
+        const existingSessionIds = existing.sessionIds || [existing.sessionId];
+        if (existing.mode === 'write' && existingSessionIds.some((id) => targetSessionIds.includes(id))) {
+          throw new HttpError(409, 'ATTACH_EXISTS', `Attachment ${existing.attachId} already has write access to one or more connected serial sessions; detach it first`);
         }
       }
     }
@@ -809,7 +856,8 @@ async function routeRequest(state) {
       userDataPath,
       fileStem: `attach_${attachId}`,
       agentId: attachId,
-      session,
+      sessions: targetSessions,
+      currentSessionId: sessionId,
       endpoint,
       token,
     });
@@ -818,6 +866,7 @@ async function routeRequest(state) {
     const attachment = {
       attachId,
       sessionId,
+      sessionIds: targetSessionIds,
       mode,
       label,
       token,
@@ -833,6 +882,7 @@ async function routeRequest(state) {
       type: 'agent.attached',
       attachId,
       sessionId,
+      sessionIds: targetSessionIds,
       mode,
       label,
       expiresAt: attachment.expiresAt,
@@ -945,6 +995,19 @@ async function routeRequest(state) {
     return;
   }
 
+  const recentUpdateMatch = url.pathname.match(/^\/api\/recent-sessions\/([^/]+)$/);
+  if (method === 'PUT' && recentUpdateMatch) {
+    const key = decodeURIComponent(recentUpdateMatch[1]);
+    const body = await readJsonBody(req);
+    const updated = updateRecentSession(userDataPath, key, body);
+    if (!updated) {
+      sendJson(res, 404, errorPayload('RECENT_SESSION_NOT_FOUND', 'The recent session no longer exists.'));
+      return;
+    }
+    sendJson(res, 200, { ok: true, ...updated });
+    return;
+  }
+
   if (method === 'DELETE' && url.pathname === '/api/recent-sessions') {
     writeRecentSessions(userDataPath, []);
     sendJson(res, 200, { ok: true });
@@ -963,6 +1026,21 @@ async function routeRequest(state) {
     return;
   }
 
+  // Cheap hot-plug probe the renderer polls: a fingerprint of the USB devices and
+  // serial device nodes, read straight from sysfs and /dev without spawning the
+  // CLI. When it moves, the cached scans describe a bus that no longer exists, so
+  // they are dropped here and the renderer rescans.
+  if (method === 'GET' && url.pathname === '/api/usb/signature') {
+    const signature = usbHotplugSignature();
+    if (signature !== null && usbTreeCache.signature !== undefined && signature !== usbTreeCache.signature) {
+      portTreeCache.entries.clear();
+      usbTreeCache.entries.clear();
+    }
+    if (signature !== null) usbTreeCache.signature = signature;
+    sendJson(res, 200, { signature, supported: signature !== null });
+    return;
+  }
+
   if (method === 'GET' && url.pathname === '/api/serial/ports') {
     // Two-pass listing: `enrich=0` is the pyserial-only fast pass the renderer
     // shows immediately; the default enriched pass resolves exact module names
@@ -970,6 +1048,16 @@ async function routeRequest(state) {
     const enrich = url.searchParams.get('enrich') !== '0';
     const force = url.searchParams.get('force') === '1';
     const payload = await loadPortsPayload(repoRoot, resourcesPath, portTreeCache, { enrich, force });
+    if (force) {
+      // A forced scan that sees a different set of ports means every other cached
+      // listing is out of date. Left alone, the enriched pass that follows would be
+      // served the old list and paint over the fresh one -- a just-plugged port
+      // would appear and then vanish again.
+      const devices = portDeviceSet(payload);
+      for (const [key, entry] of portTreeCache.entries) {
+        if (portDeviceSet(entry.payload) !== devices) portTreeCache.entries.delete(key);
+      }
+    }
     sendJson(res, 200, payload);
     return;
   }
@@ -1869,6 +1957,9 @@ function startSerialSession(repoRoot, resourcesPath, body, sockets, userDataPath
     bytesize: Number(body.bytesize || 8),
     parity: String(body.parity || 'N'),
     stopbits: Number(body.stopbits || 1),
+    lineEnding: ['none', 'lf', 'cr', 'crlf'].includes(String(body.lineEnding))
+      ? String(body.lineEnding)
+      : 'crlf',
     flowControl: {
       xonxoff: body.xonxoff === true,
       rtscts: body.rtscts === true,
@@ -1933,6 +2024,7 @@ function startSerialSession(repoRoot, resourcesPath, body, sockets, userDataPath
     bytesize: session.bytesize,
     parity: session.parity,
     stopbits: session.stopbits,
+    lineEnding: session.lineEnding,
     flowControl: session.flowControl,
     lastSessionId: session.sessionId,
   });
@@ -4042,7 +4134,7 @@ function mapAgentStreamEvent(agent, event, sockets) {
 // One routed MCP server entry, shared by the in-app agent and external
 // attachments. Keeping a single builder matters: a flag added for one path but
 // not the other is exactly how the two drift apart.
-function buildRoutedMcpServer({ repoRoot, resourcesPath, session, agentId, endpoint, token }) {
+function buildRoutedMcpServer({ repoRoot, resourcesPath, session, sessions = [session], agentId, endpoint, token }) {
   const invocation = cliCommand(repoRoot, resourcesPath);
   const args = [
     ...invocation.prefixArgs,
@@ -4063,6 +4155,11 @@ function buildRoutedMcpServer({ repoRoot, resourcesPath, session, agentId, endpo
     // The token goes through the environment rather than argv: argv is
     // world-readable via `ps` on a shared machine.
     PROBEX_SESSION_TOKEN: token,
+    PROBEX_SESSION_TARGETS: JSON.stringify(sessions.map((target) => ({
+      session_id: target.sessionId,
+      port: target.port || '',
+      baudrate: target.baudrate || null,
+    }))),
     PYTHONUNBUFFERED: '1',
     PYTHONUTF8: '1',
     PYTHONIOENCODING: 'utf-8',
@@ -4105,9 +4202,11 @@ function wrapMcpCommand(invocation, args) {
 }
 
 function buildRoutedMcpConfig(options) {
+  const targets = Array.isArray(options.sessions) ? options.sessions : [options.session];
+  const session = targets.find((target) => target.sessionId === options.currentSessionId) || targets[0];
   return {
     mcpServers: {
-      probex: buildRoutedMcpServer(options),
+      probex: buildRoutedMcpServer({ ...options, session, sessions: targets }),
     },
   };
 }
@@ -4199,7 +4298,7 @@ function startAgentTask({ repoRoot, resourcesPath, userDataPath, sessions, socke
     // A read-only attachment can observe alongside the in-app agent; a write
     // attachment cannot, because both would be writing to the same UART and
     // the UI would attribute the bytes to the wrong holder.
-    if (attachment.sessionId === sessionId && attachment.mode === 'write') {
+    if ((attachment.sessionIds || [attachment.sessionId]).includes(sessionId) && attachment.mode === 'write') {
       throw new HttpError(409, 'SESSION_BUSY', `External attachment ${attachment.attachId} has write access to this session; detach it first`);
     }
   }
@@ -4529,6 +4628,7 @@ function publicSession(session) {
     bytesize: session.bytesize,
     parity: session.parity,
     stopbits: session.stopbits,
+    lineEnding: session.lineEnding,
     flowControl: session.flowControl,
     startedAt: session.startedAt,
     lastError: session.lastError || '',
@@ -5112,6 +5212,32 @@ async function scanPortsPayload(repoRoot, resourcesPath, enrich) {
   return { ...normalizePortsPayload(JSON.parse(output || '{}')), enriched: enrich };
 }
 
+function portDeviceSet(payload) {
+  return (payload?.ports || []).map(function (port) { return String(port.device || ''); }).sort().join(',')
+    + '|' + (payload?.devicesWithoutPorts || []).map(function (entry) { return entry.id; }).sort().join(',');
+}
+
+// `null` where there is no cheap source (anything but Linux); the renderer then
+// keeps the manual refresh only.
+function usbHotplugSignature(sysRoot = '/sys', devRoot = '/dev') {
+  if (process.platform !== 'linux') return null;
+  try {
+    const base = path.join(sysRoot, 'bus', 'usb', 'devices');
+    // Device entries only (`3-4.2`, `usb3`), not interfaces (`3-4.2:1.0`). The
+    // devnum is included because a re-plug into the same socket keeps the name.
+    const devices = fs.readdirSync(base).filter(function (name) { return !name.includes(':'); })
+      .map(function (name) {
+        let devnum = '';
+        try { devnum = fs.readFileSync(path.join(base, name, 'devnum'), 'utf8').trim(); } catch { /* gone mid-read */ }
+        return name + '#' + devnum;
+      });
+    const ttys = fs.readdirSync(devRoot).filter(function (name) { return /^tty(USB|ACM|GS)\d+$/.test(name); });
+    return devices.concat(ttys).sort().join(',');
+  } catch {
+    return null;
+  }
+}
+
 function normalizePortsPayload(payload) {
   const ports = enrichSerialPorts(Array.isArray(payload) ? payload : (Array.isArray(payload.ports) ? payload.ports : []));
   const byDevice = new Map(ports.map(function (port) { return [String(port.device || ''), port]; }));
@@ -5127,9 +5253,16 @@ function normalizePortsPayload(payload) {
         };
       }).filter(function (group) { return Array.isArray(group.ports) && group.ports.length > 0; })
     : buildFallbackPortGroups(ports);
+  // USB modules that are attached but expose no tty (network-only composition, no
+  // driver bound). Kept apart from `groups` so a picker can never offer them as
+  // something to open, yet can still say they are there and why they have no port.
+  const devicesWithoutPorts = Array.isArray(payload?.devices_without_ports)
+    ? payload.devices_without_ports.filter(function (entry) { return entry && entry.id; })
+    : [];
   return {
     ports,
     groups,
+    devicesWithoutPorts,
   };
 }
 

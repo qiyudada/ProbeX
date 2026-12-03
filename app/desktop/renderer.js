@@ -1141,7 +1141,6 @@ const els = {
   recentPortsRow: document.getElementById('recent-ports-row'),
   captureSessionBtn: document.getElementById('capture-session'),
   closeSessionBtn: document.getElementById('close-session'),
-  closeTerminalSessionBtn: document.getElementById('close-terminal-session'),
   sessionCtrlCards: document.getElementById('session-ctrl-cards'),
   globalActions: document.getElementById('global-actions'),
   scriptLines: document.getElementById('script-lines'),
@@ -1368,9 +1367,10 @@ const els = {
   usbTreeCollapse: document.getElementById('usb-tree-collapse'),
   usbTreeCopy: document.getElementById('usb-tree-copy'),
   usbTreeRefresh: document.getElementById('usb-tree-refresh'),
-  // Session badge in terminal head
-  terminalSessionBadge: document.getElementById('terminal-session-badge'),
-  terminalSessionBadgeText: document.getElementById('terminal-session-badge-text'),
+  usbTreeViewDevices: document.getElementById('usb-tree-view-devices'),
+  usbTreeViewTopology: document.getElementById('usb-tree-view-topology'),
+  // Open-session tabs in the terminal head
+  terminalSessionTabs: document.getElementById('terminal-session-tabs'),
   // Decode popup
   decodeToggleBtn: document.getElementById('decode-toggle'),
   decodePopup: document.getElementById('decode-popup'),
@@ -1439,11 +1439,13 @@ const logMonitorWriteQueues = new WeakMap();
 
 const nsModal = {
   el: null,
+  title: null,
   portList: null,
   recentWrap: null,
   recentList: null,
   selectedInfo: null,
   selectedLabel: null,
+  saveBtn: null,
   connectBtn: null,
   baudSelect: null,
   bytesizeSelect: null,
@@ -1455,8 +1457,10 @@ const nsModal = {
   selectedPort: '',
   ports: [],
   groups: [],
+  devicesWithoutPorts: [],
   portSignature: '',
   sessionType: 'serial',
+  editingRecentKey: '',
   // SSH fields
   sshHost: null,
   sshPort: null,
@@ -1569,6 +1573,7 @@ async function boot() {
   await loadProfile();
   writeToTerminals(`${appTerminalNotice('probeX interactive terminal ready.')}\r\n`);
   await refreshPorts();
+  startUsbHotplugWatch();
   await refreshSessions();
   await loadRecentSessions();
   await refreshContexts();
@@ -2541,7 +2546,7 @@ function bindUi() {
     clearLineSelection();
     syncLineSelectionControls();
   });
-  els.closeTerminalSessionBtn?.addEventListener('click', () => void disconnectPort());
+  bindTerminalSessionTabs();
 
   bindPanelWheelBoundaries();
   bindActivityRail();
@@ -4505,20 +4510,73 @@ async function loadPortsTwoPass(apply, options = {}) {
   }
 }
 
-async function refreshPorts() {
+async function refreshPorts(options = {}) {
   await loadPortsTwoPass(function (payload, info) {
     if (!payload) {
-      appendTerminal(`[app] refresh ports failed: ${info.error.message}`);
+      if (!options.quiet) appendTerminal(`[app] refresh ports failed: ${info.error.message}`);
       return;
     }
     const ports = payload.ports || [];
     state.portCatalog = new Map(ports.map((port) => [String(port.device || ''), port]));
-    if (info.level === 'fast') {
+    if (info.level === 'fast' && !options.quiet) {
       appendTerminal(`[app] serial ports: ${ports.length}`);
     }
     renderRecentPorts();
     renderHomeViewIfActive();
   }, { force: true });
+}
+
+// Hot-plug detection. Without it every port list in the app -- the home view,
+// the USB tree page -- is a snapshot of the moment it was first drawn, and a
+// device plugged in afterwards stays invisible until someone clicks refresh.
+// The server answers from sysfs and /dev without spawning the CLI, so polling it
+// is cheap; the full rescan only runs when the fingerprint actually moves.
+const USB_HOTPLUG_POLL_MS = 2000;
+let usbHotplugTimer = null;
+let usbHotplugSignatureSeen = null;
+let usbHotplugBusy = false;
+
+function startUsbHotplugWatch() {
+  if (usbHotplugTimer) return;
+  usbHotplugTimer = setInterval(() => { void pollUsbHotplug(); }, USB_HOTPLUG_POLL_MS);
+  void pollUsbHotplug();
+}
+
+async function pollUsbHotplug() {
+  if (usbHotplugBusy || (typeof document !== 'undefined' && document.hidden === true)) return;
+  usbHotplugBusy = true;
+  try {
+    const payload = await requestJson('/api/usb/signature');
+    if (!payload || !payload.supported) {
+      // No cheap source on this platform; manual refresh stays the only way.
+      clearInterval(usbHotplugTimer);
+      usbHotplugTimer = null;
+      return;
+    }
+    const previous = usbHotplugSignatureSeen;
+    usbHotplugSignatureSeen = payload.signature;
+    if (previous === null || previous === payload.signature) return;
+    await onUsbHotplug();
+  } catch {
+    /* the next tick retries */
+  } finally {
+    usbHotplugBusy = false;
+  }
+}
+
+async function onUsbHotplug() {
+  // Give udev a moment: the USB device shows up before its tty node does, and a
+  // rescan in between would see the module without its ports.
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  await refreshPorts({ quiet: true });
+  if (state.usbTree) {
+    if (state.activeTab === 'usb-tree') {
+      await loadUsbTree(true);
+    } else {
+      // Rescanned on the next visit rather than in the background.
+      state.usbTree = null;
+    }
+  }
 }
 
 let refreshSessionsPending = false;
@@ -4619,6 +4677,7 @@ async function connectPort(options = {}) {
     bytesize: options.bytesize ?? cfg.bytesize,
     parity: options.parity ?? cfg.parity,
     stopbits: options.stopbits ?? cfg.stopbits,
+    lineEnding: options.lineEnding ?? cfg.lineEnding,
     dtr: options.dtr ?? cfg.dtr,
     rts: options.rts ?? cfg.rts,
     xonxoff: options.xonxoff ?? cfg.xonxoff,
@@ -4682,29 +4741,38 @@ function isLikelyRemoteEndpoint(value) {
   return false;
 }
 
-async function disconnectPort() {
-  if (!state.sessionId) {
+async function disconnectSession(sessionId) {
+  if (!sessionId) {
     appendTerminal('[app] no active session.');
     return;
   }
   try {
     suppressReconnectFor(3000);
-    cancelReconnect('manual disconnect');
-    const sessionId = state.sessionId;
+    const wasActive = state.sessionId === sessionId;
+    if (wasActive) cancelReconnect('manual disconnect');
     const session = getActiveSessionInfo(sessionId);
     const protocol = session && (session.type === 'ssh' || session.type === 'telnet') ? session.type : 'serial';
     await requestJson(`/api/${protocol}/${encodeURIComponent(sessionId)}/disconnect`, { method: 'POST', body: {} });
     appendTerminal(`[app] disconnected ${sessionId}`);
-    state.sessionId = '';
     destroySessionTerminal(sessionId);
-    updateFooterStatus();
-    writeToTerminals('\r\n\x1b[33m[disconnect] session disconnected\x1b[0m\r\n');
-    addChatMessage({ role: 'system', meta: 'session', content: 'Session disconnected.' });
+    if (wasActive) {
+      state.sessionId = '';
+      updateFooterStatus();
+      writeToTerminals('\r\n\x1b[33m[disconnect] session disconnected\x1b[0m\r\n');
+      addChatMessage({ role: 'system', meta: 'session', content: 'Session disconnected.' });
+    }
     await refreshSessions();
+    if (wasActive && state.sessionId && state.sessionId !== sessionId) {
+      selectSessionForView(state.sessionId);
+    }
   } catch (error) {
     updateFooterStatus();
     appendTerminal(`[app] disconnect failed: ${error.message}`);
   }
+}
+
+async function disconnectPort() {
+  return disconnectSession(state.sessionId);
 }
 
 /**
@@ -6422,10 +6490,10 @@ async function writeMcpConfig() {
 // ── External MCP attach ────────────────────────────────────────────────
 //
 // The in-app agent and an outside agent share one write primitive, but not one
-// credential: an attachment gets a token bound to a single session and to the
-// access level the user picked here. Everything in this section is about
-// keeping that distinction visible -- what exists, what it may do, and how to
-// revoke it -- rather than about the protocol itself.
+// credential: an attachment gets a token bound to the connected serial-session
+// snapshot and to the access level the user picked here. This section keeps
+// that distinction visible -- what exists, what it may do, and how to revoke
+// it -- rather than describing the protocol itself.
 
 function setMcpAttachStatus(text, tone) {
   if (!els.mcpAttachStatus) return;
@@ -6449,19 +6517,30 @@ function currentMcpAttachSession() {
 function renderMcpAttachSession() {
   if (!els.mcpAttachSession) return;
   const session = currentMcpAttachSession();
+  const connectedSerials = (state.sessionsCache || []).filter((item) => (
+    item.type === 'serial' && item.state === 'connected'
+  ));
   if (!state.sessionId) {
-    els.mcpAttachSession.textContent = 'No session connected. Open a serial session first — an attachment is bound to that session, not to the app.';
+    els.mcpAttachSession.textContent = 'No session selected. Open and select a connected serial session first.';
   } else if (!session) {
     els.mcpAttachSession.textContent = `Session ${state.sessionId} is not a serial session. Phase 1 attaches serial sessions only.`;
   } else {
-    const port = session.port || '(port unknown)';
-    const baud = session.baudrate ? `${session.baudrate} baud` : 'baud unknown';
-    els.mcpAttachSession.textContent = `${port} · ${baud} · ${session.state}`;
+    const ports = connectedSerials.map((item) => item.port || item.sessionId);
+    els.mcpAttachSession.textContent = connectedSerials.length
+      ? `Selected: ${session.port || '(port unknown)'} · ${session.baudrate || 'baud unknown'} baud. Agent access covers all connected serial sessions: ${ports.join(', ')}.`
+      : `${session.port || '(port unknown)'} · ${session.state}`;
   }
   const usable = Boolean(session && session.state === 'connected');
   if (els.mcpAttachCreate) {
     els.mcpAttachCreate.disabled = !usable;
   }
+}
+
+async function refreshMcpAttachSessions() {
+  const result = await requestJson('/api/sessions');
+  state.sessionsCache = Array.isArray(result.sessions) ? result.sessions : [];
+  ensureActiveSessionSelection(state.sessionsCache);
+  renderMcpAttachSession();
 }
 
 function openMcpAttachModal() {
@@ -6471,6 +6550,9 @@ function openMcpAttachModal() {
   els.mcpAttachModal.classList.remove('hidden');
   renderMcpAttachSession();
   setMcpAttachStatus('', '');
+  void refreshMcpAttachSessions().catch((error) => {
+    setMcpAttachStatus(`Could not refresh serial sessions: ${error.message}`, 'error');
+  });
   void loadMcpAttachments();
 }
 
@@ -6526,7 +6608,10 @@ function renderMcpAttachments() {
     const expires = attachment.expiresAt
       ? new Date(attachment.expiresAt).toLocaleString()
       : '—';
-    meta.textContent = `${attachment.sessionId} · ${attachment.sessionState || 'unknown'} · ${calls} calls · expires ${expires}`;
+    const ports = (attachment.sessions || [])
+      .map((session) => session.port || session.sessionId)
+      .join(', ');
+    meta.textContent = `${ports || attachment.sessionId} · ${calls} calls · expires ${expires}`;
 
     main.append(title, meta);
 
@@ -6562,14 +6647,25 @@ function showMcpAttachDraft(draft) {
 }
 
 async function createMcpAttachment() {
+  try {
+    await refreshMcpAttachSessions();
+  } catch (error) {
+    setMcpAttachStatus(`Could not refresh serial sessions: ${error.message}`, 'error');
+    return;
+  }
   const session = currentMcpAttachSession();
   if (!session || session.state !== 'connected') {
     setMcpAttachStatus('Attach needs a connected serial session.', 'error');
     return;
   }
   const mode = els.mcpAttachMode?.value === 'write' ? 'write' : 'read';
-  if (mode === 'write' && !confirm('Read + write lets the external agent send bytes to the device. Dangerous commands still come back here for approval. Continue?')) {
-    return;
+  if (mode === 'write') {
+    const ports = (state.sessionsCache || [])
+      .filter((item) => item.type === 'serial' && item.state === 'connected')
+      .map((item) => item.port || item.sessionId);
+    if (!confirm(`Read + write lets the external agent send bytes to these open serial sessions: ${ports.join(', ')}. Dangerous commands still come back here for approval. Continue?`)) {
+      return;
+    }
   }
   const label = String(els.mcpAttachLabel?.value || '').trim();
   const ttlMinutes = Number(els.mcpAttachTtl?.value || 120);
@@ -6595,7 +6691,8 @@ async function createMcpAttachment() {
     const expires = result.attachment?.expiresAt
       ? new Date(result.attachment.expiresAt).toLocaleString()
       : '—';
-    setMcpAttachStatus(`Attachment ${result.attachment?.attachId || ''} created; expires ${expires}. Copy the command into the external agent.`, 'ok');
+    const targetCount = result.attachment?.sessionIds?.length || 1;
+    setMcpAttachStatus(`Attachment ${result.attachment?.attachId || ''} covers ${targetCount} connected serial session(s); expires ${expires}. Copy the command into the external agent.`, 'ok');
     appendAiTrace(`[ai] external MCP attach ${result.attachment?.attachId || ''} (${mode})`);
     await loadMcpAttachments();
   } catch (error) {
@@ -9574,11 +9671,13 @@ function renderRecentPorts() {
 
 function initNewSessionModal() {
   nsModal.el = document.getElementById('new-session-modal');
+  nsModal.title = document.getElementById('ns-title');
   nsModal.portList = document.getElementById('ns-port-list');
   nsModal.recentWrap = document.getElementById('ns-recent-wrap');
   nsModal.recentList = document.getElementById('ns-recent-list');
   nsModal.selectedInfo = document.getElementById('ns-selected-info');
   nsModal.selectedLabel = document.getElementById('ns-selected-label');
+  nsModal.saveBtn = document.getElementById('ns-save');
   nsModal.connectBtn = document.getElementById('ns-connect');
   nsModal.baudSelect = document.getElementById('ns-baud');
   nsModal.bytesizeSelect = document.getElementById('ns-bytesize');
@@ -9646,6 +9745,7 @@ function initNewSessionModal() {
 
   document.getElementById('ns-close')?.addEventListener('click', closeNewSessionModal);
   document.getElementById('ns-refresh')?.addEventListener('click', () => void loadModalPorts());
+  nsModal.saveBtn?.addEventListener('click', () => void saveEditedRecentSession());
   nsModal.connectBtn?.addEventListener('click', () => void connectFromModal());
 
   nsModal.el?.addEventListener('keydown', (e) => {
@@ -9735,10 +9835,23 @@ function updateSshAuthFields() {
   document.getElementById('ns-ssh-key-row')?.classList.toggle('hidden', method !== 'key');
 }
 
-async function openNewSessionModal(initialType = 'serial') {
+function updateNewSessionMode() {
+  const editing = Boolean(nsModal.editingRecentKey);
+  if (nsModal.title) nsModal.title.textContent = editing ? 'Edit Session' : 'New Session';
+  nsModal.el?.setAttribute('aria-label', editing ? 'Edit Session' : 'New Session');
+  document.querySelectorAll('.ns-type-tab').forEach((tab) => { tab.disabled = editing; });
+  if (nsModal.saveBtn) {
+    nsModal.saveBtn.classList.toggle('hidden', !editing);
+    nsModal.saveBtn.disabled = !editing || Boolean(nsModal.connectBtn?.disabled);
+  }
+}
+
+async function openNewSessionModal(initialType = 'serial', options = {}) {
   if (!nsModal.el) return;
+  nsModal.editingRecentKey = String(options.editKey || '');
   nsModal.selectedPort = '';
   nsModal.el.classList.remove('hidden');
+  updateNewSessionMode();
 
   applySshPreset('server');
   updateSshAuthFields();
@@ -9761,18 +9874,22 @@ async function openNewSessionModal(initialType = 'serial') {
   updateModalConnect();
   renderModalRecents();
   await loadModalPorts();
+  if (nsModal.editingRecentKey === String(options.editKey || '')) {
+    selectModalRecent(nsModal.editingRecentKey);
+  }
 
   // poll for newly plugged ports while the modal is open. Uses the fast
   // pyserial-only pass (forced, so cache TTL cannot hide a fresh plug) — it is
   // cheap enough to run every 2.5s and does not block on module enrichment.
   nsModalPollTimer = setInterval(async () => {
-    const before = nsModal.ports.map((p) => p.device).join(',');
+    const before = modalPortsPresence({ ports: nsModal.ports, devicesWithoutPorts: nsModal.devicesWithoutPorts });
     try {
       const payload = await fetchPortPayload({ enrich: false, force: true });
-      const after = (payload.ports || []).map((p) => p.device).join(',');
+      const after = modalPortsPresence(payload);
       if (after !== before) {
         nsModal.ports = payload.ports || [];
         nsModal.groups = payload.groups || [];
+        nsModal.devicesWithoutPorts = payload.devicesWithoutPorts || [];
         nsModal.portSignature = modalPortsSignature(payload);
         renderModalPorts();
       }
@@ -9782,6 +9899,8 @@ async function openNewSessionModal(initialType = 'serial') {
 
 function closeNewSessionModal() {
   nsModal.el?.classList.add('hidden');
+  nsModal.editingRecentKey = '';
+  updateNewSessionMode();
   if (nsModalPollTimer) {
     clearInterval(nsModalPollTimer);
     nsModalPollTimer = null;
@@ -9804,6 +9923,7 @@ async function loadModalPorts() {
     painted = true;
     nsModal.ports = payload.ports || [];
     nsModal.groups = payload.groups || [];
+    nsModal.devicesWithoutPorts = payload.devicesWithoutPorts || [];
     nsModal.portSignature = signature;
     renderModalPorts();
   });
@@ -9812,13 +9932,25 @@ async function loadModalPorts() {
 function modalPortsSignature(payload) {
   return (payload.ports || [])
     .map((port) => [port.device, port.displayName, port.roleLabel].join('|'))
+    .concat((payload.devicesWithoutPorts || []).map((entry) => 'usb:' + entry.id + '|' + (entry.hint || '')))
+    .join(',');
+}
+
+// What the poll compares: which ttys exist and which port-less modules are on
+// the bus. A module coming up in a network-only composition adds no tty, so a
+// tty-only comparison would never repaint for it.
+function modalPortsPresence(payload) {
+  return (payload.ports || []).map((p) => p.device)
+    .concat((payload.devicesWithoutPorts || []).map((entry) => 'usb:' + entry.id))
     .join(',');
 }
 
 function renderModalPorts() {
   if (!nsModal.portList) return;
+  const portless = Array.isArray(nsModal.devicesWithoutPorts) ? nsModal.devicesWithoutPorts : [];
   if (!nsModal.ports.length) {
     nsModal.portList.innerHTML = '<div class="ns-no-ports">No serial ports detected.</div>';
+    appendModalPortlessDevices(portless);
     return;
   }
   nsModal.portList.innerHTML = '';
@@ -9870,6 +10002,34 @@ function renderModalPorts() {
     item.addEventListener('click', () => selectModalPort(device));
     nsModal.portList.appendChild(item);
   });
+  });
+  appendModalPortlessDevices(portless);
+}
+
+// Modules on the bus that expose no serial port. Shown, not hidden: a module
+// missing from the list reads as "not plugged in", when the truth is usually
+// "plugged in, but in a network-only USB mode" or "no driver claimed it".
+function appendModalPortlessDevices(devices) {
+  if (!nsModal.portList || !devices.length) return;
+  const groupEl = document.createElement('div');
+  groupEl.className = 'ns-port-group ns-port-group-portless';
+  groupEl.innerHTML = '<div class="ns-port-group-title">已连接但没有串口的设备</div>';
+  nsModal.portList.appendChild(groupEl);
+  devices.forEach((entry) => {
+    const item = document.createElement('div');
+    item.className = 'ns-port-item ns-port-item-portless';
+    item.setAttribute('aria-disabled', 'true');
+    const meta = [entry.vid_pid, entry.usb_path ? 'USB ' + entry.usb_path : '']
+      .concat((entry.net || []).map((name) => 'net ' + name))
+      .filter(Boolean)
+      .join(' · ');
+    item.innerHTML = `<span class="ns-port-dot"></span>
+      <span class="ns-port-info">
+        <span class="ns-port-device">${escapeHtml(entry.label || entry.id)}</span>
+        <span class="ns-port-desc"><span class="ns-port-badge ns-port-badge-none">NO SERIAL</span> ${escapeHtml(meta)}</span>
+        ${entry.hint ? `<span class="ns-port-hint">${escapeHtml(entry.hint)}</span>` : ''}
+      </span>`;
+    nsModal.portList.appendChild(item);
   });
 }
 
@@ -9956,6 +10116,8 @@ function selectModalRecent(dedupKey) {
     // again. Otherwise the sentinel would be read back as if it were typed.
     if (nsModal.sshCommand) nsModal.sshCommand.value = visibleStartupCommand(entry.command);
     if (nsModal.sshAuthMethod) nsModal.sshAuthMethod.value = entry.username ? 'password' : 'prompt';
+    if (nsModal.sshStrictCheck) nsModal.sshStrictCheck.checked = entry.strictHostKeyChecking === true;
+    if (nsModal.sshGetPty) nsModal.sshGetPty.checked = entry.getPty !== false;
     if (nsModal.sshPassword) nsModal.sshPassword.value = '';
     if (nsModal.sshKeyFile) nsModal.sshKeyFile.value = '';
     updateSshAuthFields();
@@ -9979,6 +10141,92 @@ function selectModalRecent(dedupKey) {
 
   renderModalRecents();
   updateModalConnect();
+}
+
+function editedRecentSessionPayload() {
+  const type = String(nsModal.sessionType || '').toLowerCase();
+  if (type === 'serial') {
+    const port = String(nsModal.selectedPort || '').trim();
+    if (!port) return null;
+    return {
+      type,
+      port,
+      baudrate: Number(nsModal.baudSelect?.value || 115200),
+      bytesize: Number(nsModal.bytesizeSelect?.value || 8),
+      parity: nsModal.paritySelect?.value || 'N',
+      stopbits: Number(nsModal.stopbitsSelect?.value || 1),
+      lineEnding: nsModal.lineSelect?.value || 'crlf',
+      flowControl: {
+        rtscts: nsModal.rtsctsToggle?.checked === true,
+        xonxoff: nsModal.xonxoffToggle?.checked === true,
+      },
+    };
+  }
+  if (type === 'ssh') {
+    const host = (nsModal.sshHost?.value || '').trim();
+    if (!host) return null;
+    return {
+      type,
+      host,
+      sshPort: Number(nsModal.sshPort?.value || 22),
+      username: (nsModal.sshUser?.value || '').trim(),
+      command: visibleStartupCommand(nsModal.sshCommand?.value) || SSH_LOGIN_SHELL_COMMAND,
+      strictHostKeyChecking: nsModal.sshStrictCheck?.checked ?? true,
+      getPty: nsModal.sshGetPty?.checked === true,
+    };
+  }
+  if (type === 'telnet') {
+    const host = (nsModal.telnetHost?.value || '').trim();
+    const command = (nsModal.telnetCommand?.value || '').trim();
+    if (!host || !command) return null;
+    return {
+      type,
+      host,
+      telnetPort: Number(nsModal.telnetPort?.value || 23),
+      username: (nsModal.telnetUser?.value || '').trim(),
+      command,
+      prompt: (nsModal.telnetPrompt?.value || '').trim() || '# ',
+      loginPrompt: (nsModal.telnetLoginPrompt?.value || '').trim() || 'login: ',
+      passwordPrompt: (nsModal.telnetPasswordPrompt?.value || '').trim() || 'Password: ',
+      encoding: nsModal.telnetEncoding?.value || 'utf-8',
+    };
+  }
+  return null;
+}
+
+async function saveEditedRecentSession(options = {}) {
+  const originalKey = String(nsModal.editingRecentKey || '');
+  if (!originalKey) return false;
+  const body = editedRecentSessionPayload();
+  if (!body) return false;
+
+  try {
+    const result = await requestJson(`/api/recent-sessions/${encodeURIComponent(originalKey)}`, {
+      method: 'PUT',
+      body,
+    });
+    const entry = result?.entry;
+    if (!entry) throw new Error('The server did not return the saved session.');
+    const savedKey = recentEntryDedupKey(entry);
+    state.recentSessions = [
+      entry,
+      ...(state.recentSessions || []).filter((item) => {
+        const key = recentEntryDedupKey(item);
+        return key !== originalKey && key !== savedKey;
+      }),
+    ];
+    nsModal.editingRecentKey = savedKey;
+    renderRecentDrawerSessions();
+    renderHomeViewIfActive();
+    if (options.close !== false) closeNewSessionModal();
+    if (options.report !== false) {
+      addChatMessage({ role: 'system', meta: 'session', content: `Saved session parameters: ${recentEntryLabels(entry).name}` });
+    }
+    return true;
+  } catch (error) {
+    addChatMessage({ role: 'system', meta: 'session error', content: `Save session parameters failed: ${error.message}` });
+    return false;
+  }
 }
 
 // Legacy wrapper for port list clicks (serial only)
@@ -10006,6 +10254,9 @@ function updateModalConnect() {
     nsModal.connectBtn.disabled = !(nsModal.rdpHost?.value || '').trim();
   } else {
     nsModal.connectBtn.disabled = !nsModal.selectedPort;
+  }
+  if (nsModal.saveBtn) {
+    nsModal.saveBtn.disabled = !nsModal.editingRecentKey || nsModal.connectBtn.disabled;
   }
 
   if (nsModal.selectedInfo && nsModal.selectedLabel) {
@@ -10068,6 +10319,10 @@ function updateSshModalSummary() {
 }
 
 async function connectFromModal() {
+  if (nsModal.editingRecentKey) {
+    const saved = await saveEditedRecentSession({ close: false, report: false });
+    if (!saved) return;
+  }
   if (nsModal.sessionType === 'ssh') { await connectSshFromModal(); return; }
   if (nsModal.sessionType === 'telnet') { await connectTelnetFromModal(); return; }
   if (nsModal.sessionType === 'rdp') { await launchRdpFromModal(); return; }
@@ -11654,6 +11909,7 @@ async function refreshDrawerSessions() {
     renderDrawerSessions(sessions);
     renderRecentDrawerSessions();
     renderSessionControls(sessions);
+    updateFooterStatus();
   } catch (error) {
     console.error('[refreshDrawerSessions]', error.message);
   }
@@ -11880,14 +12136,18 @@ async function duplicateSession(sessionId) {
       port: session.sshPort || portFromLabel || 22,
       username: session.username || '',
       command: session.command || SSH_LOGIN_SHELL_COMMAND,
-      strictHostKeyChecking: false,
-      getPty: true,
+      strictHostKeyChecking: session.strictHostKeyChecking === true,
+      getPty: session.getPty !== false,
     }
     : {
       host: session.host,
       port: session.telnetPort || session.sshPort || portFromLabel || 23,
       username: session.username || '',
       command: session.command || '',
+      prompt: session.prompt || '# ',
+      loginPrompt: session.loginPrompt || 'login: ',
+      passwordPrompt: session.passwordPrompt || 'Password: ',
+      encoding: session.encoding || 'utf-8',
     };
   try {
     const result = await requestJson(`/api/${type}/connect`, { method: 'POST', body });
@@ -11911,8 +12171,7 @@ function recentSessionMenuSpecs(key) {
 async function openRecentSessionModal(key) {
   const entry = (state.recentSessions || []).find((item) => recentEntryDedupKey(item) === key);
   if (!entry) return;
-  await openNewSessionModal(entry.type);
-  selectModalRecent(key);
+  await openNewSessionModal(entry.type, { editKey: key });
 }
 
 function sessionRowMenuSpecs(row) {
@@ -12224,12 +12483,14 @@ async function reconnectFromRecent(key) {
     if (entry.bytesize) state.serialConfig.bytesize = Number(entry.bytesize);
     if (entry.parity) state.serialConfig.parity = String(entry.parity);
     if (entry.stopbits) state.serialConfig.stopbits = Number(entry.stopbits);
+    if (entry.lineEnding) state.serialConfig.lineEnding = String(entry.lineEnding);
     void connectPort({
       portOverride: entry.port,
       baudrate: entry.baudrate,
       bytesize: entry.bytesize,
       parity: entry.parity,
       stopbits: entry.stopbits,
+      lineEnding: entry.lineEnding,
       xonxoff: !!(entry.flowControl && entry.flowControl.xonxoff),
       rtscts: !!(entry.flowControl && entry.flowControl.rtscts),
       dsrdtr: !!(entry.flowControl && entry.flowControl.dsrdtr),
@@ -12241,8 +12502,8 @@ async function reconnectFromRecent(key) {
         port: entry.sshPort || 22,
         username: entry.username || '',
         command: entry.command || SSH_LOGIN_SHELL_COMMAND,
-        strictHostKeyChecking: false,
-        getPty: true,
+        strictHostKeyChecking: entry.strictHostKeyChecking === true,
+        getPty: entry.getPty !== false,
       };
       var result = await requestJson('/api/ssh/connect', { method: 'POST', body: body });
       addChatMessage({ role: 'system', meta: 'ssh', content: 'SSH reconnected: ' + entry.host + '. Session: ' + result.sessionId });
@@ -12261,6 +12522,10 @@ async function reconnectFromRecent(key) {
         port: entry.telnetPort || 23,
         username: entry.username || '',
         command: entry.command || '',
+        prompt: entry.prompt || '# ',
+        loginPrompt: entry.loginPrompt || 'login: ',
+        passwordPrompt: entry.passwordPrompt || 'Password: ',
+        encoding: entry.encoding || 'utf-8',
       };
       var result = await requestJson('/api/telnet/connect', { method: 'POST', body: body });
       addChatMessage({ role: 'system', meta: 'telnet', content: 'Telnet reconnected: ' + entry.host + '. Session: ' + result.sessionId });
@@ -12374,25 +12639,7 @@ function bindSessionCtrlCardDelegation() {
 }
 
 async function disconnectDeviceCard(sessionId) {
-  if (!sessionId) return;
-  try {
-    suppressReconnectFor(3000);
-    cancelReconnect('manual disconnect');
-    const session = getActiveSessionInfo(sessionId);
-    const protocol = session && (session.type === 'ssh' || session.type === 'telnet') ? session.type : 'serial';
-    await requestJson(`/api/${protocol}/${encodeURIComponent(sessionId)}/disconnect`, { method: 'POST', body: {} });
-    appendTerminal(`[app] disconnected ${sessionId}`);
-    if (state.sessionId === sessionId) {
-      state.sessionId = '';
-      destroySessionTerminal(sessionId);
-      updateFooterStatus();
-      writeToTerminals('\r\n\x1b[33m[disconnect] session disconnected\x1b[0m\r\n');
-      addChatMessage({ role: 'system', meta: 'session', content: 'Session disconnected.' });
-    }
-    await refreshSessions();
-  } catch (error) {
-    appendTerminal(`[app] disconnect failed: ${error.message}`);
-  }
+  return disconnectSession(sessionId);
 }
 
 async function captureDeviceCard(sessionId) {
@@ -12776,6 +13023,8 @@ function usbTreeState() {
   state.usbTreeDetails = state.usbTreeDetails || new Map();
   state.usbTreeFilterText = state.usbTreeFilterText || '';
   state.usbTreeDefaultsApplied = state.usbTreeDefaultsApplied || false;
+  state.usbTreeView = state.usbTreeView || 'devices';
+  state.usbTreeShowOther = state.usbTreeShowOther || false;
   return state;
 }
 
@@ -12882,7 +13131,9 @@ function setUsbTreeStatus() {
     });
   })(tree.hosts || []);
 
-  const text = devices.length + ' 个设备 · ' + ports.length + ' 个串口';
+  let text = devices.length + ' 个设备 · ' + ports.length + ' 个串口';
+  const portless = (tree.devices || []).filter(function (entry) { return entry.status === 'no-serial'; });
+  if (portless.length) text += ' · ' + portless.length + ' 个模块无串口';
   if (els.usbTreeMeta) els.usbTreeMeta.textContent = text;
   if (els.usbTreeHeadStatus) els.usbTreeHeadStatus.textContent = text;
 }
@@ -12891,7 +13142,7 @@ function usbFilterMatches(node, needle) {
   if (!needle) return true;
   const haystack = [
     node.label, node.id, node.product, node.manufacturer, node.serial,
-    node.driver, node.class_triple, node.vid_pid, (node.tty || []).join(' '),
+    node.driver, node.class_triple, node.vid_pid, (node.tty || []).join(' '), (node.net || []).join(' '),
     (node.roles || []).map(function (role) { return role.label + ' ' + role.kind; }).join(' '),
   ].map(function (value) { return String(value || '').toLowerCase(); }).join(' ');
   return haystack.includes(needle);
@@ -12932,14 +13183,15 @@ function usbTreeCaveats(tree) {
 function renderUsbTree() {
   const tree = state.usbTree;
   if (!tree || !els.usbTreeList) return;
-
-  const caveats = usbTreeCaveats(tree);
-  if (els.usbTreeNote) {
-    els.usbTreeNote.innerHTML = caveats.map(function (text) {
-      return '<div class="usb-note-line">' + escapeHtml(text) + '</div>';
-    }).join('');
-    els.usbTreeNote.classList.toggle('hidden', caveats.length === 0);
+  usbTreeState();
+  syncUsbViewControls();
+  if (usbDeviceViewActive()) {
+    renderUsbCaveats(tree);
+    renderUsbDevices(tree);
+    return;
   }
+
+  renderUsbCaveats(tree);
 
   const needle = String(state.usbTreeFilterText || '').trim().toLowerCase();
   const visible = usbVisibleIds(tree.hosts || [], needle);
@@ -12970,6 +13222,153 @@ function renderUsbTree() {
   els.usbTreeList.innerHTML = rows.length
     ? rows.map(usbRowHtml).join('')
     : '<div class="usb-detail-empty">没有匹配的节点。</div>';
+}
+
+function renderUsbCaveats(tree) {
+  const caveats = usbTreeCaveats(tree);
+  if (els.usbTreeNote) {
+    els.usbTreeNote.innerHTML = caveats.map(function (text) {
+      return '<div class="usb-note-line">' + escapeHtml(text) + '</div>';
+    }).join('');
+    els.usbTreeNote.classList.toggle('hidden', caveats.length === 0);
+  }
+}
+
+// The device view needs the backend's per-device summaries (`devices`); an older
+// CLI that does not send them keeps the topology view rather than an empty page.
+function usbDeviceViewActive() {
+  return state.usbTreeView === 'devices' && Array.isArray((state.usbTree || {}).devices);
+}
+
+function syncUsbViewControls() {
+  const devices = usbDeviceViewActive();
+  els.usbTreeViewDevices?.classList.toggle('is-active', devices);
+  els.usbTreeViewTopology?.classList.toggle('is-active', !devices);
+  els.usbTreeViewDevices?.setAttribute('aria-pressed', devices ? 'true' : 'false');
+  els.usbTreeViewTopology?.setAttribute('aria-pressed', devices ? 'false' : 'true');
+  // Expand/collapse only mean something for the nested topology.
+  els.usbTreeExpand?.classList.toggle('hidden', devices);
+  els.usbTreeCollapse?.classList.toggle('hidden', devices);
+  if (els.usbTreeList) {
+    els.usbTreeList.setAttribute('role', devices ? 'list' : 'tree');
+    els.usbTreeList.classList.toggle('is-device-view', devices);
+  }
+}
+
+function setUsbTreeView(view) {
+  usbTreeState();
+  state.usbTreeView = view === 'topology' ? 'topology' : 'devices';
+  renderUsbTree();
+}
+
+function usbDeviceMatches(entry, needle) {
+  if (!needle) return true;
+  const parts = [
+    entry.label, entry.id, entry.usb_path, entry.vid_pid, entry.manufacturer,
+    entry.product, entry.serial, entry.location, entry.hint,
+    (entry.tty || []).join(' '), (entry.net || []).join(' '),
+  ];
+  (entry.interfaces || []).forEach(function (iface) {
+    parts.push(iface.name, iface.driver, iface.role_label, iface.role,
+      (iface.tty || []).join(' '), (iface.net || []).join(' '));
+  });
+  return parts.map(function (value) { return String(value || '').toLowerCase(); }).join(' ').includes(needle);
+}
+
+// One card per physical device: which module it is, where it is plugged in, and
+// every interface it exposes with its tty / netdev / role. This answers "which
+// ttyUSB belongs to which module" at a glance, which the bus topology buries
+// under host controllers, root hubs and hub interfaces.
+function renderUsbDevices(tree) {
+  const needle = String(state.usbTreeFilterText || '').trim().toLowerCase();
+  const all = (tree.devices || []).filter(function (entry) { return usbDeviceMatches(entry, needle); });
+  const sections = [
+    { status: 'no-serial', title: '已连接但没有串口', items: [] },
+    { status: 'serial', title: '串口设备', items: [] },
+    { status: 'other', title: '其他 USB 设备', items: [] },
+  ];
+  all.forEach(function (entry) {
+    const section = sections.find(function (item) { return item.status === entry.status; }) || sections[2];
+    section.items.push(entry);
+  });
+
+  const html = sections.map(function (section) {
+    if (!section.items.length) return '';
+    const collapsible = section.status === 'other' && !needle;
+    const open = !collapsible || state.usbTreeShowOther;
+    const head = '<div class="usb-dev-section-title' + (collapsible ? ' is-toggle' : '') + '"'
+      + (collapsible ? ' data-usb-other-toggle="1"' : '') + '>'
+      + (collapsible ? '<span class="usb-dev-caret">' + (open ? '▾' : '▸') + '</span>' : '')
+      + escapeHtml(section.title) + ' <span class="usb-dev-count">' + section.items.length + '</span></div>';
+    const cards = open ? section.items.map(usbDeviceCardHtml).join('') : '';
+    return '<div class="usb-dev-section is-' + section.status + '">' + head + cards + '</div>';
+  }).join('');
+
+  els.usbTreeList.innerHTML = html
+    || '<div class="usb-detail-empty">' + (needle ? '没有匹配的设备。' : '没有发现 USB 设备。') + '</div>';
+}
+
+function usbDeviceCardHtml(entry) {
+  const selected = entry.id === state.usbTreeSelected;
+  const sub = [
+    entry.manufacturer,
+    entry.serial ? 'SN ' + entry.serial : '',
+    entry.speed ? entry.speed + ' Mbps' : '',
+  ].filter(Boolean).join(' · ');
+
+  const ifaces = (entry.interfaces || []).map(function (iface) {
+    const ifSelected = iface.id === state.usbTreeSelected;
+    const weak = iface.role_confidence && iface.role_confidence !== 'high';
+    const role = iface.role_label
+      ? '<span class="usb-role' + (weak ? ' is-weak' : '') + '">' + escapeHtml(iface.role_label)
+        + (weak ? '·' + usbConfidenceText(iface.role_confidence) : '') + '</span>'
+      : '';
+    const endpoints = (iface.tty || []).map(function (name) {
+      return '<button type="button" class="usb-dev-tty" data-usb-open="' + escapeHtml(name)
+        + '" title="Open a serial session on ' + escapeHtml(name) + '">' + escapeHtml(name) + '</button>';
+    }).concat((iface.net || []).map(function (name) {
+      return '<span class="usb-dev-net" title="Network interface">' + escapeHtml(name) + '</span>';
+    }));
+    if (!endpoints.length) {
+      endpoints.push('<span class="usb-dev-none">' + (iface.driver ? '—' : '无驱动') + '</span>');
+    }
+    return '<div class="usb-dev-iface' + (ifSelected ? ' is-selected' : '') + '" data-usb-node="' + escapeHtml(iface.id) + '">'
+      + '<span class="usb-dev-ifnum">If ' + escapeHtml(iface.number != null ? String(iface.number) : '?') + '</span>'
+      + '<span class="usb-dev-endpoints">' + endpoints.join('') + '</span>'
+      + role
+      + '<span class="usb-dev-ifname" title="' + escapeHtml([iface.name, iface.class_triple, iface.driver ? 'driver=' + iface.driver : ''].filter(Boolean).join(' · ')) + '">'
+      + escapeHtml(iface.name || iface.class_triple || '') + (iface.driver ? ' · ' + escapeHtml(iface.driver) : '') + '</span>'
+      + '</div>';
+  }).join('');
+
+  return '<div class="usb-dev-card is-' + escapeHtml(entry.status || 'other') + (selected ? ' is-selected' : '') + '"'
+    + ' data-usb-node="' + escapeHtml(entry.id) + '" role="listitem">'
+    + '<div class="usb-dev-head">'
+    + '<span class="usb-dev-name">' + escapeHtml(entry.label || entry.id) + '</span>'
+    + (entry.vid_pid ? '<span class="usb-dev-chip">' + escapeHtml(entry.vid_pid) + '</span>' : '')
+    + '<span class="usb-dev-chip is-path" title="' + escapeHtml(entry.location || '') + '">USB ' + escapeHtml(entry.usb_path || entry.id) + '</span>'
+    + '</div>'
+    + (sub ? '<div class="usb-dev-sub">' + escapeHtml(sub) + '</div>' : '')
+    + (entry.location ? '<div class="usb-dev-loc">' + escapeHtml(entry.location) + '</div>' : '')
+    + (ifaces ? '<div class="usb-dev-ifaces">' + ifaces + '</div>' : '')
+    + (entry.hint ? '<div class="usb-dev-hint">' + escapeHtml(entry.hint) + '</div>' : '')
+    + '</div>';
+}
+
+function usbDevicesAsText(tree) {
+  const lines = [];
+  (tree.devices || []).filter(function (entry) { return entry.status !== 'other'; }).forEach(function (entry) {
+    lines.push((entry.label || entry.id) + '  ' + [entry.vid_pid, 'USB ' + (entry.usb_path || entry.id), entry.serial ? 'SN ' + entry.serial : '']
+      .filter(Boolean).join(' · '));
+    if (entry.location) lines.push('  @ ' + entry.location);
+    (entry.interfaces || []).forEach(function (iface) {
+      const endpoints = (iface.tty || []).concat(iface.net || []).join(',') || '-';
+      lines.push('  If ' + iface.number + '  ' + endpoints + '  ' + (iface.role_label || '')
+        + (iface.name ? '  (' + iface.name + ')' : '') + (iface.driver ? '  driver=' + iface.driver : ''));
+    });
+    if (entry.hint) lines.push('  ! ' + entry.hint);
+  });
+  return lines.join('\n');
 }
 
 function usbRowHtml(entry) {
@@ -13052,6 +13451,7 @@ function usbNodeSummary(node) {
   if (node.vid_pid && (node.kind === 'device' || node.kind === 'hub')) parts.push(node.vid_pid);
   if (node.class_triple) parts.push(node.class_triple);
   if (node.driver) parts.push('driver=' + node.driver);
+  if ((node.net || []).length) parts.push('net=' + node.net.join(','));
   return parts.join(' · ');
 }
 
@@ -13147,7 +13547,13 @@ function renderUsbNodeDetail(node) {
     // so it was always empty and always dropped -- the one fact the pane is for,
     // silently missing from it.
     usbFieldRow('串口设备', (node.tty || []).join(' ')),
+    usbFieldRow('网卡', (node.net || []).join(' ')),
   ].filter(Boolean).join('');
+  const summary = ((state.usbTree || {}).devices || []).find(function (entry) { return entry.id === node.id; });
+  if (summary && summary.hint) {
+    sections.push('<div class="usb-section"><div class="usb-section-title">为什么没有串口</div>'
+      + '<div class="usb-caveat">' + escapeHtml(summary.hint) + '</div></div>');
+  }
   if (fields) {
     sections.push('<div class="usb-section"><div class="usb-section-title">Facts</div>'
       + '<div class="usb-fields">' + fields + '</div></div>');
@@ -13261,6 +13667,17 @@ function bindUsbTree() {
   // One delegated listener per control, so a re-render never leaves a stale
   // handler behind on a row that no longer exists.
   els.usbTreeList?.addEventListener('click', function (event) {
+    const openButton = event.target.closest('[data-usb-open]');
+    if (openButton) {
+      void openSessionOnUsbPort(openButton.getAttribute('data-usb-open'));
+      return;
+    }
+    if (event.target.closest('[data-usb-other-toggle]')) {
+      usbTreeState();
+      state.usbTreeShowOther = !state.usbTreeShowOther;
+      renderUsbTree();
+      return;
+    }
     const row = event.target.closest('[data-usb-node]');
     if (!row) return;
     const nodeId = row.getAttribute('data-usb-node');
@@ -13282,10 +13699,12 @@ function bindUsbTree() {
   });
 
   els.usbTreeRefresh?.addEventListener('click', function () { void loadUsbTree(true); });
+  els.usbTreeViewDevices?.addEventListener('click', function () { setUsbTreeView('devices'); });
+  els.usbTreeViewTopology?.addEventListener('click', function () { setUsbTreeView('topology'); });
   els.usbTreeExpand?.addEventListener('click', function () { expandAllUsbNodes(true); });
   els.usbTreeCollapse?.addEventListener('click', function () { expandAllUsbNodes(false); });
   els.usbTreeCopy?.addEventListener('click', function () {
-    const text = usbTreeAsText();
+    const text = usbDeviceViewActive() ? usbDevicesAsText(state.usbTree) : usbTreeAsText();
     if (text && navigator.clipboard?.writeText) {
       navigator.clipboard.writeText(text).catch(function () {});
     }
@@ -13392,93 +13811,171 @@ function updateExplorerCloseButton() {
   const hasSession = Boolean(state.sessionId);
   els.explorerCloseSession.disabled = !hasSession;
   els.explorerCloseSession.title = hasSession ? 'Close current session' : 'No session selected';
-  if (els.closeTerminalSessionBtn) {
-    // Hide (don't just disable) when there is no session: the clear-range button
-    // renders a close glyph in the same header row, so a disabled one next to it
-    // reads as a duplicate control. Nothing to close => nothing to show.
-    els.closeTerminalSessionBtn.classList.toggle('hidden', !hasSession);
-  }
 }
 
-// The badge pill also holds the close-session button, so label writes must land
-// on the inner text span — writing to the pill itself would drop the button.
-function setTerminalSessionBadgeText(text) {
-  var target = els.terminalSessionBadgeText || els.terminalSessionBadge;
-  if (target) { target.textContent = text; }
-}
+const TERMINAL_SESSION_TAB_LIMIT = 3;
 
-function updateTerminalSessionBadge() {
-  if (!els.terminalSessionBadge) { return; }
-  var badge = els.terminalSessionBadge;
+function terminalSessionDisplay(session) {
+  var sessionId = String(session?.sessionId || '');
+  var stateLabel = String(session?.state || '').toLowerCase();
+  var portLabel = String(session?.port || '');
+  var baud = session?.baudrate || '';
+  var entry = terminalMap.get(sessionId);
 
-  if (!state.sessionId) {
-    setTerminalSessionBadgeText('No session');
-    badge.className = 'terminal-session-badge no-session';
-    badge.title = 'No active session';
-    return;
-  }
+  if (!portLabel && entry?.port) portLabel = entry.port;
+  if (!stateLabel) stateLabel = 'connecting';
+  if (!baud) baud = state.serialConfig.baudrate || '?';
+  if (!portLabel) portLabel = sessionId.replace(/^sess_/, '').slice(0, 12) || sessionId;
 
-  // Look up session info: prefer sessionsCache, fall back to terminalMap
-  var info = (state.sessionsCache || []).find(function(s) { return s.sessionId === state.sessionId; });
-  var portLabel = '';
-  var stateLabel = '';
-  var baud = '';
-
-  if (info) {
-    portLabel = info.port || '';
-    stateLabel = String(info.state || '').toLowerCase();
-    baud = info.baudrate || '';
-  }
-
-  // Fallback: terminalMap entry may have port even before sessionsCache is populated
-  if (!portLabel) {
-    var entry = terminalMap.get(state.sessionId);
-    if (entry && entry.port) {
-      portLabel = entry.port;
-    }
-  }
-  if (!stateLabel) {
-    // If we still have no state, check if the terminal slot has a writeln banner
-    stateLabel = 'connecting';
-  }
-  if (!baud) {
-    baud = state.serialConfig.baudrate || '?';
-  }
-
-  // Still no port — show a shortened sessionId so it's not raw garbage
-  if (!portLabel) {
-    var shortId = state.sessionId.replace(/^sess_/, '').slice(0, 12);
-    setTerminalSessionBadgeText(shortId);
-    badge.className = 'terminal-session-badge state-connecting';
-    badge.title = 'Session: ' + state.sessionId;
-    return;
-  }
-
-  // Normal display path
-  var sessionType = String(info?.type || '').toLowerCase();
-  var shortPort = portLabel.replace(/^\/dev\//, '');
+  var sessionType = String(session?.type || '').toLowerCase();
   var isRemoteSession = sessionType === 'ssh' || sessionType === 'telnet';
+  var shortPort = portLabel.replace(/^\/dev\//, '');
   var displayText = isRemoteSession ? shortPort : shortPort + ' @ ' + baud;
-  var cssClass = 'terminal-session-badge state-' + stateLabel;
   var titleText = isRemoteSession
     ? sessionType.toUpperCase() + ' ' + portLabel + ' - ' + stateLabel
     : portLabel + ' @ ' + baud + ' - ' + stateLabel;
 
-  // AT port tag
   if (!isRemoteSession && stateLabel === 'connected' && isLikelyAtPort(portLabel)) {
     displayText = shortPort + ' @ ' + baud + ' AT';
   }
-
-  // Add connecting/failed state suffix
   if (stateLabel === 'connecting') {
     displayText = isRemoteSession ? shortPort + ' connecting' : shortPort + ' @ ' + baud + ' connecting';
   } else if (stateLabel === 'failed' || stateLabel === 'closed' || stateLabel === 'disconnected') {
     displayText = shortPort + ' (' + stateLabel + ')';
   }
 
-  setTerminalSessionBadgeText(displayText);
-  badge.className = cssClass;
-  badge.title = titleText;
+  return {
+    sessionId,
+    stateLabel,
+    displayText,
+    titleText,
+    className: 'terminal-session-badge terminal-session-tab state-'
+      + (stateLabel.replace(/[^a-z0-9_-]/g, '') || 'unknown'),
+  };
+}
+
+function terminalSessionTabSessions() {
+  var sessions = applySessionOrder(
+    deduplicateSessions(state.sessionsCache || []),
+    liveSessionOrderKey,
+  ).filter(function(session) { return Boolean(session?.sessionId); });
+
+  // A connect event can make the active session visible before the sessions
+  // refresh lands. Keep that tab present instead of briefly falling back to
+  // "No session" while the terminal itself is already usable.
+  if (state.sessionId && !sessions.some(function(session) {
+    return session.sessionId === state.sessionId;
+  })) {
+    sessions.push({ sessionId: state.sessionId, state: 'connecting', port: terminalMap.get(state.sessionId)?.port || '' });
+  }
+  return sessions;
+}
+
+function splitTerminalSessionTabs(sessions) {
+  if (sessions.length <= TERMINAL_SESSION_TAB_LIMIT) {
+    return { visible: sessions, hidden: [] };
+  }
+
+  var activeIndex = sessions.findIndex(function(session) {
+    return session.sessionId === state.sessionId;
+  });
+  if (activeIndex >= 0 && activeIndex < TERMINAL_SESSION_TAB_LIMIT) {
+    return {
+      visible: sessions.slice(0, TERMINAL_SESSION_TAB_LIMIT),
+      hidden: sessions.slice(TERMINAL_SESSION_TAB_LIMIT),
+    };
+  }
+
+  // Keep the active terminal one click away. The last slot goes to it when it
+  // falls beyond the limit; the menu then holds every session not on display.
+  var visible = sessions.slice(0, TERMINAL_SESSION_TAB_LIMIT - 1);
+  if (activeIndex >= 0) visible.push(sessions[activeIndex]);
+  else visible = sessions.slice(0, TERMINAL_SESSION_TAB_LIMIT);
+  var visibleIds = new Set(visible.map(function(session) { return session.sessionId; }));
+  return {
+    visible,
+    hidden: sessions.filter(function(session) { return !visibleIds.has(session.sessionId); }),
+  };
+}
+
+function renderTerminalSessionTab(session) {
+  var display = terminalSessionDisplay(session);
+  var isActive = display.sessionId === state.sessionId;
+  return `<span class="${display.className}${isActive ? ' is-active' : ''}" data-session-tab="${escapeHtml(display.sessionId)}" role="tab" tabindex="0" aria-selected="${isActive ? 'true' : 'false'}" title="${escapeHtml(display.titleText)}">`
+    + `<span class="terminal-session-badge-text">${escapeHtml(display.displayText)}</span>`
+    + `<button class="session-close-btn" type="button" data-close-terminal-session="${escapeHtml(display.sessionId)}" title="Disconnect ${escapeHtml(display.displayText)}" aria-label="Disconnect ${escapeHtml(display.displayText)}">${iconMarkup('x')}</button>`
+    + '</span>';
+}
+
+function showTerminalSessionOverflow(trigger, sessions) {
+  if (!trigger || !sessions.length) return;
+  var rect = trigger.getBoundingClientRect();
+  var specs = sessions.map(function(session) {
+    var display = terminalSessionDisplay(session);
+    return {
+      label: display.displayText,
+      hint: display.stateLabel,
+      run: function() { selectSessionForView(display.sessionId); },
+    };
+  });
+  showSessionContextMenu(rect.left, rect.bottom + 4, specs);
+}
+
+function bindTerminalSessionTabs() {
+  var tabs = els.terminalSessionTabs;
+  if (!tabs) return;
+
+  function activateTab(target) {
+    var tab = target?.closest?.('[data-session-tab]');
+    if (!tab || !tabs.contains(tab)) return;
+    var sessionId = tab.getAttribute('data-session-tab') || '';
+    if (sessionId) selectSessionForView(sessionId);
+  }
+
+  tabs.addEventListener('click', function(event) {
+    var close = event.target.closest?.('[data-close-terminal-session]');
+    if (close && tabs.contains(close)) {
+      event.preventDefault();
+      event.stopPropagation();
+      void disconnectSession(close.getAttribute('data-close-terminal-session') || '');
+      return;
+    }
+
+    var overflow = event.target.closest?.('[data-session-overflow]');
+    if (overflow && tabs.contains(overflow)) {
+      event.preventDefault();
+      event.stopPropagation();
+      showTerminalSessionOverflow(overflow, splitTerminalSessionTabs(terminalSessionTabSessions()).hidden);
+      return;
+    }
+
+    activateTab(event.target);
+  });
+
+  tabs.addEventListener('keydown', function(event) {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    var tab = event.target.closest?.('[data-session-tab]');
+    if (!tab || event.target.closest?.('[data-close-terminal-session]')) return;
+    event.preventDefault();
+    activateTab(tab);
+  });
+}
+
+function updateTerminalSessionBadge() {
+  var tabs = els.terminalSessionTabs;
+  if (!tabs) return;
+
+  var sessions = terminalSessionTabSessions();
+  if (!sessions.length) {
+    tabs.innerHTML = '<span class="terminal-session-badge no-session" title="No active session">No session</span>';
+    return;
+  }
+
+  var split = splitTerminalSessionTabs(sessions);
+  tabs.innerHTML = split.visible.map(renderTerminalSessionTab).join('')
+    + (split.hidden.length
+      ? `<button class="terminal-session-more" type="button" data-session-overflow title="${split.hidden.length} more open session${split.hidden.length === 1 ? '' : 's'}" aria-haspopup="menu">+${split.hidden.length}${iconMarkup('chevron-down')}</button>`
+      : '');
 }
 
 function setTerminal(value) {

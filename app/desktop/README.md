@@ -50,10 +50,11 @@ and content. Export long logs to a file rather than retaining unlimited history.
 
 In the Sessions drawer, right-click a Recent entry and choose **Edit Parameters…**
 to open the New Session form with that entry's saved connection parameters.
-Review or change the values, then click **Connect**. Opening or cancelling the
-form does not change history or connect automatically; a successful connection
-is recorded using the usual recent-session rules. Passwords are not restored
-from history and must be entered again if needed.
+Review or change the values, then click **Save** to persist them without
+reconnecting, or **Connect** to save first and start the session. Opening or
+cancelling the form does not change history; credentials are not restored from
+history and must be entered again if needed. Serial line-ending and
+flow-control settings are restored on reconnect along with the port framing.
 
 Home -> New Session -> SSH opens the terminal as soon as the session is created,
 without waiting for session-list or recent-history refreshes. Login and password
@@ -196,6 +197,13 @@ desktop app starts, local tools can call:
 - `POST /api/analysis/scan-log`
 - `POST /api/analysis/build-prompt`
 - `POST /api/analysis/open-in-app`
+
+For an external MCP agent, use the Assistant panel's **MCP** action to generate
+a scoped config. One MCP server exposes the selected serial session by default
+and lets the agent select another specifically named open port, without
+probing or opening the device itself.
+Read/write scope is explicit, dangerous commands still require approval, and
+closing any covered session revokes the attachment.
 
 For Linux from repo root, you can also run `./system-script/linux/run-linux-app.sh`.
 

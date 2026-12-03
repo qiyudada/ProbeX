@@ -45,7 +45,12 @@ test('serial editor loads saved settings after initialization and submits change
     const original = probe.read('JSON.stringify(state.recentSessions)');
     const config = probe.read('JSON.stringify(state.serialConfig)');
     const connections = [];
+    const saves = [];
     probe.sandbox.connectPort = async (options) => connections.push(options);
+    probe.sandbox.requestJson = async (url, options) => {
+      saves.push({ url, body: options.body });
+      return { entry: { ...options.body, lastConnectedAt: '2026-01-01T00:00:00.000Z' } };
+    };
     // Port scanning completes asynchronously; it must not overwrite the entry.
     probe.sandbox.loadModalPorts = async () => {
       await Promise.resolve();
@@ -68,8 +73,14 @@ test('serial editor loads saved settings after initialization and submits change
     assert.equal(probe.read('JSON.stringify(state.serialConfig)'), config);
 
     await probe.call('openRecentSessionModal', 'serial:/dev/ttyUSB9:57600');
+    assert.equal(probe.read('nsModal.title.textContent'), 'Edit Session');
+    assert.equal(probe.read('nsModal.saveBtn.disabled'), false);
     probe.read("nsModal.baudSelect.value = '38400'; nsModal.lineSelect.value = 'lf'");
     await probe.call('connectFromModal');
+    assert.equal(saves.length, 1);
+    assert.match(saves[0].url, /^\/api\/recent-sessions\//);
+    assert.equal(saves[0].body.baudrate, 38400);
+    assert.equal(saves[0].body.lineEnding, 'lf');
     assert.equal(connections.length, 1);
     assert.equal(connections[0].portOverride, entry.port);
     assert.equal(connections[0].baudrate, 38400);
@@ -79,6 +90,43 @@ test('serial editor loads saved settings after initialization and submits change
     assert.equal(connections[0].rtscts, true);
     assert.equal(connections[0].xonxoff, true);
     assert.equal(connections[0].lineEnding, 'lf');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('Save persists edited recent parameters without reconnecting', async () => {
+  const entry = {
+    type: 'serial', port: '/dev/ttyUSB9', baudrate: 57600, bytesize: 8,
+    parity: 'N', stopbits: 1, lineEnding: 'cr', flowControl: { rtscts: false, xonxoff: false },
+    connectionCount: 4,
+  };
+  const probe = await bootRecentEditor([entry]);
+  try {
+    const requests = [];
+    let connections = 0;
+    probe.sandbox.connectPort = async () => { connections += 1; };
+    probe.sandbox.requestJson = async (url, options) => {
+      requests.push({ url, method: options.method, body: options.body });
+      return {
+        entry: { ...entry, ...options.body, connectionCount: 4 },
+      };
+    };
+
+    await probe.call('openRecentSessionModal', 'serial:/dev/ttyUSB9:57600');
+    probe.read("nsModal.baudSelect.value = '38400'; nsModal.lineSelect.value = 'lf'");
+    const saved = await probe.call('saveEditedRecentSession');
+
+    assert.equal(saved, true);
+    assert.equal(connections, 0);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].method, 'PUT');
+    assert.equal(requests[0].body.baudrate, 38400);
+    assert.equal(requests[0].body.lineEnding, 'lf');
+    assert.equal(requests[0].body.connectionCount, undefined, 'editing must not reset connection metadata');
+    assert.equal(probe.read('state.recentSessions[0].baudrate'), 38400);
+    assert.equal(probe.read('state.recentSessions[0].lineEnding'), 'lf');
+    assert.equal(probe.read('nsModal.editingRecentKey'), '');
   } finally {
     probe.cleanup();
   }
@@ -94,6 +142,9 @@ test('SSH editor restores target and username, clears credentials, and connects 
     const requests = [];
     probe.sandbox.requestJson = async (url, options) => {
       requests.push({ url, body: options.body });
+      if (url.startsWith('/api/recent-sessions/')) {
+        return { entry: { ...options.body, lastConnectedAt: '2026-01-01T00:00:00.000Z' } };
+      }
       return { sessionId: 'new-ssh' };
     };
     for (const name of [
@@ -113,13 +164,15 @@ test('SSH editor restores target and username, clears credentials, and connects 
     assert.equal(requests.length, 0);
     probe.read("nsModal.sshHost.value = 'edited'; nsModal.sshPassword.value = 'new password'");
     await probe.call('connectFromModal');
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0].url, '/api/ssh/connect');
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].url, '/api/recent-sessions/ssh%3Aserver%3A2222%3Aroot');
     assert.equal(requests[0].body.host, 'edited');
-    assert.equal(requests[0].body.port, 2222);
-    assert.equal(requests[0].body.username, 'root');
-    assert.equal(requests[0].body.password, 'new password');
-    assert.equal(requests[0].body.command, 'exec "${SHELL:-/bin/sh}" -l');
+    assert.equal(requests[1].url, '/api/ssh/connect');
+    assert.equal(requests[1].body.host, 'edited');
+    assert.equal(requests[1].body.port, 2222);
+    assert.equal(requests[1].body.username, 'root');
+    assert.equal(requests[1].body.password, 'new password');
+    assert.equal(requests[1].body.command, 'exec "${SHELL:-/bin/sh}" -l');
   } finally {
     probe.cleanup();
   }

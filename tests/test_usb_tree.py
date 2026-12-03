@@ -401,3 +401,82 @@ def test_windows_reports_no_interface_number_for_a_non_composite_device(
     assert info["node_id"] == item["instance_id"]
     assert "interface_number" not in info
     assert info["role"] == "bridge"  # CH343 is a bridge chip
+
+
+# ── per-device summaries ─────────────────────────────────────────────────────
+
+
+def _module(device_id: str, *interfaces: m.UsbNode, product: str = "RG620UA-EU") -> m.UsbTree:
+    device = m.UsbNode(
+        id=device_id, kind=m.DEVICE, label=product, usb_path=device_id,
+        vid=0x2C7C, pid=0x0900, product=product, children=list(interfaces),
+    )
+    device.tty = [name for iface in interfaces for name in iface.tty]
+    port = m.UsbNode(id="usb3-port4", kind=m.PORT, label="端口 4", port_number=4, children=[device])
+    root = m.UsbNode(id="usb3", kind=m.HUB, label="根集线器 usb3", children=[port])
+    host = m.UsbNode(id="host3", kind=m.HOST, label="主机控制器 usb3", children=[root])
+    return m.UsbTree(platform=t.PLATFORM_LINUX, source="sysfs", hosts=[host])
+
+
+def _iface(device_id: str, number: int, triple: str, driver: str = "", **extra: object) -> m.UsbNode:
+    return m.UsbNode(
+        id=f"{device_id}:1.{number}", kind=m.INTERFACE, label=f"接口 {number}",
+        interface_number=number, class_triple=triple, driver=driver, **extra,
+    )
+
+
+def test_a_network_only_module_is_reported_without_serial_and_says_why() -> None:
+    tree = _module(
+        "3-4.2",
+        _iface("3-4.2", 0, "02/0D/00", "cdc_ncm", net=["enx5ae7c54b08a5"]),
+        _iface("3-4.2", 1, "0A/00/01", "cdc_ncm"),
+    )
+
+    [entry] = t.devices_without_serial(tree)
+
+    assert entry["label"] == "RG620UA-EU"
+    assert entry["net"] == ["enx5ae7c54b08a5"]
+    assert entry["location"] == "主机控制器 usb3 › 端口 4"
+    assert "cdc_ncm" in entry["hint"] and "USB 模式" in entry["hint"]
+
+
+def test_an_unbound_vendor_interface_points_at_the_driver() -> None:
+    tree = _module("3-4.2", _iface("3-4.2", 2, "FF/00/00"), _iface("3-4.2", 3, "FF/00/00"))
+
+    [entry] = t.devices_without_serial(tree)
+
+    assert "If 2, 3" in entry["hint"]
+    assert "echo 2c7c 0900" in entry["hint"]
+
+
+def test_hid_only_devices_are_not_listed_as_portless_modules() -> None:
+    tree = _module("3-1", _iface("3-1", 0, "03/01/02", "usbhid"), product="Mouse")
+
+    assert t.devices_without_serial(tree) == []
+    assert t.usb_device_summaries(tree)[0]["status"] == t.STATUS_OTHER
+
+
+def test_a_serial_module_lists_each_interface_with_its_tty() -> None:
+    tree = _module(
+        "3-4.1",
+        _iface("3-4.1", 0, "E0/01/03", "rndis_host", net=["usb0"]),
+        _iface("3-4.1", 2, "FF/00/00", "option", tty=["ttyUSB1"]),
+        product="EC200A-CNAA",
+    )
+
+    [entry] = t.usb_device_summaries(tree)
+
+    assert entry["status"] == t.STATUS_SERIAL and "hint" not in entry
+    assert [(i["number"], i["tty"], i["net"]) for i in entry["interfaces"]] == [
+        (0, [], ["usb0"]),
+        (2, ["ttyUSB1"], []),
+    ]
+
+
+def test_sysfs_network_interfaces_are_read_from_the_net_directory(tmp_path: Path) -> None:
+    root = build_fake_sysfs(tmp_path)
+    (root / "bus" / "usb" / "devices" / "1-2" / "1-2:1.0" / "net" / "wwan0").mkdir(parents=True)
+
+    node = t.collect_usb_tree(sysfs_root=root, include_descriptors=False).find("1-2:1.0")
+
+    assert node is not None and node.net == ["wwan0"]

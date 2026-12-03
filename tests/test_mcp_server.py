@@ -550,6 +550,59 @@ def test_routed_send_refuses_a_different_baudrate(routed) -> None:
     assert routed.posted == []
 
 
+def test_routed_send_selects_another_attached_session_by_port(routed) -> None:
+    current = mcp_server.session_routing()
+    assert current is not None
+    mcp_server.configure_session_routing(
+        mcp_server.SessionRouting(
+            endpoint=current.endpoint,
+            session_id=current.session_id,
+            token=current.token,
+            agent_id=current.agent_id,
+            port=current.port,
+            baudrate=current.baudrate,
+            timeout_s=current.timeout_s,
+            targets=(
+                mcp_server.SessionTarget("sess_abc", "/dev/ttyUSB0", 921600),
+                mcp_server.SessionTarget("sess_other", "/dev/ttyUSB1", 115200),
+            ),
+        )
+    )
+    _reply(
+        routed,
+        {
+            "ok": True,
+            "port": "/dev/ttyUSB1",
+            "baudrate": 115200,
+            "written_bytes": 4,
+            "response": "OK",
+            "state": "connected",
+        },
+    )
+
+    payload = _call_ok("serial_send", {"port": "/dev/ttyUSB1", "text": "AT"})
+
+    assert routed.posted[0]["url"].endswith("/api/serial/sess_other/agent-exec")
+    assert payload["port"] == "/dev/ttyUSB1"
+
+    _reply(
+        routed,
+        {
+            "ok": True,
+            "session_id": "sess_other",
+            "port": "/dev/ttyUSB1",
+            "state": "connected",
+            "baudrate": 115200,
+        },
+    )
+    info = _call_ok("session_info", {"port": "/dev/ttyUSB1"})
+    assert routed.posted[1]["url"].endswith("/api/serial/sess_other/agent-session")
+    assert [item["port"] for item in info["available_sessions"]] == [
+        "/dev/ttyUSB0",
+        "/dev/ttyUSB1",
+    ]
+
+
 def test_routed_send_surfaces_a_denied_dangerous_command(routed) -> None:
     _reply(
         routed,
@@ -717,14 +770,18 @@ def test_routed_capture_still_requires_a_stop_condition(routed) -> None:
     assert "stop condition" in message
 
 
-def test_tool_schemas_stop_claiming_the_port_is_the_callers_to_pick(routed) -> None:
+def test_routed_tool_schemas_point_at_the_open_probe_x_session(routed) -> None:
     response = mcp_server.handle_request(_request("tools/list"))
     tools = {tool["name"]: tool for tool in response["result"]["tools"]}
 
     assert "port" not in tools["serial_send"]["inputSchema"]["required"]
     assert "/dev/ttyUSB0" in tools["serial_capture"]["inputSchema"]["properties"]["port"]["description"]
-    # Tools that do not touch the session keep their schema untouched.
-    assert tools["serial_list_ports"]["inputSchema"] is not None
+    assert "already open" in tools["serial_send"]["description"]
+    assert "session_info first" in tools["serial_send"]["description"]
+    assert "port" in tools["session_info"]["inputSchema"]["properties"]
+    assert "currently selected session" in tools["serial_send"]["description"]
+    assert "serial_list_ports" not in tools
+    assert "usb_device_tree" not in tools
 
 
 def test_tool_schemas_are_unchanged_without_routing() -> None:
@@ -737,6 +794,18 @@ def test_tool_schemas_are_unchanged_without_routing() -> None:
 def test_routing_requires_a_session_id() -> None:
     with pytest.raises(SystemExit):
         mcp_server.main(["--session-endpoint", "http://127.0.0.1:38471"])
+
+
+def test_session_targets_parse_for_one_mcp_server() -> None:
+    targets = mcp_server._parse_session_targets(
+        '[{"session_id":"sess_a","port":"COM3","baudrate":115200},'
+        '{"session_id":"sess_b","port":"COM4","baudrate":921600}]'
+    )
+
+    assert [(target.session_id, target.port, target.baudrate) for target in targets] == [
+        ("sess_a", "COM3", 115200),
+        ("sess_b", "COM4", 921600),
+    ]
 
 
 # ── usb_device_tree ──────────────────────────────────────────────────────────

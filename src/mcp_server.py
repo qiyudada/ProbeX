@@ -89,8 +89,17 @@ class ToolError(Exception):
 
 
 @dataclass
+class SessionTarget:
+    """One already-open serial session owned by the desktop app."""
+
+    session_id: str
+    port: str
+    baudrate: int | None = None
+
+
+@dataclass
 class SessionRouting:
-    """The desktop app session this server acts on behalf of."""
+    """The desktop app sessions this server is authorized to drive."""
 
     endpoint: str
     session_id: str
@@ -101,6 +110,7 @@ class SessionRouting:
     port: str = ""
     baudrate: int | None = None
     timeout_s: float = 300.0
+    targets: tuple[SessionTarget, ...] = ()
 
 
 _routing: SessionRouting | None = None
@@ -171,29 +181,59 @@ def _routed_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     return decoded
 
 
-def _routed_session_path(suffix: str) -> str:
+def _default_routed_target() -> SessionTarget:
     routing = _require_routing()
-    return f"/api/serial/{urllib.parse.quote(routing.session_id)}/{suffix}"
-
-
-def _check_routed_target(port: str, baudrate: int | None) -> None:
-    """Reject a request aimed at a port this session does not hold.
-
-    The alternative -- ignoring the argument and writing to whatever we hold --
-    would return a payload naming the port the caller asked for while the bytes
-    went somewhere else.  A wrong answer that looks right is worse than a
-    refusal.
-    """
-    routing = _require_routing()
-    if routing.port and port and port != routing.port:
-        raise ToolError(
-            f"当前会话持有的是 {routing.port}，不是 {port}。"
-            "会话路由模式下端口由桌面端决定，不能在这里改；请用当前会话的端口，"
-            "或让用户先切换会话。"
+    if routing.targets:
+        return next(
+            (target for target in routing.targets if target.session_id == routing.session_id),
+            routing.targets[0],
         )
-    if baudrate is not None and routing.baudrate and baudrate != routing.baudrate:
+    return SessionTarget(routing.session_id, routing.port, routing.baudrate)
+
+
+def _same_port(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    return (
+        left[:3].casefold() == "com"
+        and right[:3].casefold() == "com"
+        and left[3:].isdigit()
+        and right[3:].isdigit()
+        and left[3:] == right[3:]
+    )
+
+
+def _routed_target(arguments: dict[str, Any]) -> SessionTarget:
+    routing = _require_routing()
+    requested = str(arguments.get("port") or "").strip()
+    targets = routing.targets or (_default_routed_target(),)
+    if not requested:
+        return _default_routed_target()
+    for target in targets:
+        if target.port and _same_port(requested, target.port):
+            return target
+    available = ", ".join(target.port for target in targets if target.port) or "（无）"
+    raise ToolError(
+        f"probeX 附件当前只包含已打开的串口：{available}。"
+        f"请求的端口 {requested} 不在附件范围内；请在 probeX 打开该会话后重新生成 MCP 配置。"
+    )
+
+
+def _routed_session_path(suffix: str, target: SessionTarget | None = None) -> str:
+    selected = target or _default_routed_target()
+    return f"/api/serial/{urllib.parse.quote(selected.session_id)}/{suffix}"
+
+
+def _check_routed_target(port: str, baudrate: int | None, target: SessionTarget) -> None:
+    """Reject ports and baud rates that do not match an authorized session."""
+    if target.port and port and not _same_port(port, target.port):
         raise ToolError(
-            f"当前会话的波特率是 {routing.baudrate}，不是 {baudrate}。"
+            f"选中的 probeX 会话持有的是 {target.port}，不是 {port}。"
+            "端口必须与 probeX 已打开的会话完全匹配。"
+        )
+    if baudrate is not None and target.baudrate and baudrate != target.baudrate:
+        raise ToolError(
+            f"probeX 会话的波特率是 {target.baudrate}，不是 {baudrate}。"
             "路由模式下波特率由桌面端决定，无法在这里变更。"
         )
 
@@ -210,17 +250,14 @@ def _tool_serial_list_ports(arguments: dict[str, Any]) -> str:
 
 
 def _routed_port(arguments: dict[str, Any]) -> str:
-    """The port to act on: the caller's, or the session's when they name none."""
-    requested = str(arguments.get("port") or "").strip()
-    if requested:
-        return requested
-    routing = _require_routing()
-    if not routing.port:
+    """The requested open port, or the selected session's port by default."""
+    target = _routed_target(arguments)
+    if not target.port:
         raise ToolError(
             "会话路由模式下端口由桌面端决定，但路由配置里没有带上端口；"
             "请让用户重新发起这次 AI 调试。"
         )
-    return routing.port
+    return target.port
 
 
 def _routed_baudrate(arguments: dict[str, Any]) -> int:
@@ -233,8 +270,8 @@ def _routed_baudrate(arguments: dict[str, Any]) -> int:
     raw = arguments.get("baudrate")
     if raw not in (None, ""):
         return int(raw)
-    routing = _require_routing()
-    return int(routing.baudrate or 115200)
+    target = _routed_target(arguments)
+    return int(target.baudrate or 115200)
 
 
 def _tool_serial_send(arguments: dict[str, Any]) -> str:
@@ -303,7 +340,8 @@ def _routed_serial_send(
     an agent's parsing does not change when the port moves out from under it.
     """
     routing = _require_routing()
-    _check_routed_target(port, baudrate)
+    target = _routed_target({"port": port})
+    _check_routed_target(port, baudrate, target)
 
     request_body: dict[str, Any] = {
         "agentId": routing.agent_id,
@@ -321,7 +359,7 @@ def _routed_serial_send(
         request_body["text"] = text
         request_body["lineEnding"] = line_ending
 
-    result = _routed_post(_routed_session_path("agent-exec"), request_body)
+    result = _routed_post(_routed_session_path("agent-exec", target), request_body)
 
     if result.get("denied"):
         raise ToolError(
@@ -332,8 +370,8 @@ def _routed_serial_send(
     # Port and baudrate come back from the app rather than from the request, so
     # the payload names the session the bytes actually went to.
     payload: dict[str, Any] = {
-        "port": result.get("port") or routing.port or port,
-        "baudrate": result.get("baudrate") or routing.baudrate or baudrate,
+        "port": result.get("port") or target.port or port,
+        "baudrate": result.get("baudrate") or target.baudrate or baudrate,
         "written_bytes": result.get("written_bytes", 0),
     }
     if read_response:
@@ -380,8 +418,8 @@ def _routed_serial_capture(
     pipeline.  That is deliberate -- a routed capture must dedupe, cite and grep
     identically, or the provenance stops meaning anything.
     """
-    routing = _require_routing()
-    _check_routed_target(port, baudrate)
+    target = _routed_target({"port": port})
+    _check_routed_target(port, baudrate, target)
 
     # The app's collector always runs against a deadline, so one has to be sent
     # even when the caller only named a pattern. Falling back to the same value
@@ -402,7 +440,7 @@ def _routed_serial_capture(
         "untilPattern": until_pattern,
         "maxBytes": max_bytes,
     }
-    result = _routed_post(_routed_session_path("agent-capture"), request_body)
+    result = _routed_post(_routed_session_path("agent-capture", target), request_body)
 
     raw = base64.b64decode(str(result.get("raw_base64") or ""))
     stopped_by = _routed_stop_reason(str(result.get("stopped_by") or ""), deadline_stop)
@@ -419,12 +457,12 @@ def _routed_serial_capture(
         raw=raw,
         source=CaptureSource(
             kind="live",
-            port=routing.port or port,
-            baudrate=routing.baudrate or baudrate,
+            port=target.port or port,
+            baudrate=target.baudrate or baudrate,
             # Named so this reading is a distinct event rather than "something
             # off ttyUSB0". The holder is not a guess: this endpoint is reached
             # only by the agent's MCP client, so the agent held the port.
-            session_id=routing.session_id,
+            session_id=target.session_id,
             holder="agent",
         ),
         started_at=_parse_routed_time(result.get("started_at")),
@@ -435,7 +473,7 @@ def _routed_serial_capture(
 
     digest = purity.build_digest(capture, level=level, focus=focus)
     payload = digest.to_dict()
-    payload["session_id"] = routing.session_id
+    payload["session_id"] = target.session_id
     if error:
         payload["hint"] = (
             "采集窗口没有跑完：串口会话在期间结束。故障前的字节仍然有效，"
@@ -543,22 +581,22 @@ def _tool_serial_capture(arguments: dict[str, Any]) -> str:
 
 
 def _tool_session_info(arguments: dict[str, Any]) -> str:
-    """Describe the live session this server is attached to.
+    """Describe the selected or explicitly named live probeX session.
 
     Routed-only by design: there is no standalone equivalent, because without a
     desktop session there is nothing to describe. Called first, it tells an
     agent which port it is on and what state the link is in, so a later empty
     reading can be attributed to the module rather than to a dead link.
     """
-    del arguments
     if _routing is None:
         raise ToolError(
             "session_info 只在会话路由模式下可用。当前 MCP 服务没有连接 probeX "
             "会话，请让用户在 probeX 中生成 attach 配置后重新启动。"
         )
-    result = _routed_post(_routed_session_path("agent-session"), {})
+    target = _routed_target(arguments)
+    result = _routed_post(_routed_session_path("agent-session", target), {})
     payload = {
-        "session_id": result.get("session_id") or _routing.session_id,
+        "session_id": result.get("session_id") or target.session_id,
         "state": result.get("state"),
         "port": result.get("port"),
         "baudrate": result.get("baudrate"),
@@ -570,6 +608,10 @@ def _tool_session_info(arguments: dict[str, Any]) -> str:
         "last_error": result.get("last_error") or "",
         "module_hint": result.get("module_hint") or "",
         "log_bytes": result.get("log_bytes", 0),
+        "available_sessions": [
+            {"port": item.port, "baudrate": item.baudrate}
+            for item in (_routing.targets or (_default_routed_target(),))
+        ],
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
@@ -588,16 +630,17 @@ def _tool_serial_read(arguments: dict[str, Any]) -> str:
             "独立运行时请用 serial_capture 直接从串口采集。"
         )
     body: dict[str, Any] = {}
+    target = _routed_target(arguments)
     tail_bytes = _opt_int(arguments, "tail_bytes")
     tail_lines = _opt_int(arguments, "tail_lines")
     if tail_bytes is not None:
         body["tailBytes"] = tail_bytes
     if tail_lines is not None:
         body["tailLines"] = tail_lines
-    result = _routed_post(_routed_session_path("agent-session"), body)
+    result = _routed_post(_routed_session_path("agent-session", target), body)
 
     payload = {
-        "session_id": result.get("session_id") or _routing.session_id,
+        "session_id": result.get("session_id") or target.session_id,
         "port": result.get("port"),
         "baudrate": result.get("baudrate"),
         "state": result.get("state"),
@@ -960,12 +1003,20 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "session_info",
         "description": (
-            "Describe the live probeX session this server is attached to: port, baud rate, "
+            "Describe the current or explicitly named live probeX session: port, baud rate, "
             "framing, connection state, when it started, and how many log bytes have been "
             "collected. Call this first to orient yourself; it is read-only and never touches "
             "the port. Only available when the server was started with --session-endpoint."
         ),
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "port": {
+                    "type": "string",
+                    "description": "Optional. Omit for probeX's currently selected session; name another already-open port to select it.",
+                },
+            },
+        },
     },
     {
         "name": "serial_read",
@@ -979,6 +1030,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "port": {
+                    "type": "string",
+                    "description": "Optional. Omit for the currently selected session; name another already-open probeX port to select it.",
+                },
                 "tail_bytes": {
                     "type": "integer",
                     "default": 16384,
@@ -1226,8 +1281,9 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
     return handler(arguments or {})
 
 
-#: Tools whose ``port`` argument stops being the caller's choice under routing.
+#: Tools whose ``port`` argument selects only among sessions already open in probeX.
 _ROUTED_PORT_OPTIONAL = ("serial_send", "serial_capture")
+_ROUTED_HIDDEN = ("serial_list_ports", "usb_device_tree")
 
 #: Tools that only make sense against a live probeX session. Listing them when
 #: standalone would advertise a capability every call then refuses, which is
@@ -1249,19 +1305,55 @@ def tool_definitions() -> list[dict[str, Any]]:
     if _routing is None:
         return [tool for tool in TOOL_DEFINITIONS if tool.get("name") not in _ROUTED_ONLY]
     routing = _routing
+    targets = routing.targets or (_default_routed_target(),)
+    target_ports = [target.port for target in targets if target.port]
+    current_port = _default_routed_target().port
+    current_session = (
+        f"the currently selected session ({current_port})"
+        if current_port
+        else "the currently selected session"
+    )
+    available_ports = ", ".join(target_ports) or "the selected session"
     definitions: list[dict[str, Any]] = []
     for tool in TOOL_DEFINITIONS:
+        if tool.get("name") in _ROUTED_HIDDEN:
+            continue
+        if tool.get("name") in ("session_info", "serial_read"):
+            routed = copy.deepcopy(tool)
+            routed["description"] = (
+                f"{tool['description']} Open probeX ports available to this attachment: "
+                f"{available_ports}. Omit port to use {current_session}; name another listed port "
+                "to select that session."
+            )
+            definitions.append(routed)
+            continue
         if tool.get("name") not in _ROUTED_PORT_OPTIONAL:
             definitions.append(tool)
             continue
         routed = copy.deepcopy(tool)
         schema = routed["inputSchema"]
         schema["required"] = [key for key in schema.get("required", []) if key != "port"]
+        schema["properties"]["baudrate"] = {
+            "type": "integer",
+            "description": "Optional exact baud-rate assertion; omit to use probeX's existing session settings.",
+        }
+        if routed["name"] == "serial_send":
+            routed["description"] = (
+                f"Send a command through a probeX session already open on one of these ports: "
+                f"{available_ports}. Omit port to use {current_session}; specify another listed "
+                "port to select it. This does not open or close ports. Call session_info first."
+            )
+        else:
+            routed["description"] = (
+                f"Capture output from a probeX session already open on one of these ports: "
+                f"{available_ports}. Omit port to use {current_session}; specify another listed "
+                "port to select it. This does not open the port. Call session_info first."
+            )
         schema["properties"]["port"] = {
             "type": "string",
             "description": (
-                f"Optional. The session already holds {routing.port or 'its port'}; "
-                "pass it only to confirm you mean this session. A different port is refused."
+                f"Optional target port. Omit to use {current_session}; otherwise choose one of "
+                f"the already-open probeX ports: {available_ports}. Other ports are refused."
             ),
         }
         definitions.append(routed)
@@ -1363,8 +1455,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="probex mcp",
         description=(
             "Serve the probeX tools over MCP on stdio. With no options the tools open "
-            "serial ports themselves; with --session-endpoint they drive a port the "
-            "probeX desktop app already holds, so the app can show every command."
+            "serial ports themselves; with --session-endpoint they drive serial sessions "
+            "the probeX desktop app already holds, so the app can show every command."
         ),
     )
     parser.add_argument(
@@ -1389,6 +1481,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="The session's baud rate; requests naming another are refused.",
     )
     parser.add_argument(
+        "--session-targets",
+        default=os.environ.get("PROBEX_SESSION_TARGETS", ""),
+        help="JSON list of additional already-open probeX sessions this attachment may select.",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=float(os.environ.get("PROBEX_SESSION_TIMEOUT", "300")),
@@ -1411,21 +1508,62 @@ def main(argv: list[str] | None = None) -> None:
     if args.session_endpoint:
         if not args.session_id:
             raise SystemExit("--session-endpoint requires --session-id")
+        targets = _parse_session_targets(args.session_targets)
+        default_target = SessionTarget(
+            session_id=str(args.session_id),
+            port=str(args.session_port or ""),
+            baudrate=int(args.session_baud) if str(args.session_baud or "").strip() else None,
+        )
+        if targets and not any(target.session_id == default_target.session_id for target in targets):
+            raise SystemExit("--session-targets must include --session-id")
+        if not targets:
+            targets = (default_target,)
         configure_session_routing(
             SessionRouting(
                 endpoint=str(args.session_endpoint),
                 session_id=str(args.session_id),
                 token=os.environ.get(args.token_env, ""),
                 agent_id=str(args.agent_id or ""),
-                port=str(args.session_port or ""),
-                baudrate=int(args.session_baud) if str(args.session_baud or "").strip() else None,
+                port=default_target.port,
+                baudrate=default_target.baudrate,
                 timeout_s=float(args.timeout),
+                targets=targets,
             )
         )
-    elif args.session_id or args.agent_id:
-        raise SystemExit("--session-id/--agent-id are only meaningful with --session-endpoint")
-
+    elif args.session_id or args.agent_id or args.session_targets:
+        raise SystemExit("--session-id/--agent-id/--session-targets are only meaningful with --session-endpoint")
     run_stdio()
+
+
+def _parse_session_targets(value: str) -> tuple[SessionTarget, ...]:
+    if not value:
+        return ()
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise SystemExit("--session-targets must be valid JSON") from exc
+    if not isinstance(parsed, list):
+        raise SystemExit("--session-targets must be a JSON list")
+
+    targets: list[SessionTarget] = []
+    seen_ids: set[str] = set()
+    for item in parsed:
+        if not isinstance(item, dict):
+            raise SystemExit("--session-targets entries must be objects")
+        session_id = str(item.get("session_id") or "").strip()
+        port = str(item.get("port") or "").strip()
+        if not session_id or not port:
+            raise SystemExit("--session-targets entries need session_id and port")
+        if session_id in seen_ids:
+            raise SystemExit(f"--session-targets contains duplicate session_id: {session_id}")
+        seen_ids.add(session_id)
+        raw_baudrate = item.get("baudrate")
+        try:
+            baudrate = int(raw_baudrate) if raw_baudrate not in (None, "") else None
+        except (TypeError, ValueError) as exc:
+            raise SystemExit(f"--session-targets has invalid baudrate for {port}") from exc
+        targets.append(SessionTarget(session_id=session_id, port=port, baudrate=baudrate))
+    return tuple(targets)
 
 
 if __name__ == "__main__":
