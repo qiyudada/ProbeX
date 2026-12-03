@@ -3,7 +3,7 @@
 ## 依赖与 Python 环境
 
 - Python 3.10+ 已安装
-- 开发依赖：`pip install -e .[dev]`（含 ssh 依赖）
+- 开发依赖：`pip install -e ".[dev]"`（不含 ssh；需要时用 `pip install -e ".[dev,ssh]"`）
 - 生产依赖：`pip install -e .`（不含 ssh 依赖）
 
 ## Run Tests
@@ -28,7 +28,7 @@ ruff check .
 ## 启动器
 
 - Windows: `system-script/windows/probex.cmd`（自动定位项目根目录，优先使用 `.venv`）
-- Linux/macOS: `system-script/linux/probex`（自动定位项目根目录，优先使用 `.venv`）
+- Linux/macOS: `sh system-script/linux/probex`（自动定位项目根目录，优先使用 `.venv`）
 - 也可通过 `pip install -e .` 安装后直接使用 `probex` 命令
 
 ## 版本号更新
@@ -38,12 +38,12 @@ ruff check .
 所以不要手改 Python 侧的版本号。
 
 ```bash
-./system-script/linux/bump-version.sh            # 显示当前版本与可选参数
-./system-script/linux/bump-version.sh patch      # 0.1.8 -> 0.1.9
-./system-script/linux/bump-version.sh minor      # 0.1.8 -> 0.2.0
-./system-script/linux/bump-version.sh major      # 0.1.8 -> 1.0.0
-./system-script/linux/bump-version.sh 1.0.0-rc.1 # 指定具体版本
-./system-script/linux/bump-version.sh --check    # 只检查是否一致，不写入（可挂 CI）
+bash ./system-script/linux/bump-version.sh            # 显示当前版本与可选参数
+bash ./system-script/linux/bump-version.sh patch      # 0.1.8 -> 0.1.9
+bash ./system-script/linux/bump-version.sh minor      # 0.1.8 -> 0.2.0
+bash ./system-script/linux/bump-version.sh major      # 0.1.8 -> 1.0.0
+bash ./system-script/linux/bump-version.sh 1.0.0-rc.1 # 指定具体版本
+bash ./system-script/linux/bump-version.sh --check    # 只检查是否一致，不写入（可挂 CI）
 ```
 
 Windows 用 `system-script\windows\bump-version.cmd`，参数相同。
@@ -83,7 +83,7 @@ npm --prefix app/vscode-extension run update:local
 Linux/macOS 也可直接用包装脚本：
 
 ```bash
-./system-script/linux/update-plugin.sh
+bash ./system-script/linux/update-plugin.sh
 ```
 
 如果只想重新打包，不自动升级 patch 版本，给上面的脚本加 `--no-bump`。
@@ -111,7 +111,7 @@ npm --prefix app/vscode-extension run build:cli-bin -- --target darwin-x64
 
 ```bash
 # 仓库根目录一键启动 Linux App
-./system-script/linux/run-linux-app.sh
+bash ./system-script/linux/run-linux-app.sh
 
 # 或手动进入 app/desktop
 cd app/desktop
@@ -124,7 +124,7 @@ Node 依赖和 Electron 系统库的要求见 README 的「桌面端依赖」。
 删掉这两项会导致 Electron 二进制下载不到。相关报错见
 [troubleshooting.md](troubleshooting.md#桌面端-npm-install-报-eallowremote)。
 
-打包 Linux AppImage：`./system-script/linux/build-linux-app.sh`。
+打包 Linux AppImage：`bash ./system-script/linux/build-linux-app.sh`。
 API 与认证见 [app-api-draft.md](app-api-draft.md)。
 
 ### 安装到系统（Linux）
@@ -133,10 +133,10 @@ API 与认证见 [app-api-draft.md](app-api-draft.md)。
 从应用列表点图标启动，用安装脚本：
 
 ```bash
-./system-script/linux/install-linux-app.sh            # 用户级，装到 ~/.local，不需要 sudo
-./system-script/linux/install-linux-app.sh --system   # 系统级，构建 .deb 交给 apt（需要 sudo）
-./system-script/linux/install-linux-app.sh --uninstall           # 卸载用户级安装
-./system-script/linux/install-linux-app.sh --system --uninstall  # 卸载系统级安装
+bash ./system-script/linux/install-linux-app.sh            # 用户级，装到 ~/.local，不需要 sudo
+bash ./system-script/linux/install-linux-app.sh --system   # 系统级，构建 .deb 交给 apt（需要 sudo）
+bash ./system-script/linux/install-linux-app.sh --uninstall           # 卸载用户级安装
+bash ./system-script/linux/install-linux-app.sh --system --uninstall  # 卸载系统级安装
 ```
 
 两种模式都会打包一份当前的 `app/desktop`（加 `--no-build` 则复用 `release/` 里已有的产物）。
@@ -162,5 +162,6 @@ API 与认证见 [app-api-draft.md](app-api-draft.md)。
   由 `assets/app-icon.png`（128×128）缩放而来——小尺寸是降采样，256/512 是上采样。
   有更高分辨率的原图时直接替换这组文件即可。
 - node-pty 是原生模块、需要 C++20，而 node-gyp 用的是 `-std=gnu++20`，只有
-  g++ 10+ 认识。老系统上默认 `g++` 可能是 9.x，安装脚本会自动挑一个更新的
-  g++（10–13）并导出 `CXX`/`CC`；也可以自己 `export CXX=g++-11` 覆盖。
+  g++ 10+ 认识。老系统上默认 `g++` 可能是 9.x，安装脚本会在打包前选择更新的
+  g++（10–13）并导出 `CXX`/`CC`。首次 `npm install` 发生在这一步之前，因此应先
+  设置可用的编译器，例如 `export CXX=g++-11`。

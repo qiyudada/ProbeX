@@ -2,6 +2,10 @@
 
 `probex` 全部命令与参数。快速上手看 [README](../README.md)。
 
+> Linux 用户级桌面安装也会创建同名的 `~/.local/bin/probex` 图形启动器。若与 CLI 入口
+> 冲突，可将下列命令中的 `probex` 替换为安装环境里的 `python -m src.cli`；详见
+> [README](../README.md)。
+
 ## Command Overview
 
 | Command | Purpose |
@@ -343,7 +347,11 @@ probex capture PORT [options]
 说明：
 
 - 未指定 `--output` 时，默认输出到 `output/logs/capture_<port>_<timestamp>.log`
+- 输出文件以追加模式打开；需要独立采集时应使用新文件名
 - 如果使用 `--no-log` 且未指定 `--output`，则只在终端显示，不落盘
+- `--duration` 只在收到日志记录时检查；串口持续静默时不会按时自动退出，可用 `Ctrl+C`
+  停止。需要可靠的有界采集时，可使用 [MCP `serial_capture`](mcp-server.md) 并设置
+  `duration_s`
 
 ## `probex bridge`
 

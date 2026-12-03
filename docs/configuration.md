@@ -79,8 +79,9 @@ probex settings-init
 MCP 的 `.mcp.json` 里服务键从 `"ai-serial"` 改成 `"probex"`、命令从
 `ai-serial-mcp` 改成 `probex-mcp`，需要重新生成一次（桌面端「MCP」面板可写）。
 
-无项目根时的全局工作区目录从 `~/.ai-serial-debug-tool` 改成 `~/.probeX`，升级时
-`commands/`、`knowledge/`、`tools/` 会自动复制过去（只补缺失的，不覆盖已有），旧目录保留。
+无项目根时的全局工作区目录从 `~/.ai-serial-debug-tool` 改成 `~/.probeX`。CLI 和 MCP
+启动时不会自动迁移旧目录；需要时请先核对，再手动复制 `commands/`、`knowledge/`、
+`tools/`，避免覆盖已有内容。
 
 ## VS Code Settings
 
