@@ -181,7 +181,7 @@ app 只做四件事：
 |---|---|---|
 | **做出没人用的功能** | v1 的风险表没有这一条，而它比其余所有风险加起来更可能发生：审计没人看、证据包没人要，那么 P1–P3 都是给不存在的需求修管道 | Phase 2 的 kill criterion；Phase 3 的触发条件；功能三问 |
 | routed 白名单可能误伤 | 一次性收口可能拒掉合法的 `log_*` / `scan_log` 用法 | 先记录被拒调用、确认没有合法用法，再切换；有单测 |
-| 删除 assistant 范围大 | `renderer.js` 中 assistant 引用 41 处（大小写不敏感计数），且 attach 入口在面板头部 | 分两步：P0-4 → 迁出 attach 入口 → 再删；列入 Phase 3 |
+| 删除 assistant 范围大 | `renderer.js` 中 assistant 出现在 41 行（大小写不敏感），且 attach 入口在面板头部 | 分两步：P0-4 → 迁出 attach 入口 → 再删；列入 Phase 3 |
 | SSH 的权限面 | SSH 会话下 agent 能执行任意命令，风险高于串口 | 默认只读 attach；写模式默认不做（Phase 3） |
 | 多设备并发 | 多通道聚合后 UI 复杂度上升 | P2-4 真正做时再谈；先按「一个设备一个面板」 |
 
