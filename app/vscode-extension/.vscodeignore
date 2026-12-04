@@ -1,5 +1,0 @@
-src/**
-.vscode/**
-tsconfig.json
-*.map
-node_modules/**/.cache/**
