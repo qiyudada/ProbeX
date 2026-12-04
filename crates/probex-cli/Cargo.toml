@@ -1,0 +1,12 @@
+[package]
+name = "probex-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "probex"
+path = "src/main.rs"
+
+[dependencies]
+probex-domain.workspace = true

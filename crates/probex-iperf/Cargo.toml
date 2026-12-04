@@ -1,0 +1,19 @@
+[package]
+name = "probex-iperf"
+description = "probeX iperf3/iperf2 integration: argv building, execution, streaming parse and reports."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+probex-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
