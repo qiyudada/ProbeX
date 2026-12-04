@@ -358,6 +358,16 @@ pub async fn agent_exec(
         let (allowed, reason) = approvals
             .request(bus, &agent_id, &session.id, &display, risk)
             .await;
+        session.audit(
+            &Actor::Agent(if agent_id.is_empty() {
+                "api".into()
+            } else {
+                agent_id.clone()
+            }),
+            "agent.approval",
+            json!({ "command": display, "risk": risk.pattern_id }),
+            if allowed { "allowed" } else { &reason },
+        );
         if !allowed {
             bus.publish(json!({
                 "type": "agent.command_denied",
@@ -789,5 +799,52 @@ mod tests {
         assert_eq!(info["tail"], "b\nc\n");
         assert_eq!(info["truncated"], true);
         assert_eq!(info["log_bytes"], 6);
+    }
+}
+
+#[cfg(test)]
+mod approval_audit_tests {
+    use super::*;
+    use crate::session::SessionInfo;
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+    #[tokio::test]
+    async fn denied_dangerous_command_is_audited_and_not_written() {
+        let events: StdArc<StdMutex<Vec<probex_domain::AuditEvent>>> = StdArc::default();
+        let sink_events = events.clone();
+        let audit = crate::audit::AuditSink::new(move |e| sink_events.lock().unwrap().push(e));
+        let bus = EventBus::default();
+        let session = Session::new(
+            "s1".into(),
+            SessionInfo::default(),
+            bus.clone(),
+            None,
+            Some(audit),
+        );
+        let approvals = Approvals::default();
+        let mut rx = bus.subscribe();
+        let answering = approvals.clone();
+        tokio::spawn(async move {
+            while let Ok(crate::bus::BusEvent::Json(v)) = rx.recv().await {
+                if v["type"] == "agent.confirm_request" {
+                    answering.answer(v["requestId"].as_str().unwrap(), "agt", false);
+                }
+            }
+        });
+        let result = agent_exec(
+            &session,
+            &json!({ "text": "reboot", "agentId": "agt" }),
+            &bus,
+            &approvals,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["denied"], true);
+        assert_eq!(result["denied_by"], "user_denied");
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "only the decision, no write");
+        assert_eq!(recorded[0].action, "agent.approval");
+        assert_eq!(recorded[0].result, "user_denied");
+        assert_eq!(recorded[0].actor, "agent:agt");
     }
 }
