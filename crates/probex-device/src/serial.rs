@@ -73,7 +73,10 @@ pub enum SerialEvent {
     Notice(String),
     /// The link ended. `code` follows the bridge's exit codes: 0 = closed by
     /// us, 2 = reader failure, 3 = modem lines dropped.
-    Closed { code: i32, message: String },
+    Closed {
+        code: i32,
+        message: String,
+    },
 }
 
 pub type SerialSink = Box<dyn FnMut(SerialEvent) + Send + 'static>;
@@ -133,7 +136,11 @@ fn parity(value: &str) -> Result<Parity, ProbeXError> {
                 format!("Parity {value} (mark/space) is not supported by the serial backend"),
             ))
         }
-        other => return Err(ProbeXError::bad_request(format!("Unsupported parity: {other}"))),
+        other => {
+            return Err(ProbeXError::bad_request(format!(
+                "Unsupported parity: {other}"
+            )))
+        }
     })
 }
 
@@ -263,15 +270,13 @@ impl SerialLink {
                     .into(),
             );
         } else if let Err(err) = port.write_data_terminal_ready(options.dtr.unwrap_or(false)) {
-            notices.push(format!(
-                "DTR could not be set ({err}); the interface does not support modem control."
-            ));
+            // Expected on interfaces without modem control (PTYs, some CDC
+            // ports); the Python engine skipped the lines silently too.
+            tracing::debug!("{port_name}: DTR not set: {err}");
         }
         if !options.rtscts {
             if let Err(err) = port.write_request_to_send(options.rts.unwrap_or(false)) {
-                notices.push(format!(
-                    "RTS could not be set ({err}); the interface does not support modem control."
-                ));
+                tracing::debug!("{port_name}: RTS not set: {err}");
             }
         }
 
@@ -321,9 +326,11 @@ impl SerialLink {
             ));
         }
         let mut port = self.writer.lock().unwrap();
-        port.write_all(bytes).and_then(|_| port.flush()).map_err(|e| {
-            ProbeXError::new(ErrorCode::DeviceError, format!("Serial write failed: {e}"))
-        })?;
+        port.write_all(bytes)
+            .and_then(|_| port.flush())
+            .map_err(|e| {
+                ProbeXError::new(ErrorCode::DeviceError, format!("Serial write failed: {e}"))
+            })?;
         Ok(bytes.len())
     }
 
@@ -363,7 +370,10 @@ impl Drop for SerialLink {
 }
 
 fn modem_snapshot(port: &mut Box<dyn SerialPort>) -> (Option<bool>, Option<bool>) {
-    (port.read_data_set_ready().ok(), port.read_carrier_detect().ok())
+    (
+        port.read_data_set_ready().ok(),
+        port.read_carrier_detect().ok(),
+    )
 }
 
 fn reader_loop(
@@ -471,11 +481,8 @@ pub fn normalize_line_ending(value: &str) -> &'static str {
 /// Parse a HEX payload: `0x` prefixes and separators are ignored.
 pub fn parse_hex_payload(hex: &str) -> Result<Vec<u8>, ProbeXError> {
     let lowered = hex.replace("0x", "").replace("0X", "");
-    let clean: Vec<u8> = lowered
-        .bytes()
-        .filter(|c| c.is_ascii_hexdigit())
-        .collect();
-    if clean.len() % 2 != 0 {
+    let clean: Vec<u8> = lowered.bytes().filter(|c| c.is_ascii_hexdigit()).collect();
+    if !clean.len().is_multiple_of(2) {
         return Err(ProbeXError::bad_request(
             "HEX payload must contain an even number of digits",
         ));

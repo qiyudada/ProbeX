@@ -24,7 +24,12 @@ pub fn actor_for(caller: &Caller) -> Actor {
 }
 
 pub async fn list(State(state): State<ApiState>) -> Response {
-    let sessions: Vec<Value> = state.service.sessions().iter().map(|s| s.public()).collect();
+    let sessions: Vec<Value> = state
+        .service
+        .sessions()
+        .iter()
+        .map(|s| s.public())
+        .collect();
     ok(json!({ "sessions": sessions }))
 }
 
@@ -53,10 +58,17 @@ pub async fn send_text(
 ) -> ApiResult {
     let line_ending = {
         let v = s(&body, "lineEnding");
-        if v.is_empty() { "crlf".to_string() } else { v }
+        if v.is_empty() {
+            "crlf".to_string()
+        } else {
+            v
+        }
     };
     let payload = encode_text_payload(&s(&body, "text"), &line_ending);
-    Ok(ok(state.service.write(&id, &actor_for(&caller), payload).await?))
+    Ok(ok(state
+        .service
+        .write(&id, &actor_for(&caller), payload)
+        .await?))
 }
 
 pub async fn send_hex(
@@ -67,11 +79,18 @@ pub async fn send_hex(
 ) -> ApiResult {
     state.service.session_or_err(&id)?;
     let payload = parse_hex_payload(&s(&body, "hex"))?;
-    Ok(ok(state.service.write(&id, &actor_for(&caller), payload).await?))
+    Ok(ok(state
+        .service
+        .write(&id, &actor_for(&caller), payload)
+        .await?))
 }
 
 pub fn decode_raw_payload(body: &Value) -> Result<Vec<u8>, ProbeXError> {
-    if let Some(encoded) = body.get("base64").and_then(Value::as_str).filter(|v| !v.trim().is_empty()) {
+    if let Some(encoded) = body
+        .get("base64")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+    {
         return base64::engine::general_purpose::STANDARD
             .decode(encoded.trim())
             .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(encoded.trim()))
@@ -80,7 +99,9 @@ pub fn decode_raw_payload(body: &Value) -> Result<Vec<u8>, ProbeXError> {
     if let Some(text) = body.get("text").and_then(Value::as_str) {
         return Ok(text.as_bytes().to_vec());
     }
-    Err(ProbeXError::bad_request("send-raw requires base64 or text payload"))
+    Err(ProbeXError::bad_request(
+        "send-raw requires base64 or text payload",
+    ))
 }
 
 pub async fn send_raw(
@@ -91,7 +112,10 @@ pub async fn send_raw(
 ) -> ApiResult {
     state.service.session_or_err(&id)?;
     let payload = decode_raw_payload(&body)?;
-    Ok(ok(state.service.write(&id, &actor_for(&caller), payload).await?))
+    Ok(ok(state
+        .service
+        .write(&id, &actor_for(&caller), payload)
+        .await?))
 }
 
 pub async fn send_script(
@@ -100,7 +124,10 @@ pub async fn send_script(
     Extension(caller): Extension<Caller>,
     JsonBody(body): JsonBody,
 ) -> ApiResult {
-    Ok(ok(state.service.send_script(&id, &actor_for(&caller), &body).await?))
+    Ok(ok(state
+        .service
+        .send_script(&id, &actor_for(&caller), &body)
+        .await?))
 }
 
 /// Stream a local file into a live session, reporting SSE progress.
@@ -131,13 +158,24 @@ pub async fn send_file(
     };
     let (emit, response) = crate::sse::channel();
     let actor = actor_for(&caller);
-    state.service.audit(&actor, "session.send_file", Some(&id), json!({ "path": path.display().to_string(), "bytes": total }), "started");
+    state.service.audit(
+        &actor,
+        "session.send_file",
+        Some(&id),
+        json!({ "path": path.display().to_string(), "bytes": total }),
+        "started",
+    );
     tokio::spawn(async move {
-        emit.emit("start", json!({ "path": path.display().to_string(), "total": total })).await;
+        emit.emit(
+            "start",
+            json!({ "path": path.display().to_string(), "total": total }),
+        )
+        .await;
         let mut file = match std::fs::File::open(&path) {
             Ok(f) => f,
             Err(err) => {
-                emit.emit("error", json!({ "message": err.to_string() })).await;
+                emit.emit("error", json!({ "message": err.to_string() }))
+                    .await;
                 return;
             }
         };
@@ -148,14 +186,16 @@ pub async fn send_file(
         let mut buf = vec![0u8; SERIAL_FILE_CHUNK_SIZE];
         loop {
             if emit.is_closed() {
-                emit.emit("cancelled", json!({ "sent": sent, "total": total })).await;
+                emit.emit("cancelled", json!({ "sent": sent, "total": total }))
+                    .await;
                 return;
             }
             let n = match file.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(err) => {
-                    emit.emit("error", json!({ "message": err.to_string() })).await;
+                    emit.emit("error", json!({ "message": err.to_string() }))
+                        .await;
                     return;
                 }
             };
@@ -169,9 +209,11 @@ pub async fn send_file(
                 return;
             }
             sent += n as u64;
-            emit.emit("progress", json!({ "sent": sent, "total": total })).await;
+            emit.emit("progress", json!({ "sent": sent, "total": total }))
+                .await;
         }
-        emit.emit("done", json!({ "sent": sent, "total": total })).await;
+        emit.emit("done", json!({ "sent": sent, "total": total }))
+            .await;
     });
     Ok(response)
 }
@@ -185,16 +227,28 @@ pub async fn transfer_file(
     crate::routes::remote::serial_transfer(state, actor_for(&caller), body).await
 }
 
-pub async fn capture(State(state): State<ApiState>, Path(id): Path<String>, JsonBody(body): JsonBody) -> ApiResult {
+pub async fn capture(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody,
+) -> ApiResult {
     let session = state.service.session_or_err(&id)?;
     let bytes = session.full_log();
     let text = String::from_utf8_lossy(&bytes).into_owned();
-    let output = probex_storage::capture::resolve_capture_output_path(body.get("outputPath"), &state.ctx.user_data_dir, &id);
+    let output = probex_storage::capture::resolve_capture_output_path(
+        body.get("outputPath"),
+        &state.ctx.user_data_dir,
+        &id,
+    );
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&output, &text)?;
-    let line_count = if text.is_empty() { 0 } else { probex_runtime::session::split_lines(&text).len() };
+    let line_count = if text.is_empty() {
+        0
+    } else {
+        probex_runtime::session::split_lines(&text).len()
+    };
     Ok(ok(json!({
         "ok": true,
         "sessionId": id,
@@ -211,16 +265,28 @@ pub async fn disconnect(State(state): State<ApiState>, Path(id): Path<String>) -
 }
 
 /// DTR/RTS control on a live serial session (`{ dtr?: bool, rts?: bool }`).
-pub async fn modem_lines(State(state): State<ApiState>, Path(id): Path<String>, JsonBody(body): JsonBody) -> ApiResult {
+pub async fn modem_lines(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody,
+) -> ApiResult {
     let session = state.service.session_or_err(&id)?;
     let Some(probex_runtime::Transport::Serial(link)) = session.transport() else {
-        return Err(ApiError(ProbeXError::bad_request("Session is not a connected serial session")));
+        return Err(ApiError(ProbeXError::bad_request(
+            "Session is not a connected serial session",
+        )));
     };
     let dtr = body.get("dtr").and_then(Value::as_bool);
     let rts = body.get("rts").and_then(Value::as_bool);
     tokio::task::spawn_blocking(move || link.set_modem_lines(dtr, rts))
         .await
         .map_err(|e| ApiError(ProbeXError::app(e.to_string())))??;
-    state.service.audit(&Actor::Ui, "session.modem", Some(&id), json!({ "dtr": dtr, "rts": rts }), "ok");
+    state.service.audit(
+        &Actor::Ui,
+        "session.modem",
+        Some(&id),
+        json!({ "dtr": dtr, "rts": rts }),
+        "ok",
+    );
     Ok(ok(json!({ "ok": true, "dtr": dtr, "rts": rts })))
 }

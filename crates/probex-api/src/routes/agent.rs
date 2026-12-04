@@ -23,13 +23,22 @@ pub async fn exec(
             return Err(ApiError(ProbeXError::legacy(
                 ErrorCode::Forbidden,
                 "ATTACH_AGENT_MISMATCH",
-                format!("Attachment {} may only act as itself, not as {claimed}", attachment.attach_id),
+                format!(
+                    "Attachment {} may only act as itself, not as {claimed}",
+                    attachment.attach_id
+                ),
             )));
         }
         body["agentId"] = json!(attachment.attach_id);
         state.service.touch_attachment(&attachment.attach_id);
     }
-    let result = core_agent::agent_exec(&session, &body, state.service.bus(), state.service.approvals()).await?;
+    let result = core_agent::agent_exec(
+        &session,
+        &body,
+        state.service.bus(),
+        state.service.approvals(),
+    )
+    .await?;
     Ok(ok(result))
 }
 
@@ -71,15 +80,24 @@ pub async fn stop(State(state): State<ApiState>, Path(id): Path<String>) -> Resp
     }
 }
 
-pub async fn confirm(State(state): State<ApiState>, Path(id): Path<String>, JsonBody(body): JsonBody) -> Response {
+pub async fn confirm(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody,
+) -> Response {
     let request_id = s(&body, "requestId");
     let agent_id = core_agent::percent_decode(&id);
     let allow = body.get("allow") == Some(&Value::Bool(true));
-    ok(state.service.approvals().answer(&request_id, &agent_id, allow))
+    ok(state
+        .service
+        .approvals()
+        .answer(&request_id, &agent_id, allow))
 }
 
 fn mcp_launch() -> (String, Vec<String>) {
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "probex".into());
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "probex".into());
     (exe, vec!["mcp".into()])
 }
 
@@ -127,14 +145,20 @@ pub async fn mcp_config(State(state): State<ApiState>) -> ApiResult {
         .and_then(|t| serde_json::from_str(&t).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
-    let mut servers = existing.get("mcpServers").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let mut servers = existing
+        .get("mcpServers")
+        .cloned()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
     for (k, v) in mcp_snippet()["mcpServers"].as_object().unwrap() {
         servers[k] = v.clone();
     }
     existing["mcpServers"] = servers;
     let text = serde_json::to_string_pretty(&existing).unwrap();
     std::fs::write(&target, format!("{text}\n"))?;
-    Ok(ok(json!({ "ok": true, "path": target.display().to_string(), "snippet": text })))
+    Ok(ok(
+        json!({ "ok": true, "path": target.display().to_string(), "snippet": text }),
+    ))
 }
 
 pub async fn attachments(State(state): State<ApiState>) -> Response {
@@ -145,7 +169,9 @@ pub async fn attachments(State(state): State<ApiState>) -> Response {
         .map(|a| {
             let mut public = a.public();
             let session = state.service.session(&a.session_id);
-            public["sessionState"] = json!(session.map(|s| s.state()).unwrap_or_else(|| "missing".into()));
+            public["sessionState"] = json!(session
+                .map(|s| s.state())
+                .unwrap_or_else(|| "missing".into()));
             public["sessions"] = json!(a
                 .session_ids
                 .iter()
@@ -163,19 +189,24 @@ pub async fn attach(State(state): State<ApiState>, JsonBody(body): JsonBody) -> 
 }
 
 pub async fn attach_config(State(state): State<ApiState>, Path(id): Path<String>) -> ApiResult {
-    let attachment = state
-        .service
-        .attachment(&id)
-        .ok_or_else(|| ApiError(ProbeXError::new(ErrorCode::AttachNotFound, "Unknown or expired attachment")))?;
-    let config = match std::fs::read_to_string(&attachment.config_path).map_err(|e| e.to_string()).and_then(|t| {
-        serde_json::from_str::<Value>(&t).map_err(|e| e.to_string())
-    }) {
+    let attachment = state.service.attachment(&id).ok_or_else(|| {
+        ApiError(ProbeXError::new(
+            ErrorCode::AttachNotFound,
+            "Unknown or expired attachment",
+        ))
+    })?;
+    let config = match std::fs::read_to_string(&attachment.config_path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
+    {
         Ok(config) => config,
         Err(err) => {
             state.service.remove_attachment(&id, "config_missing");
             return Err(ApiError(ProbeXError::new(
                 ErrorCode::AttachConfigMissing,
-                format!("Attachment config is no longer readable ({err}); the attachment was detached"),
+                format!(
+                    "Attachment config is no longer readable ({err}); the attachment was detached"
+                ),
             )));
         }
     };
@@ -189,7 +220,10 @@ pub async fn attach_config(State(state): State<ApiState>, Path(id): Path<String>
 
 pub async fn detach(State(state): State<ApiState>, Path(id): Path<String>) -> ApiResult {
     if !state.service.remove_attachment(&id, "detached") {
-        return Err(ApiError(ProbeXError::new(ErrorCode::AttachNotFound, format!("Unknown attachment: {id}"))));
+        return Err(ApiError(ProbeXError::new(
+            ErrorCode::AttachNotFound,
+            format!("Unknown attachment: {id}"),
+        )));
     }
     Ok(ok(json!({ "ok": true })))
 }

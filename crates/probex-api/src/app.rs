@@ -27,7 +27,13 @@ pub struct BootOptions {
 
 impl BootOptions {
     pub fn desktop() -> Self {
-        Self { paths: None, explicit_token: None, migrate_legacy: true, capture_sessions: true, open_path: None }
+        Self {
+            paths: None,
+            explicit_token: None,
+            migrate_legacy: true,
+            capture_sessions: true,
+            open_path: None,
+        }
     }
 
     pub fn headless() -> Self {
@@ -37,7 +43,11 @@ impl BootOptions {
     /// Everything under one directory; nothing migrated or opened.
     pub fn isolated(root: &std::path::Path, token: &str) -> Self {
         Self {
-            paths: Some(AppPaths::from_dirs(root.join("data"), root.join("workspace"), root.join("output"))),
+            paths: Some(AppPaths::from_dirs(
+                root.join("data"),
+                root.join("workspace"),
+                root.join("output"),
+            )),
             explicit_token: Some(token.to_string()),
             migrate_legacy: false,
             capture_sessions: true,
@@ -67,7 +77,10 @@ impl CaptureBackend for StorageCapture {
     }
     fn finish(mut self: Box<Self>) -> std::io::Result<()> {
         match self.writer.take() {
-            Some(w) => w.finish(FinishOptions::default()).map(|_| ()).map_err(to_io),
+            Some(w) => w
+                .finish(FinishOptions::default())
+                .map(|_| ())
+                .map_err(to_io),
             None => Ok(()),
         }
     }
@@ -82,12 +95,19 @@ fn source_for(kind: &str, meta: &Value) -> CaptureSource {
         .get("port")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or_else(|| meta.get("host").and_then(Value::as_str).map(|h| format!("{kind}://{h}")));
+        .or_else(|| {
+            meta.get("host")
+                .and_then(Value::as_str)
+                .map(|h| format!("{kind}://{h}"))
+        });
     CaptureSource {
         kind: Some("live".into()),
         port,
         baudrate: meta.get("baudrate").and_then(Value::as_i64),
-        session_id: meta.get("sessionId").and_then(Value::as_str).map(str::to_string),
+        session_id: meta
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         holder: Some("human".into()),
         ..CaptureSource::default()
     }
@@ -101,7 +121,10 @@ pub fn boot(options: BootOptions) -> Result<ApiState, ProbeXError> {
             tracing::warn!("legacy data migration skipped: {}", err.message);
         }
     }
-    let token = probex_storage::token::resolve_api_token(options.explicit_token.as_deref(), &paths.user_data_dir)?;
+    let token = probex_storage::token::resolve_api_token(
+        options.explicit_token.as_deref(),
+        &paths.user_data_dir,
+    )?;
     let project_dir = paths
         .project_root
         .clone()
@@ -128,14 +151,24 @@ pub fn boot(options: BootOptions) -> Result<ApiState, ProbeXError> {
         })),
         capture_factory: capture_sessions.then(|| {
             let store = store.clone();
-            let factory: probex_runtime::CaptureFactory = Arc::new(move |_session_id: &str, kind: &str, meta: &Value| {
-                let writer = store
-                    .begin(CaptureOptions { source: source_for(kind, meta), ..CaptureOptions::default() })
-                    .map_err(to_io)?;
-                let dir: PathBuf = writer.directory().to_path_buf();
-                let raw = dir.join(probex_storage::capture::RAW_NAME);
-                Ok((dir, raw, Box::new(StorageCapture { writer: Some(writer) }) as Box<dyn CaptureBackend>))
-            });
+            let factory: probex_runtime::CaptureFactory =
+                Arc::new(move |_session_id: &str, kind: &str, meta: &Value| {
+                    let writer = store
+                        .begin(CaptureOptions {
+                            source: source_for(kind, meta),
+                            ..CaptureOptions::default()
+                        })
+                        .map_err(to_io)?;
+                    let dir: PathBuf = writer.directory().to_path_buf();
+                    let raw = dir.join(probex_storage::capture::RAW_NAME);
+                    Ok((
+                        dir,
+                        raw,
+                        Box::new(StorageCapture {
+                            writer: Some(writer),
+                        }) as Box<dyn CaptureBackend>,
+                    ))
+                });
             factory
         }),
         audit: Some(AuditSink::new(move |event| {
@@ -162,5 +195,9 @@ pub fn boot(options: BootOptions) -> Result<ApiState, ProbeXError> {
                 .map_err(|e| e.message)
         })
     });
-    Ok(ApiState::new(service, paths.workspace_dir.clone(), open_path))
+    Ok(ApiState::new(
+        service,
+        paths.workspace_dir.clone(),
+        open_path,
+    ))
 }

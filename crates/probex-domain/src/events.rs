@@ -14,7 +14,9 @@ pub enum CoreEvent {
         #[serde(with = "bytes_b64")]
         bytes: Vec<u8>,
     },
-    Json { payload: Value },
+    Json {
+        payload: Value,
+    },
 }
 
 impl CoreEvent {

@@ -23,7 +23,12 @@ impl Drop for PtyPair {
 }
 
 fn socat_pair() -> Option<PtyPair> {
-    if Command::new("socat").arg("-V").stdout(Stdio::null()).status().is_err() {
+    if Command::new("socat")
+        .arg("-V")
+        .stdout(Stdio::null())
+        .status()
+        .is_err()
+    {
         eprintln!("socat not installed; skipping");
         return None;
     }
@@ -31,7 +36,10 @@ fn socat_pair() -> Option<PtyPair> {
     let a = dir.path().join("a").display().to_string();
     let b = dir.path().join("b").display().to_string();
     let child = Command::new("socat")
-        .args([format!("pty,raw,echo=0,link={a}"), format!("pty,raw,echo=0,link={b}")])
+        .args([
+            format!("pty,raw,echo=0,link={a}"),
+            format!("pty,raw,echo=0,link={b}"),
+        ])
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
@@ -42,7 +50,12 @@ fn socat_pair() -> Option<PtyPair> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    Some(PtyPair { child, a, b, _dir: dir })
+    Some(PtyPair {
+        child,
+        a,
+        b,
+        _dir: dir,
+    })
 }
 
 #[test]
@@ -50,7 +63,10 @@ fn round_trip_and_release() {
     let Some(pair) = socat_pair() else { return };
     let (tx, rx) = mpsc::channel();
     let link = SerialLink::open(
-        SerialOptions { port: pair.a.clone(), ..Default::default() },
+        SerialOptions {
+            port: pair.a.clone(),
+            ..Default::default()
+        },
         Box::new(move |event| {
             let _ = tx.send(event);
         }),
@@ -58,7 +74,11 @@ fn round_trip_and_release() {
     .expect("open pty");
 
     // Peer -> link
-    let mut peer = std::fs::OpenOptions::new().read(true).write(true).open(&pair.b).unwrap();
+    let mut peer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pair.b)
+        .unwrap();
     peer.write_all(b"hello from device\r\n").unwrap();
     let mut got = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -76,7 +96,13 @@ fn round_trip_and_release() {
     assert_eq!(&buf, b"AT\r\n");
 
     // Exclusive while held, free immediately after close.
-    let second = SerialLink::open(SerialOptions { port: pair.a.clone(), ..Default::default() }, Box::new(|_| {}));
+    let second = SerialLink::open(
+        SerialOptions {
+            port: pair.a.clone(),
+            ..Default::default()
+        },
+        Box::new(|_| {}),
+    );
     assert!(second.is_err(), "second open of a held port must fail");
     let target = std::fs::canonicalize(&pair.a).unwrap();
     let held = || {
@@ -89,7 +115,14 @@ fn round_trip_and_release() {
     assert!(held() >= 1);
     let started = Instant::now();
     link.close();
-    assert!(started.elapsed() < Duration::from_secs(2), "close must be prompt");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "close must be prompt"
+    );
     drop(link);
-    assert_eq!(held(), 0, "all handles to the port must be released after close");
+    assert_eq!(
+        held(),
+        0,
+        "all handles to the port must be released after close"
+    );
 }

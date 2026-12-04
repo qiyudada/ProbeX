@@ -35,7 +35,11 @@ pub fn invalidate_tool_cache() {
 /// (which must run through `cmd.exe`). Returns argv[0] plus prefix args.
 pub fn resolve_cli(name: &str) -> Option<(String, Vec<String>)> {
     let path = std::env::var_os("PATH")?;
-    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
+    let exts: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat", ""]
+    } else {
+        &[""]
+    };
     for dir in std::env::split_paths(&path) {
         for ext in exts {
             let candidate = dir.join(format!("{name}{ext}"));
@@ -53,7 +57,8 @@ pub fn resolve_cli(name: &str) -> Option<(String, Vec<String>)> {
 }
 
 fn command_for(name: &str) -> Result<Command, String> {
-    let (program, prefix) = resolve_cli(name).ok_or_else(|| format!("Command failed: {name} (not found on PATH)"))?;
+    let (program, prefix) =
+        resolve_cli(name).ok_or_else(|| format!("Command failed: {name} (not found on PATH)"))?;
     let mut command = Command::new(program);
     command.args(prefix);
     #[cfg(windows)]
@@ -63,14 +68,23 @@ fn command_for(name: &str) -> Result<Command, String> {
 
 async fn run_text(name: &str, args: &[&str]) -> Result<String, String> {
     let mut command = command_for(name)?;
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(5), command.output())
         .await
         .map_err(|_| format!("Command timed out: {name} {}", args.join(" ")))?
         .map_err(|e| e.to_string())?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(format!("Command failed: {name} {}\n{stderr}", args.join(" ")).trim().to_string());
+        return Err(
+            format!("Command failed: {name} {}\n{stderr}", args.join(" "))
+                .trim()
+                .to_string(),
+        );
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -103,17 +117,31 @@ pub async fn tool_status(force: bool) -> Value {
                 "auth": auth,
             }));
         }
-        Err(err) => tools.push(json!({ "name": "claude", "version": "", "ready": false, "error": err })),
+        Err(err) => {
+            tools.push(json!({ "name": "claude", "version": "", "ready": false, "error": err }))
+        }
     }
     match run_text("codex", &["--version"]).await {
-        Ok(version) => tools.push(json!({ "name": "codex", "version": version, "ready": true, "error": null })),
-        Err(err) => tools.push(json!({ "name": "codex", "version": "", "ready": false, "error": err })),
+        Ok(version) => {
+            tools.push(json!({ "name": "codex", "version": version, "ready": true, "error": null }))
+        }
+        Err(err) => {
+            tools.push(json!({ "name": "codex", "version": "", "ready": false, "error": err }))
+        }
     }
     match run_text("copilot", &["--version"]).await {
-        Ok(_) => tools.push(json!({ "name": "copilot", "version": "installed", "ready": true, "error": null })),
-        Err(err) => tools.push(json!({ "name": "copilot", "version": "", "ready": false, "error": err })),
+        Ok(_) => tools.push(
+            json!({ "name": "copilot", "version": "installed", "ready": true, "error": null }),
+        ),
+        Err(err) => {
+            tools.push(json!({ "name": "copilot", "version": "", "ready": false, "error": err }))
+        }
     }
-    let available: Vec<Value> = tools.iter().filter(|t| t["ready"] == true).map(|t| t["name"].clone()).collect();
+    let available: Vec<Value> = tools
+        .iter()
+        .filter(|t| t["ready"] == true)
+        .map(|t| t["name"].clone())
+        .collect();
     let status = json!({
         "available": available,
         "default": available.first().cloned().unwrap_or(json!("claude")),
@@ -126,51 +154,101 @@ pub async fn tool_status(force: bool) -> Value {
 /// Only loopback `http://` origins are accepted: the endpoint receives the
 /// whole session log, so it must not point off the machine.
 pub fn normalize_ollama_base_url(value: &str, fallback: &str) -> String {
-    let text = if value.trim().is_empty() { fallback.trim() } else { value.trim() };
+    let text = if value.trim().is_empty() {
+        fallback.trim()
+    } else {
+        value.trim()
+    };
     static RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(?i)^http://(localhost|127(?:\.\d{1,3}){3}|\[::1\])(:\d{1,5})?/?$").unwrap()
     });
     match RE.captures(text) {
-        Some(caps) => format!("http://{}{}", caps[1].to_lowercase(), caps.get(2).map_or("", |m| m.as_str())),
+        Some(caps) => format!(
+            "http://{}{}",
+            caps[1].to_lowercase(),
+            caps.get(2).map_or("", |m| m.as_str())
+        ),
         None => fallback.to_string(),
     }
 }
 
 fn ollama_base_url(settings: &Value) -> Result<String, ApiError> {
-    let url = normalize_ollama_base_url(settings.get("localModelBaseUrl").and_then(Value::as_str).unwrap_or(""), "");
+    let url = normalize_ollama_base_url(
+        settings
+            .get("localModelBaseUrl")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        "",
+    );
     if url.is_empty() {
-        return Err(crate::error::legacy(ErrorCode::BadRequest, "OLLAMA_ENDPOINT_INVALID", "Ollama endpoint must be a loopback HTTP URL."));
+        return Err(crate::error::legacy(
+            ErrorCode::BadRequest,
+            "OLLAMA_ENDPOINT_INVALID",
+            "Ollama endpoint must be a loopback HTTP URL.",
+        ));
     }
     Ok(url)
 }
 
 pub fn sanitize_model_name(value: &str) -> String {
-    static RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$").unwrap());
+    static RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$").unwrap());
     let name = value.trim();
-    if RE.is_match(name) { name.to_string() } else { String::new() }
+    if RE.is_match(name) {
+        name.to_string()
+    } else {
+        String::new()
+    }
 }
 
 fn validate_model_name(value: &str) -> Result<String, ApiError> {
     let name = sanitize_model_name(value);
     if name.is_empty() {
-        return Err(crate::error::legacy(ErrorCode::BadRequest, "INVALID_MODEL_NAME", "Provide a valid Ollama model name, such as qwen2.5:7b."));
+        return Err(crate::error::legacy(
+            ErrorCode::BadRequest,
+            "INVALID_MODEL_NAME",
+            "Provide a valid Ollama model name, such as qwen2.5:7b.",
+        ));
     }
     Ok(name)
 }
 
 fn http() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().build().unwrap_or_default()
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_default()
 }
 
 pub async fn ollama_status(settings: &Value) -> Value {
-    let endpoint = normalize_ollama_base_url(settings.get("localModelBaseUrl").and_then(Value::as_str).unwrap_or(""), DEFAULT_OLLAMA_BASE_URL);
+    let endpoint = normalize_ollama_base_url(
+        settings
+            .get("localModelBaseUrl")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        DEFAULT_OLLAMA_BASE_URL,
+    );
     let client = http();
-    let tags = client.get(format!("{endpoint}/api/tags")).timeout(Duration::from_millis(1200)).send().await;
+    let tags = client
+        .get(format!("{endpoint}/api/tags"))
+        .timeout(Duration::from_millis(1200))
+        .send()
+        .await;
     match tags {
         Ok(response) if response.status().is_success() => {
             let payload: Value = response.json().await.unwrap_or(json!({}));
-            let version = match client.get(format!("{endpoint}/api/version")).timeout(Duration::from_millis(800)).send().await {
-                Ok(r) if r.status().is_success() => r.json::<Value>().await.ok().and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string)).unwrap_or_default(),
+            let version = match client
+                .get(format!("{endpoint}/api/version"))
+                .timeout(Duration::from_millis(800))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_default(),
                 _ => String::new(),
             };
             let models: Vec<Value> = payload
@@ -188,8 +266,12 @@ pub async fn ollama_status(settings: &Value) -> Value {
                 .collect();
             json!({ "endpoint": endpoint, "connected": true, "models": models, "version": version, "availabilityError": null })
         }
-        Ok(response) => json!({ "endpoint": endpoint, "connected": false, "models": [], "version": "", "availabilityError": format!("Ollama returned {}.", response.status().as_u16()) }),
-        Err(err) => json!({ "endpoint": endpoint, "connected": false, "models": [], "version": "", "availabilityError": format!("Cannot reach Ollama at {endpoint}: {err}") }),
+        Ok(response) => {
+            json!({ "endpoint": endpoint, "connected": false, "models": [], "version": "", "availabilityError": format!("Ollama returned {}.", response.status().as_u16()) })
+        }
+        Err(err) => {
+            json!({ "endpoint": endpoint, "connected": false, "models": [], "version": "", "availabilityError": format!("Cannot reach Ollama at {endpoint}: {err}") })
+        }
     }
 }
 
@@ -209,9 +291,14 @@ pub async fn status(State(state): State<ApiState>, Query(query): Query<ForceQuer
     let cli = tool_status(query.force.as_deref() == Some("1")).await;
     let settings = settings(&state);
     let local = ollama_status(&settings).await;
-    let model_name = settings.get("localModelName").and_then(Value::as_str).unwrap_or("");
+    let model_name = settings
+        .get("localModelName")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let ready = local["connected"] == true
-        && local["models"].as_array().is_some_and(|m| m.iter().any(|x| x["name"] == model_name));
+        && local["models"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|x| x["name"] == model_name));
     let local_error = if ready {
         Value::Null
     } else if !local["availabilityError"].is_null() {
@@ -223,12 +310,20 @@ pub async fn status(State(state): State<ApiState>, Query(query): Query<ForceQuer
     };
     let mut tools = cli["tools"].as_array().cloned().unwrap_or_default();
     tools.push(json!({ "name": "ollama", "version": local["version"], "ready": ready, "error": local_error }));
-    let available: Vec<Value> = tools.iter().filter(|t| t["ready"] == true).map(|t| t["name"].clone()).collect();
+    let available: Vec<Value> = tools
+        .iter()
+        .filter(|t| t["ready"] == true)
+        .map(|t| t["name"].clone())
+        .collect();
     let use_default = settings.get("useOllamaByDefault") == Some(&json!(true));
     let mut out = cli.clone();
     out["tools"] = json!(tools);
     out["available"] = json!(available);
-    out["default"] = if use_default && ready { json!("ollama") } else { cli["default"].clone() };
+    out["default"] = if use_default && ready {
+        json!("ollama")
+    } else {
+        cli["default"].clone()
+    };
     ok(out)
 }
 
@@ -245,11 +340,23 @@ pub async fn local_delete(State(state): State<ApiState>, JsonBody(body): JsonBod
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| crate::error::legacy(ErrorCode::AppError, "OLLAMA_DELETE_FAILED", e.to_string()))?;
+        .map_err(|e| {
+            crate::error::legacy(ErrorCode::AppError, "OLLAMA_DELETE_FAILED", e.to_string())
+        })?;
     if !response.status().is_success() {
         let status = response.status().as_u16();
-        let text: String = response.text().await.unwrap_or_default().chars().take(1000).collect();
-        return Err(crate::error::legacy(ErrorCode::AppError, "OLLAMA_DELETE_FAILED", format!("Ollama returned {status}: {text}")));
+        let text: String = response
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(1000)
+            .collect();
+        return Err(crate::error::legacy(
+            ErrorCode::AppError,
+            "OLLAMA_DELETE_FAILED",
+            format!("Ollama returned {status}: {text}"),
+        ));
     }
     Ok(ok(json!({ "ok": true, "name": name })))
 }
@@ -268,7 +375,13 @@ pub async fn local_pull(State(state): State<ApiState>, JsonBody(body): JsonBody)
                 .map_err(|e| e.to_string())?;
             if !response.status().is_success() {
                 let status = response.status().as_u16();
-                let text: String = response.text().await.unwrap_or_default().chars().take(2000).collect();
+                let text: String = response
+                    .text()
+                    .await
+                    .unwrap_or_default()
+                    .chars()
+                    .take(2000)
+                    .collect();
                 return Err(format!("Ollama returned {status}: {text}"));
             }
             let mut stream = response.bytes_stream();
@@ -283,7 +396,8 @@ pub async fn local_pull(State(state): State<ApiState>, JsonBody(body): JsonBody)
                     if line.trim().is_empty() {
                         continue;
                     }
-                    let progress: Value = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
+                    let progress: Value =
+                        serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
                     if let Some(err) = progress.get("error") {
                         return Err(probex_runtime::agent::value_string(err));
                     }
@@ -291,7 +405,8 @@ pub async fn local_pull(State(state): State<ApiState>, JsonBody(body): JsonBody)
                 }
             }
             if !buffer.trim().is_empty() {
-                let progress: Value = serde_json::from_str(buffer.trim()).map_err(|e| e.to_string())?;
+                let progress: Value =
+                    serde_json::from_str(buffer.trim()).map_err(|e| e.to_string())?;
                 if let Some(err) = progress.get("error") {
                     return Err(probex_runtime::agent::value_string(err));
                 }
@@ -308,7 +423,8 @@ pub async fn local_pull(State(state): State<ApiState>, JsonBody(body): JsonBody)
                 if message != "aborted" {
                     emit.emit("error", json!({ "message": message })).await;
                 }
-                emit.emit("done", json!({ "ok": false, "name": name })).await;
+                emit.emit("done", json!({ "ok": false, "name": name }))
+                    .await;
             }
         }
     });
@@ -353,7 +469,10 @@ pub fn normalize_ai_response(parsed: &Value) -> Value {
 
 pub fn parse_ai_response(raw: &str) -> Value {
     if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
-        if let (Some(result), None) = (parsed.get("result").and_then(Value::as_str), parsed.get("answer")) {
+        if let (Some(result), None) = (
+            parsed.get("result").and_then(Value::as_str),
+            parsed.get("answer"),
+        ) {
             return parse_ai_response(result);
         }
         if parsed.is_object() {
@@ -448,9 +567,16 @@ pub fn build_ai_prompt(opts: &PromptInput) -> String {
         lines.push(String::new());
     }
     if !opts.session_log_text.is_empty() {
-        let all: Vec<&str> = opts.session_log_text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+        let all: Vec<&str> = opts
+            .session_log_text
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .collect();
         let tail = &all[all.len().saturating_sub(opts.log_lines.max(1))..];
-        lines.push(format!("### Recent Terminal Output (last {} lines)", tail.len()));
+        lines.push(format!(
+            "### Recent Terminal Output (last {} lines)",
+            tail.len()
+        ));
         lines.push("```text".into());
         let joined = tail.join("\n");
         let units: Vec<u16> = joined.encode_utf16().collect();
@@ -463,8 +589,17 @@ pub fn build_ai_prompt(opts: &PromptInput) -> String {
         lines.push("### Conversation History".into());
         let start = opts.previous_history.len().saturating_sub(10);
         for (i, h) in opts.previous_history[start..].iter().enumerate() {
-            lines.push(format!("**Q{}:** {}", i + 1, probex_runtime::agent::value_string(h.get("question").unwrap_or(&Value::Null))));
-            let answer = String::from_utf16_lossy(&s(h, "answer").encode_utf16().take(200).collect::<Vec<u16>>());
+            lines.push(format!(
+                "**Q{}:** {}",
+                i + 1,
+                probex_runtime::agent::value_string(h.get("question").unwrap_or(&Value::Null))
+            ));
+            let answer = String::from_utf16_lossy(
+                &s(h, "answer")
+                    .encode_utf16()
+                    .take(200)
+                    .collect::<Vec<u16>>(),
+            );
             lines.push(format!("**A{}:** {answer}", i + 1));
             lines.push(String::new());
         }
@@ -499,20 +634,34 @@ pub fn build_ai_prompt(opts: &PromptInput) -> String {
 }
 
 /// Run an AI CLI with the prompt, streaming stdout chunks to `on_chunk`.
-async fn invoke_cli(tool: &str, prompt: String, cwd: &std::path::Path, emit: &crate::sse::Emitter) -> Value {
-    let label = if tool == "claude" { "Claude Code".to_string() } else { tool.to_string() };
+async fn invoke_cli(
+    tool: &str,
+    prompt: String,
+    cwd: &std::path::Path,
+    emit: &crate::sse::Emitter,
+) -> Value {
+    let label = if tool == "claude" {
+        "Claude Code".to_string()
+    } else {
+        tool.to_string()
+    };
     let mut command = match command_for(tool) {
         Ok(c) => c,
         Err(err) => {
             return json!({ "answer": if tool == "claude" { format!("Claude Code error: {err}") } else { format!("{tool} failed to start: {err}") }, "commands": [], "codeRefs": [], "notes": "" })
         }
     };
-    let prompt_file = cwd.join(format!("ai_prompt_{}.md", chrono::Utc::now().timestamp_millis()));
+    let prompt_file = cwd.join(format!(
+        "ai_prompt_{}.md",
+        chrono::Utc::now().timestamp_millis()
+    ));
     if tool == "claude" {
         command.args(["-p", "--input-format", "text", "--output-format", "json"]);
     } else {
         let _ = std::fs::write(&prompt_file, &prompt);
-        command.args(["-p", "Analyze the context and respond.", "--input-file"]).arg(&prompt_file);
+        command
+            .args(["-p", "Analyze the context and respond.", "--input-file"])
+            .arg(&prompt_file);
     }
     command
         .current_dir(cwd)
@@ -529,7 +678,11 @@ async fn invoke_cli(tool: &str, prompt: String, cwd: &std::path::Path, emit: &cr
         }
     };
     let mut stdin = child.stdin.take().unwrap();
-    let feed = if tool == "claude" { prompt.clone() } else { String::new() };
+    let feed = if tool == "claude" {
+        prompt.clone()
+    } else {
+        String::new()
+    };
     tokio::spawn(async move {
         let _ = stdin.write_all(feed.as_bytes()).await;
         let _ = stdin.shutdown().await;
@@ -549,7 +702,11 @@ async fn invoke_cli(tool: &str, prompt: String, cwd: &std::path::Path, emit: &cr
             Ok(Ok(0)) | Ok(Err(_)) => break,
             Ok(Ok(n)) => {
                 out.extend_from_slice(&buf[..n]);
-                emit.emit("answer_chunk", json!({ "text": String::from_utf8_lossy(&buf[..n]) })).await;
+                emit.emit(
+                    "answer_chunk",
+                    json!({ "text": String::from_utf8_lossy(&buf[..n]) }),
+                )
+                .await;
             }
             Err(_) => {
                 let _ = child.kill().await;
@@ -561,7 +718,13 @@ async fn invoke_cli(tool: &str, prompt: String, cwd: &std::path::Path, emit: &cr
     let stderr = err_task.await.unwrap_or_default();
     let _ = std::fs::remove_file(&prompt_file);
     let stdout = String::from_utf8_lossy(&out).into_owned();
-    let login = login_required_message(&[stdout.clone(), stderr.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"));
+    let login = login_required_message(
+        &[stdout.clone(), stderr.clone()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
     if !login.is_empty() {
         invalidate_tool_cache();
         return login_response(&label, &login);
@@ -593,11 +756,20 @@ async fn invoke_ollama(prompt: &str, settings: &Value, model: &str) -> Result<Va
         .map_err(|e| e.to_string())?;
     if !response.status().is_success() {
         let status = response.status().as_u16();
-        let text: String = response.text().await.unwrap_or_default().chars().take(2000).collect();
+        let text: String = response
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(2000)
+            .collect();
         return Err(format!("Ollama returned {status}: {text}"));
     }
     let payload: Value = response.json().await.map_err(|e| e.to_string())?;
-    let content = payload.pointer("/message/content").and_then(Value::as_str).unwrap_or("");
+    let content = payload
+        .pointer("/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if content.is_empty() {
         return Err("Ollama returned an empty response.".into());
     }
@@ -612,17 +784,32 @@ pub async fn ask(State(state): State<ApiState>, JsonBody(body): JsonBody) -> Api
     let (emit, response) = crate::sse::channel();
     tokio::spawn(async move {
         let result: Result<(), String> = async {
-            emit.emit("status", json!({ "phase": "collecting", "message": "Collecting hardware info…" })).await;
+            emit.emit(
+                "status",
+                json!({ "phase": "collecting", "message": "Collecting hardware info…" }),
+            )
+            .await;
             let hwinfo = if body.get("includeHwinfo") != Some(&json!(false)) {
-                crate::routes::devices::hwinfo_markdown().await.unwrap_or_default()
+                crate::routes::devices::hwinfo_markdown()
+                    .await
+                    .unwrap_or_default()
             } else {
                 String::new()
             };
-            emit.emit("status", json!({ "phase": "assembling", "message": "Assembling context…" })).await;
+            emit.emit(
+                "status",
+                json!({ "phase": "assembling", "message": "Assembling context…" }),
+            )
+            .await;
             let session = state.service.session(&s(&body, "sessionId"));
-            let meta = session.as_ref().map(|s| s.public()).unwrap_or_else(|| json!({}));
+            let meta = session
+                .as_ref()
+                .map(|s| s.public())
+                .unwrap_or_else(|| json!({}));
             let log_text = match (&session, body.get("includeLog") != Some(&json!(false))) {
-                (Some(session), true) => String::from_utf8_lossy(&session.log_snapshot().1).into_owned(),
+                (Some(session), true) => {
+                    String::from_utf8_lossy(&session.log_snapshot().1).into_owned()
+                }
                 _ => String::new(),
             };
             let empty = Vec::new();
@@ -631,24 +818,58 @@ pub async fn ask(State(state): State<ApiState>, JsonBody(body): JsonBody) -> Api
                 hwinfo_markdown: &hwinfo,
                 session_meta: &meta,
                 session_log_text: &log_text,
-                log_lines: body.get("logLines").and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(200) as usize,
-                workspace_paths: body.get("workspacePaths").and_then(Value::as_array).unwrap_or(&empty),
-                extra_context: body.get("extraContext").and_then(Value::as_str).unwrap_or(""),
-                previous_history: body.get("previousHistory").and_then(Value::as_array).unwrap_or(&empty),
+                log_lines: body
+                    .get("logLines")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0)
+                    .unwrap_or(200) as usize,
+                workspace_paths: body
+                    .get("workspacePaths")
+                    .and_then(Value::as_array)
+                    .unwrap_or(&empty),
+                extra_context: body
+                    .get("extraContext")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                previous_history: body
+                    .get("previousHistory")
+                    .and_then(Value::as_array)
+                    .unwrap_or(&empty),
             });
-            let tool = { let t = s(&body, "tool"); if t.is_empty() { "claude".to_string() } else { t } };
+            let tool = {
+                let t = s(&body, "tool");
+                if t.is_empty() {
+                    "claude".to_string()
+                } else {
+                    t
+                }
+            };
             if tool == "ollama" {
                 let settings = settings(&state);
-                let model = settings.get("localModelName").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let model = settings
+                    .get("localModelName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 if model.is_empty() {
                     return Err("Select a downloaded local model in Settings first.".into());
                 }
-                emit.emit("status", json!({ "phase": "asking", "message": format!("Asking local model {model}…") })).await;
+                emit.emit(
+                    "status",
+                    json!({ "phase": "asking", "message": format!("Asking local model {model}…") }),
+                )
+                .await;
                 let result = invoke_ollama(&prompt, &settings, &model).await?;
                 emit.emit("result", result).await;
             } else if ["claude", "codex", "copilot"].contains(&tool.as_str()) {
-                let message = if tool == "claude" { "Asking Claude Code…".to_string() } else { format!("Asking {tool}…") };
-                emit.emit("status", json!({ "phase": "asking", "message": message })).await;
+                let message = if tool == "claude" {
+                    "Asking Claude Code…".to_string()
+                } else {
+                    format!("Asking {tool}…")
+                };
+                emit.emit("status", json!({ "phase": "asking", "message": message }))
+                    .await;
                 let result = invoke_cli(&tool, prompt, &state.ctx.user_data_dir, &emit).await;
                 emit.emit("result", result).await;
             } else {
@@ -672,8 +893,14 @@ mod tests {
 
     #[test]
     fn ollama_url_is_loopback_only() {
-        assert_eq!(normalize_ollama_base_url("http://127.0.0.1:11434/", ""), "http://127.0.0.1:11434");
-        assert_eq!(normalize_ollama_base_url("http://localhost:11434", ""), "http://localhost:11434");
+        assert_eq!(
+            normalize_ollama_base_url("http://127.0.0.1:11434/", ""),
+            "http://127.0.0.1:11434"
+        );
+        assert_eq!(
+            normalize_ollama_base_url("http://localhost:11434", ""),
+            "http://localhost:11434"
+        );
         assert_eq!(normalize_ollama_base_url("http://10.0.0.1:11434", ""), "");
         assert_eq!(normalize_ollama_base_url("https://127.0.0.1", "x"), "x");
         assert_eq!(normalize_ollama_base_url("http://127.0.0.1/api", "x"), "x");

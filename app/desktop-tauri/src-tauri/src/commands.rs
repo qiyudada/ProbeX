@@ -1,0 +1,294 @@
+//! Desktop-only capabilities the page cannot do itself: native dialogs,
+//! clipboard file lists, native drag-out, window control. Each is a narrow,
+//! named command — there is no generic file or shell access from the page.
+
+use std::sync::Arc;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
+
+use crate::Core;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DialogFilter {
+    pub name: Option<String>,
+    pub extensions: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DialogOptions {
+    pub title: Option<String>,
+    pub default_path: Option<String>,
+    pub properties: Option<Vec<String>>,
+    pub filters: Option<Vec<DialogFilter>>,
+}
+
+fn apply_common<R: tauri::Runtime>(
+    mut builder: tauri_plugin_dialog::FileDialogBuilder<R>,
+    options: &DialogOptions,
+    default_title: &str,
+) -> tauri_plugin_dialog::FileDialogBuilder<R> {
+    builder = builder.set_title(
+        options
+            .title
+            .clone()
+            .unwrap_or_else(|| default_title.to_string()),
+    );
+    if let Some(default) = options.default_path.as_deref().filter(|p| !p.is_empty()) {
+        let path = std::path::Path::new(default);
+        if path.is_dir() {
+            builder = builder.set_directory(path);
+        } else {
+            if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+                builder = builder.set_directory(parent);
+            }
+            if let Some(name) = path.file_name() {
+                builder = builder.set_file_name(name.to_string_lossy());
+            }
+        }
+    }
+    for filter in options.filters.iter().flatten() {
+        let exts: Vec<String> = filter.extensions.clone().unwrap_or_default();
+        if exts.iter().any(|e| e == "*") {
+            continue;
+        }
+        let refs: Vec<&str> = exts.iter().map(String::as_str).collect();
+        builder = builder.add_filter(filter.name.clone().unwrap_or_default(), &refs);
+    }
+    builder
+}
+
+/// Electron's `showOpenDialog` result shape: `{ canceled, filePaths }`.
+#[tauri::command]
+pub async fn desktop_show_open_dialog(window: WebviewWindow, options: DialogOptions) -> Value {
+    let properties = options
+        .properties
+        .clone()
+        .unwrap_or_else(|| vec!["openFile".into()]);
+    let directory = properties.iter().any(|p| p == "openDirectory");
+    let multiple = properties.iter().any(|p| p == "multiSelections");
+    let builder = apply_common(
+        window.dialog().file().set_parent(&window),
+        &options,
+        "Open File",
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    match (directory, multiple) {
+        (true, true) => builder.pick_folders(move |r| {
+            let _ = tx.send(r.unwrap_or_default());
+        }),
+        (true, false) => builder.pick_folder(move |r| {
+            let _ = tx.send(r.into_iter().collect());
+        }),
+        (false, true) => builder.pick_files(move |r| {
+            let _ = tx.send(r.unwrap_or_default());
+        }),
+        (false, false) => builder.pick_file(move |r| {
+            let _ = tx.send(r.into_iter().collect());
+        }),
+    }
+    let picked = rx.await.unwrap_or_default();
+    let paths: Vec<String> = picked
+        .into_iter()
+        .filter_map(|p| p.into_path().ok())
+        .map(|p| p.display().to_string())
+        .collect();
+    json!({ "canceled": paths.is_empty(), "filePaths": paths })
+}
+
+/// Electron's `showSaveDialog` result shape: `{ canceled, filePath }`.
+#[tauri::command]
+pub async fn desktop_show_save_dialog(window: WebviewWindow, mut options: DialogOptions) -> Value {
+    if options.default_path.as_deref().unwrap_or("").is_empty() {
+        options.default_path = Some("export.log".into());
+    }
+    let builder = apply_common(
+        window.dialog().file().set_parent(&window),
+        &options,
+        "Save File",
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder.save_file(move |r| {
+        let _ = tx.send(r);
+    });
+    match rx.await.ok().flatten().and_then(|p| p.into_path().ok()) {
+        Some(path) => json!({ "canceled": false, "filePath": path.display().to_string() }),
+        None => json!({ "canceled": true, "filePath": "" }),
+    }
+}
+
+fn uri_to_path(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let decoded = percent_encoding::percent_decode_str(rest)
+            .decode_utf8_lossy()
+            .into_owned();
+        // file:///C:/x on Windows.
+        if cfg!(windows) {
+            return Some(decoded.trim_start_matches('/').replace('/', "\\"));
+        }
+        return Some(decoded);
+    }
+    Some(trimmed.to_string())
+}
+
+/// Files copied in the OS file manager, as paths. Copied *text* yields none.
+#[tauri::command]
+pub fn desktop_read_clipboard_files() -> Vec<String> {
+    use clipboard_rs::Clipboard;
+    let Ok(ctx) = clipboard_rs::ClipboardContext::new() else {
+        return Vec::new();
+    };
+    ctx.get_files()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| uri_to_path(v))
+        .collect()
+}
+
+#[tauri::command]
+pub fn desktop_read_clipboard_text() -> String {
+    use clipboard_rs::Clipboard;
+    clipboard_rs::ClipboardContext::new()
+        .and_then(|ctx| ctx.get_text())
+        .unwrap_or_default()
+}
+
+/// Existence/kind of local paths, for overwrite prompts and dropped folders.
+#[tauri::command]
+pub fn desktop_stat_paths(paths: Vec<String>) -> Vec<Value> {
+    paths
+        .into_iter()
+        .map(|path| match std::fs::metadata(&path) {
+            Ok(meta) => json!({ "path": path, "exists": true, "isDir": meta.is_dir() }),
+            Err(_) => json!({ "path": path, "exists": false, "isDir": false }),
+        })
+        .collect()
+}
+
+/// Hand staged local copies to the window manager as a native drag.
+#[tauri::command]
+pub async fn desktop_start_drag(
+    app: AppHandle,
+    window: WebviewWindow,
+    files: Vec<String>,
+) -> Value {
+    let files: Vec<std::path::PathBuf> = files
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.exists())
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+    if files.is_empty() {
+        return json!({ "ok": false, "error": "No staged file to drag." });
+    }
+    let icon = include_bytes!("../icons/64x64.png").to_vec();
+    let listed: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let win = window.clone();
+    let _ = app.run_on_main_thread(move || {
+        let item = drag::DragItem::Files(files);
+        let image = drag::Image::Raw(icon);
+        #[cfg(target_os = "linux")]
+        let result = match win.gtk_window() {
+            Ok(gtk) => drag::start_drag(&gtk, item, image, |_, _| {}, drag::Options::default()),
+            Err(err) => {
+                let _ = tx.send(Err(err.to_string()));
+                return;
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let result = drag::start_drag(&win, item, image, |_, _| {}, drag::Options::default());
+        let _ = tx.send(result.map_err(|e| e.to_string()));
+    });
+    match rx.await {
+        Ok(Ok(())) => json!({ "ok": true, "files": listed }),
+        Ok(Err(err)) => json!({ "ok": false, "error": err }),
+        Err(_) => json!({ "ok": false, "error": "Drag could not start." }),
+    }
+}
+
+/// Stage the bytes of a file dropped onto the page (the webview does not
+/// reveal its OS path) and return the local copy's path.
+#[tauri::command]
+pub fn desktop_stage_file(
+    core: State<'_, Arc<Core>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("expected raw file bytes".into());
+    };
+    let name = request
+        .headers()
+        .get("x-probex-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            percent_encoding::percent_decode_str(v)
+                .decode_utf8_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| "dropped-file".into());
+    let safe: String = std::path::Path::new(&name)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dropped-file".into());
+    let dir = core.staging_dir.join(format!("{}", chrono_like_stamp()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(safe);
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
+fn chrono_like_stamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+pub fn desktop_window(window: WebviewWindow, op: String) -> Result<Value, String> {
+    let e = |err: tauri::Error| err.to_string();
+    match op.as_str() {
+        "minimize" => window.minimize().map_err(e)?,
+        "toggleMaximize" => {
+            // The new state is reported asynchronously through `window:state`.
+            if window.is_maximized().map_err(e)? {
+                window.unmaximize().map_err(e)?
+            } else {
+                window.maximize().map_err(e)?
+            }
+        }
+        "close" => window.close().map_err(e)?,
+        "isMaximized" => return Ok(json!(window.is_maximized().unwrap_or(false))),
+        "toggleFullScreen" => {
+            let full = window.is_fullscreen().unwrap_or(false);
+            window.set_fullscreen(!full).map_err(e)?
+        }
+        "toggleDevTools" => {
+            if window.is_devtools_open() {
+                window.close_devtools();
+            } else {
+                window.open_devtools();
+            }
+        }
+        "startDragging" => window.start_dragging().map_err(e)?,
+        other => return Err(format!("unknown window op: {other}")),
+    }
+    Ok(Value::Null)
+}
+
+#[tauri::command]
+pub fn desktop_quit(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.close();
+    }
+    app.exit(0);
+}

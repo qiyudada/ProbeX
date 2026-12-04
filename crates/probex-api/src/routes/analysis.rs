@@ -13,7 +13,9 @@ use crate::body::{ok, JsonBody};
 use crate::error::{ApiError, ApiResult};
 use crate::ApiState;
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, ProbeXError> + Send + 'static) -> Result<T, ApiError> {
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, ProbeXError> + Send + 'static,
+) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| ApiError(ProbeXError::app(e.to_string())))?
@@ -23,7 +25,10 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, ProbeXError> 
 pub async fn build_prompt(State(state): State<ApiState>, JsonBody(body): JsonBody) -> ApiResult {
     let out = state.ctx.user_data_dir.clone();
     let workspace = vec![state.ctx.project_dir.clone()];
-    Ok(ok(blocking(move || probex_analysis::api::build_prompt(&body, &out, &workspace)).await?))
+    Ok(ok(blocking(move || {
+        probex_analysis::api::build_prompt(&body, &out, &workspace)
+    })
+    .await?))
 }
 
 pub async fn scan_log(State(state): State<ApiState>, JsonBody(body): JsonBody) -> Response {
@@ -46,7 +51,10 @@ pub async fn observe_run(State(state): State<ApiState>, JsonBody(body): JsonBody
         .output_dir
         .join("reports")
         .join(format!("observe-{}", chrono::Utc::now().timestamp_millis()));
-    Ok(ok(blocking(move || probex_analysis::api::observe_run(&body, &dir, Some(&ProcessVerifyRunner))).await?))
+    Ok(ok(blocking(move || {
+        probex_analysis::api::observe_run(&body, &dir, Some(&ProcessVerifyRunner))
+    })
+    .await?))
 }
 
 pub async fn sms_encode(JsonBody(body): JsonBody) -> ApiResult {
@@ -62,19 +70,38 @@ pub async fn sms_decode(JsonBody(body): JsonBody) -> ApiResult {
 pub struct ProcessVerifyRunner;
 
 fn interpreter_for(script: &std::path::Path) -> Option<Vec<String>> {
-    let ext = script.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let on_path = |name: &str| crate::routes::ai::resolve_cli(name).map(|(p, mut prefix)| {
-        prefix.insert(0, p);
-        prefix
-    });
+    let ext = script
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let on_path = |name: &str| {
+        crate::routes::ai::resolve_cli(name).map(|(p, mut prefix)| {
+            prefix.insert(0, p);
+            prefix
+        })
+    };
     match ext.as_str() {
-        "py" => on_path("python3").or_else(|| on_path("python")).or_else(|| on_path("py")),
+        "py" => on_path("python3")
+            .or_else(|| on_path("python"))
+            .or_else(|| on_path("py")),
         "sh" => on_path("sh").or_else(|| on_path("bash")),
-        "ps1" => on_path("pwsh").or_else(|| on_path("powershell")).map(|mut v| {
-            v.extend(["-NoProfile".into(), "-ExecutionPolicy".into(), "Bypass".into(), "-File".into()]);
-            v
-        }),
-        "bat" | "cmd" => Some(vec![std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into()), "/d".into(), "/c".into()]),
+        "ps1" => on_path("pwsh")
+            .or_else(|| on_path("powershell"))
+            .map(|mut v| {
+                v.extend([
+                    "-NoProfile".into(),
+                    "-ExecutionPolicy".into(),
+                    "Bypass".into(),
+                    "-File".into(),
+                ]);
+                v
+            }),
+        "bat" | "cmd" => Some(vec![
+            std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into()),
+            "/d".into(),
+            "/c".into(),
+        ]),
         _ => Some(Vec::new()),
     }
 }
@@ -82,7 +109,11 @@ fn interpreter_for(script: &std::path::Path) -> Option<Vec<String>> {
 impl VerifyRunner for ProcessVerifyRunner {
     fn run(&self, request: &VerifyRequest) -> VerifyScriptResult {
         let script = request.script_path.display().to_string();
-        let mut result = VerifyScriptResult { script_path: script.clone(), exit_code: -1, ..Default::default() };
+        let mut result = VerifyScriptResult {
+            script_path: script.clone(),
+            exit_code: -1,
+            ..Default::default()
+        };
         if !request.script_path.exists() {
             result.not_found = true;
             return result;

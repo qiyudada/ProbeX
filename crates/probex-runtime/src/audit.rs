@@ -19,7 +19,14 @@ impl AuditSink {
     }
 
     /// `args` must already be redacted (see `probex_domain::redact_args`).
-    pub fn record(&self, actor: &Actor, action: &str, session_id: Option<&str>, args: Value, result: String) {
+    pub fn record(
+        &self,
+        actor: &Actor,
+        action: &str,
+        session_id: Option<&str>,
+        args: Value,
+        result: String,
+    ) {
         (self.writer)(AuditEvent {
             actor: actor.label(),
             action: action.to_string(),

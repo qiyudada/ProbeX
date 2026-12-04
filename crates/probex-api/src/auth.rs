@@ -22,7 +22,10 @@ pub fn presented_token(req: &Request) -> Option<String> {
 
 pub async fn gate(State(state): State<ApiState>, mut req: Request, next: Next) -> Response {
     if req.method() == Method::OPTIONS {
-        let mut response = Response::builder().status(StatusCode::NO_CONTENT).body(axum::body::Body::empty()).unwrap();
+        let mut response = Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(axum::body::Body::empty())
+            .unwrap();
         crate::body::add_cors(response.headers_mut());
         return response;
     }

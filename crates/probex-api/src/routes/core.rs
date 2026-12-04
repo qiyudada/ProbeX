@@ -9,14 +9,19 @@ use crate::body::{ok, s, JsonBody};
 use crate::error::{ApiError, ApiResult};
 use crate::ApiState;
 
-pub async fn health(State(state): State<ApiState>, Extension(caller): Extension<Caller>) -> Response {
+pub async fn health(
+    State(state): State<ApiState>,
+    Extension(caller): Extension<Caller>,
+) -> Response {
     let minimal = json!({ "ok": true, "appName": APP_NAME, "version": APP_VERSION });
     if !matches!(caller, Caller::Master) {
         // Anything describing this machine is withheld until the caller proves
         // it may ask; an attachment token only gets the minimal payload too.
         return ok(minimal);
     }
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     let port = state
         .service
         .endpoint()
@@ -91,10 +96,18 @@ pub fn sanitize_context_kind(value: &str) -> String {
 
 pub async fn import_context(State(state): State<ApiState>, JsonBody(body): JsonBody) -> Response {
     let kind_raw = s(&body, "kind");
-    let kind = sanitize_context_kind(if kind_raw.is_empty() { "unknown" } else { &kind_raw });
+    let kind = sanitize_context_kind(if kind_raw.is_empty() {
+        "unknown"
+    } else {
+        &kind_raw
+    });
     let source = {
         let v = s(&body, "source");
-        if v.is_empty() { "external".to_string() } else { v }
+        if v.is_empty() {
+            "external".to_string()
+        } else {
+            v
+        }
     };
     let mut record = json!({ "kind": kind, "receivedAt": ids::now_iso(), "source": source });
     if let Value::Object(fields) = &body {
@@ -127,7 +140,11 @@ pub async fn open_in_app(State(state): State<ApiState>, JsonBody(body): JsonBody
     let context_ids: Vec<Value> = body
         .get("contextIds")
         .and_then(Value::as_array)
-        .map(|a| a.iter().map(|v| json!(probex_runtime::agent::value_string(v))).collect())
+        .map(|a| {
+            a.iter()
+                .map(|v| json!(probex_runtime::agent::value_string(v)))
+                .collect()
+        })
         .unwrap_or_default();
     let payload = json!({
         "accepted": true,
@@ -146,24 +163,62 @@ pub async fn open_in_app(State(state): State<ApiState>, JsonBody(body): JsonBody
 pub async fn open_path(State(state): State<ApiState>, JsonBody(body): JsonBody) -> ApiResult {
     let kind = {
         let v = s(&body, "kind").trim().to_string();
-        if v.is_empty() { "data".to_string() } else { v }
+        if v.is_empty() {
+            "data".to_string()
+        } else {
+            v
+        }
     };
     let profile = probex_storage::profile::read_profile(&state.ctx.user_data_dir);
-    let report_dir = profile.pointer("/settings/trackReportDir").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let export_dir = profile.pointer("/exports/logDir").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let report_dir = profile
+        .pointer("/settings/trackReportDir")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let export_dir = profile
+        .pointer("/exports/logDir")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let data = state.ctx.user_data_dir.clone();
     let target = match kind.as_str() {
         "data" => data.clone(),
-        "exports" => if export_dir.is_empty() { data.join("exports") } else { export_dir.into() },
+        "exports" => {
+            if export_dir.is_empty() {
+                data.join("exports")
+            } else {
+                export_dir.into()
+            }
+        }
         "backups" => data.join("backups"),
-        "reports" => if report_dir.is_empty() { data.join("reports") } else { report_dir.into() },
+        "reports" => {
+            if report_dir.is_empty() {
+                data.join("reports")
+            } else {
+                report_dir.into()
+            }
+        }
         "project" => state.ctx.project_dir.clone(),
         "captures" => state.ctx.output_dir.join("captures"),
         "output" => state.ctx.output_dir.clone(),
-        other => return Err(ApiError(ProbeXError::bad_request(format!("Unknown directory kind: {other}")))),
+        other => {
+            return Err(ApiError(ProbeXError::bad_request(format!(
+                "Unknown directory kind: {other}"
+            ))))
+        }
     };
-    let resolved = if target.is_absolute() { target } else { state.ctx.project_dir.join(target) };
-    std::fs::create_dir_all(&resolved).map_err(|e| crate::error::legacy(ErrorCode::AppError, "OPEN_FAILED", e.to_string()))?;
-    (state.ctx.open_path)(&resolved).map_err(|e| crate::error::legacy(ErrorCode::AppError, "OPEN_FAILED", e))?;
-    Ok(ok(json!({ "ok": true, "kind": kind, "path": resolved.display().to_string() })))
+    let resolved = if target.is_absolute() {
+        target
+    } else {
+        state.ctx.project_dir.join(target)
+    };
+    std::fs::create_dir_all(&resolved)
+        .map_err(|e| crate::error::legacy(ErrorCode::AppError, "OPEN_FAILED", e.to_string()))?;
+    (state.ctx.open_path)(&resolved)
+        .map_err(|e| crate::error::legacy(ErrorCode::AppError, "OPEN_FAILED", e))?;
+    Ok(ok(
+        json!({ "ok": true, "kind": kind, "path": resolved.display().to_string() }),
+    ))
 }

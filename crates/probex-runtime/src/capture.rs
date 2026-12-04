@@ -35,7 +35,10 @@ impl RawFileBackend {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
         Ok(Self {
             file: std::io::BufWriter::with_capacity(256 * 1024, file),
         })
@@ -107,7 +110,9 @@ impl CaptureHandle {
                         }
                         None => {}
                     }
-                    if since_flush > 0 && (since_flush > 1 << 20 || last_flush.elapsed().as_secs() >= 1) {
+                    if since_flush > 0
+                        && (since_flush > 1 << 20 || last_flush.elapsed().as_secs() >= 1)
+                    {
                         if let Err(err) = backend.flush() {
                             if !failed {
                                 failed = true;

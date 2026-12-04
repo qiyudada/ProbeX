@@ -70,11 +70,12 @@ impl ErrorCode {
             Self::BadRequest | Self::BadConfig | Self::AttachUnsupportedSession => 400,
             Self::Unauthorized => 401,
             Self::Forbidden | Self::AttachScope | Self::PermissionDenied => 403,
-            Self::NotFound
-            | Self::SessionNotFound
-            | Self::AttachNotFound
-            | Self::PortNotFound => 404,
-            Self::SessionNotConnected | Self::SessionBusy | Self::AttachExists | Self::PortBusy => 409,
+            Self::NotFound | Self::SessionNotFound | Self::AttachNotFound | Self::PortNotFound => {
+                404
+            }
+            Self::SessionNotConnected | Self::SessionBusy | Self::AttachExists | Self::PortBusy => {
+                409
+            }
             Self::AttachConfigMissing => 410,
             Self::Timeout => 504,
             Self::Unsupported => 501,
@@ -195,7 +196,10 @@ mod tests {
         assert_eq!(payload["error"]["code"], "SESSION_NOT_FOUND");
         assert_eq!(payload["error"]["details"], serde_json::json!({}));
         let legacy = ProbeXError::legacy(ErrorCode::NotFound, "RECENT_SESSION_NOT_FOUND", "gone");
-        assert_eq!(legacy.to_payload()["error"]["code"], "RECENT_SESSION_NOT_FOUND");
+        assert_eq!(
+            legacy.to_payload()["error"]["code"],
+            "RECENT_SESSION_NOT_FOUND"
+        );
         assert_eq!(err.code.http_status(), 404);
     }
 }

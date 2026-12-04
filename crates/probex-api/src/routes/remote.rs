@@ -41,7 +41,10 @@ impl RemoteTransport for SshTransport {
                 handle.spawn(async move { ssh.close().await });
             }
             Err(_) => {
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
                     rt.block_on(ssh.close());
                 }
             }
@@ -68,7 +71,10 @@ impl RemoteTransport for TelnetTransport {
 
 fn ssh_of(session: &Session) -> Option<SshSession> {
     match session.transport()? {
-        Transport::Remote(remote) => remote.as_any().downcast_ref::<SshTransport>().map(|t| t.0.clone()),
+        Transport::Remote(remote) => remote
+            .as_any()
+            .downcast_ref::<SshTransport>()
+            .map(|t| t.0.clone()),
         Transport::Serial(_) => None,
     }
 }
@@ -130,7 +136,11 @@ pub async fn ssh_connect(State(state): State<ApiState>, JsonBody(body): JsonBody
     let port = options.port;
     let command = {
         let c = s(&body, "command");
-        if c.is_empty() { DEFAULT_SSH_COMMAND.to_string() } else { c }
+        if c.is_empty() {
+            DEFAULT_SSH_COMMAND.to_string()
+        } else {
+            c
+        }
     };
     let (ssh, events) = ssh::connect(options).await?;
     let session = state.service.new_session_prefixed(
@@ -151,7 +161,9 @@ pub async fn ssh_connect(State(state): State<ApiState>, JsonBody(body): JsonBody
     if ssh.is_connected() {
         session.update_info(|i| i.state = "connected".into());
     }
-    state.service.start_capture(&session, &json!({ "host": host, "sessionId": session.id }));
+    state
+        .service
+        .start_capture(&session, &json!({ "host": host, "sessionId": session.id }));
     session.set_transport(Transport::Remote(Arc::new(SshTransport(ssh.clone()))));
     state.service.register_session(session.clone());
     pump(&state, session.clone(), events);
@@ -163,11 +175,22 @@ pub async fn ssh_connect(State(state): State<ApiState>, JsonBody(body): JsonBody
         "command": command,
         "lastSessionId": session.id,
     }));
-    state.service.audit(&Actor::Ui, "session.open", Some(&session.id), json!({ "type": "ssh", "host": host, "port": port }), "ok");
+    state.service.audit(
+        &Actor::Ui,
+        "session.open",
+        Some(&session.id),
+        json!({ "type": "ssh", "host": host, "port": port }),
+        "ok",
+    );
     Ok(ok(session.public()))
 }
 
-fn session_of_kind(state: &ApiState, id: &str, kind: &str, wrong: &str) -> Result<Arc<Session>, ApiError> {
+fn session_of_kind(
+    state: &ApiState,
+    id: &str,
+    kind: &str,
+    wrong: &str,
+) -> Result<Arc<Session>, ApiError> {
     let session = state.service.session_or_err(id)?;
     if session.kind() != kind {
         return Err(ApiError(ProbeXError::bad_request(wrong)));
@@ -175,9 +198,15 @@ fn session_of_kind(state: &ApiState, id: &str, kind: &str, wrong: &str) -> Resul
     Ok(session)
 }
 
-pub async fn ssh_send_text(State(state): State<ApiState>, Path(id): Path<String>, JsonBody(body): JsonBody) -> ApiResult {
+pub async fn ssh_send_text(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody,
+) -> ApiResult {
     let session = session_of_kind(&state, &id, "ssh", "Session is not an SSH session")?;
-    session.write(&Actor::Ui, s(&body, "text").into_bytes()).await?;
+    session
+        .write(&Actor::Ui, s(&body, "text").into_bytes())
+        .await?;
     Ok(ok(json!({ "ok": true })))
 }
 
@@ -188,11 +217,22 @@ pub async fn ssh_disconnect(State(state): State<ApiState>, Path(id): Path<String
 }
 
 /// Terminal size for the remote PTY (`{ cols, rows }`).
-pub async fn resize(State(state): State<ApiState>, Path(id): Path<String>, JsonBody(body): JsonBody) -> ApiResult {
+pub async fn resize(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody,
+) -> ApiResult {
     let session = state.service.session_or_err(&id)?;
-    let dim = |k: &str| body.get(k).and_then(Value::as_u64).filter(|v| (1..=1000).contains(v)).map(|v| v as u16);
+    let dim = |k: &str| {
+        body.get(k)
+            .and_then(Value::as_u64)
+            .filter(|v| (1..=1000).contains(v))
+            .map(|v| v as u16)
+    };
     let (Some(cols), Some(rows)) = (dim("cols"), dim("rows")) else {
-        return Err(ApiError(ProbeXError::bad_request("cols and rows must be integers in [1, 1000]")));
+        return Err(ApiError(ProbeXError::bad_request(
+            "cols and rows must be integers in [1, 1000]",
+        )));
     };
     session.resize(cols, rows);
     Ok(ok(json!({ "ok": true, "cols": cols, "rows": rows })))
@@ -202,7 +242,11 @@ pub async fn ssh_cwd(State(state): State<ApiState>, JsonBody(body): JsonBody) ->
     let id = crate::body::required(&body, "sshSessionId")?;
     let session = state.service.session_or_err(&id)?;
     if session.kind() != "ssh" {
-        return Err(crate::error::legacy(ErrorCode::BadRequest, "NOT_SSH", "Session is not an SSH session"));
+        return Err(crate::error::legacy(
+            ErrorCode::BadRequest,
+            "NOT_SSH",
+            "Session is not an SSH session",
+        ));
     }
     let service = state.service.clone();
     let provider = move |sid: &str| service.session(sid).and_then(|s| ssh_of(&s));
@@ -232,7 +276,9 @@ pub async fn telnet_connect(State(state): State<ApiState>, JsonBody(body): JsonB
             ..Default::default()
         },
     );
-    state.service.start_capture(&session, &json!({ "host": host, "sessionId": session.id }));
+    state
+        .service
+        .start_capture(&session, &json!({ "host": host, "sessionId": session.id }));
     session.set_transport(Transport::Remote(Arc::new(TelnetTransport(telnet))));
     state.service.register_session(session.clone());
     pump(&state, session.clone(), events);
@@ -247,9 +293,15 @@ pub async fn telnet_connect(State(state): State<ApiState>, JsonBody(body): JsonB
     Ok(ok(session.public()))
 }
 
-pub async fn telnet_send_text(State(state): State<ApiState>, Path(id): Path<String>, JsonBody(body): JsonBody) -> ApiResult {
+pub async fn telnet_send_text(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody,
+) -> ApiResult {
     let session = session_of_kind(&state, &id, "telnet", "Session is not a Telnet session")?;
-    session.write(&Actor::Ui, s(&body, "text").into_bytes()).await?;
+    session
+        .write(&Actor::Ui, s(&body, "text").into_bytes())
+        .await?;
     Ok(ok(json!({ "ok": true })))
 }
 
@@ -272,12 +324,20 @@ pub async fn ftp_op(Path(op): Path<String>, JsonBody(body): JsonBody) -> ApiResu
         "upload" => ftp::ftp_upload(&body, control).await?,
         "download" => ftp::ftp_download(&body, control).await?,
         "delete" => ftp::ftp_delete(&body).await?,
-        other => return Err(ApiError(ProbeXError::not_found(format!("No route for POST /api/ftp/{other}")))),
+        other => {
+            return Err(ApiError(ProbeXError::not_found(format!(
+                "No route for POST /api/ftp/{other}"
+            ))))
+        }
     };
     Ok(ok(result))
 }
 
-pub async fn sftp_op(State(state): State<ApiState>, Path(op): Path<String>, JsonBody(body): JsonBody) -> ApiResult {
+pub async fn sftp_op(
+    State(state): State<ApiState>,
+    Path(op): Path<String>,
+    JsonBody(body): JsonBody,
+) -> ApiResult {
     let ctx = sftp_context(&state, TransferControl::default());
     let result = match op.as_str() {
         "list" => sftp::sftp_list(&body, &ctx).await?,
@@ -291,7 +351,11 @@ pub async fn sftp_op(State(state): State<ApiState>, Path(op): Path<String>, Json
         "move" => sftp::sftp_move(&body, &ctx).await?,
         "copy" => sftp::sftp_copy(&body, &ctx).await?,
         "stage" => sftp::sftp_stage(&body, &ctx, None).await?,
-        other => return Err(ApiError(ProbeXError::not_found(format!("No route for POST /api/sftp/{other}")))),
+        other => {
+            return Err(ApiError(ProbeXError::not_found(format!(
+                "No route for POST /api/sftp/{other}"
+            ))))
+        }
     };
     Ok(ok(result))
 }
@@ -335,7 +399,10 @@ impl TransferIo for SerialTransferIo {
                 Ok(chunk) => self.pending = chunk,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(0),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "serial port closed"))
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "serial port closed",
+                    ))
                 }
             }
         }
@@ -345,7 +412,10 @@ impl TransferIo for SerialTransferIo {
         Ok(n)
     }
     fn write_all_bytes(&mut self, data: &[u8]) -> std::io::Result<()> {
-        self.link.write_all(data).map(|_| ()).map_err(|e| std::io::Error::other(e.message))
+        self.link
+            .write_all(data)
+            .map(|_| ())
+            .map_err(|e| std::io::Error::other(e.message))
     }
     fn flush_bytes(&mut self) -> std::io::Result<()> {
         Ok(())
@@ -356,14 +426,22 @@ fn transfer_options(body: &Value) -> Result<TransferOptions, ProbeXError> {
     let mut options = TransferOptions::default();
     let protocol = {
         let p = s(body, "protocol");
-        if p.is_empty() { "raw".to_string() } else { p.to_ascii_lowercase() }
+        if p.is_empty() {
+            "raw".to_string()
+        } else {
+            p.to_ascii_lowercase()
+        }
     };
     options.protocol = match protocol.as_str() {
         "raw" => TransferProtocol::Raw,
         "xmodem" => TransferProtocol::Xmodem,
         "ymodem" => TransferProtocol::Ymodem,
         "zmodem" => TransferProtocol::Zmodem,
-        other => return Err(ProbeXError::bad_request(format!("Unsupported transfer protocol: {other}"))),
+        other => {
+            return Err(ProbeXError::bad_request(format!(
+                "Unsupported transfer protocol: {other}"
+            )))
+        }
     };
     let num = |k: &str| body.get(k).and_then(probex_runtime::agent::value_f64);
     if let Some(v) = num("chunkSize").filter(|v| *v >= 1.0) {
@@ -394,7 +472,11 @@ pub async fn serial_transfer(state: ApiState, actor: Actor, body: Value) -> ApiR
     let path = PathBuf::from(s(&body, "path"));
     let path = std::path::absolute(&path).unwrap_or(path);
     if !path.is_file() {
-        return Err(crate::error::legacy(ErrorCode::BadRequest, "FILE_NOT_FOUND", format!("Cannot read file: {}", path.display())));
+        return Err(crate::error::legacy(
+            ErrorCode::BadRequest,
+            "FILE_NOT_FOUND",
+            format!("Cannot read file: {}", path.display()),
+        ));
     }
     let port = crate::body::required(&body, "port")?;
     let mut options = transfer_options(&body)?;
@@ -423,8 +505,13 @@ pub async fn serial_transfer(state: ApiState, actor: Actor, body: Value) -> ApiR
                     emitter.emit("log", json!({ "message": stage })).await;
                     last_stage = stage;
                 }
-                let percent = if total > 0 { (sent * 100 / total).min(100) } else { 0 };
-                emitter.emit("progress", json!({ "sent": sent, "total": total, "percent": percent })).await;
+                let percent = (sent * 100).checked_div(total).unwrap_or(0).min(100);
+                emitter
+                    .emit(
+                        "progress",
+                        json!({ "sent": sent, "total": total, "percent": percent }),
+                    )
+                    .await;
             }
         });
 
@@ -454,7 +541,8 @@ pub async fn serial_transfer(state: ApiState, actor: Actor, body: Value) -> ApiR
                 emit.emit("cancelled", json!({})).await;
             }
             Err(err) => {
-                emit.emit("error", json!({ "message": err.message, "code": 1 })).await;
+                emit.emit("error", json!({ "message": err.message, "code": 1 }))
+                    .await;
             }
         }
     });
@@ -467,7 +555,10 @@ async fn run_in_session(
     options: TransferOptions,
 ) -> Result<transfer::TransferResult, ProbeXError> {
     let Some(Transport::Serial(link)) = session.transport() else {
-        return Err(ProbeXError::new(ErrorCode::SessionNotConnected, "Session is not connected"));
+        return Err(ProbeXError::new(
+            ErrorCode::SessionNotConnected,
+            "Session is not connected",
+        ));
     };
     let _guard = session.lock_writes().await;
     let (tap_id, mut tap) = session.tap();
@@ -480,7 +571,11 @@ async fn run_in_session(
         }
     });
     let result = tokio::task::spawn_blocking(move || {
-        let mut io = SerialTransferIo { link, rx, pending: Vec::new() };
+        let mut io = SerialTransferIo {
+            link,
+            rx,
+            pending: Vec::new(),
+        };
         transfer::send_file(&mut io, &path, &options)
     })
     .await
@@ -501,7 +596,11 @@ async fn run_with_own_port(
         bytesize: probex_runtime::number_or(body.get("bytesize"), 8.0) as u8,
         parity: {
             let p = s(body, "parity");
-            if p.is_empty() { "N".into() } else { p }
+            if p.is_empty() {
+                "N".into()
+            } else {
+                p
+            }
         },
         stopbits: probex_runtime::number_or(body.get("stopbits"), 1.0) as f32,
         xonxoff: body.get("xonxoff") == Some(&json!(true)),
@@ -520,7 +619,11 @@ async fn run_with_own_port(
                 }
             }),
         )?;
-        let mut io = SerialTransferIo { link: link.clone(), rx, pending: Vec::new() };
+        let mut io = SerialTransferIo {
+            link: link.clone(),
+            rx,
+            pending: Vec::new(),
+        };
         let result = transfer::send_file(&mut io, &path, &options);
         link.close();
         result
@@ -528,4 +631,3 @@ async fn run_with_own_port(
     .await
     .map_err(|e| ProbeXError::app(e.to_string()))?
 }
-

@@ -44,7 +44,13 @@ pub struct TreeQuery {
 
 pub async fn usb_tree(State(state): State<ApiState>, Query(q): Query<TreeQuery>) -> ApiResult {
     let node = q.node.as_deref().map(str::trim).filter(|n| !n.is_empty());
-    match state.ctx.caches.api.usb_tree(node, q.force.as_deref() == Some("1")).await {
+    match state
+        .ctx
+        .caches
+        .api
+        .usb_tree(node, q.force.as_deref() == Some("1"))
+        .await
+    {
         Ok(payload) => Ok(ok(payload)),
         Err(err) if err.code == ErrorCode::NotFound => Err(ApiError(err)),
         Err(err) => Ok(json_response(
@@ -63,7 +69,9 @@ pub async fn hwinfo(State(state): State<ApiState>, Query(q): Query<HwinfoQuery>)
     let format = q.format.unwrap_or_else(|| "json".into());
     match state.ctx.caches.api.hwinfo(&format).await {
         Ok(HwinfoOutput::Json(value)) => ok(value),
-        Ok(HwinfoOutput::Text(text)) => text_response(StatusCode::OK, "text/markdown; charset=utf-8", text),
+        Ok(HwinfoOutput::Text(text)) => {
+            text_response(StatusCode::OK, "text/markdown; charset=utf-8", text)
+        }
         Err(err) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "error": "hwinfo failed", "message": err.message }),
@@ -73,7 +81,10 @@ pub async fn hwinfo(State(state): State<ApiState>, Query(q): Query<HwinfoQuery>)
 
 /// Hardware summary for AI prompts (best effort).
 pub async fn hwinfo_markdown() -> Option<String> {
-    let output = tokio::task::spawn_blocking(|| probex_device::usb::hwinfo("markdown")).await.ok()?.ok()?;
+    let output = tokio::task::spawn_blocking(|| probex_device::usb::hwinfo("markdown"))
+        .await
+        .ok()?
+        .ok()?;
     match output {
         HwinfoOutput::Text(text) => Some(text),
         HwinfoOutput::Json(_) => None,

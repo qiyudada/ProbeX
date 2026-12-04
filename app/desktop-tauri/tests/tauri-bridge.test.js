@@ -1,0 +1,140 @@
+// The Tauri bridge (src-tauri/src/bridge/probex-bridge.js) replaces Electron's
+// preload: it must expose `window.probexDesktop`, answer the page's /api
+// fetches over IPC with a streamed Response, and turn the event channel into a
+// WebSocket the unchanged renderer can read — including sequence gaps.
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const bridgeSource = fs.readFileSync(path.join(__dirname, '..', 'src-tauri', 'src', 'bridge', 'probex-bridge.js'), 'utf8');
+
+const config = {
+  appVersion: '9.9.9',
+  coreVersion: 'Rust core 9.9.9',
+  webviewVersion: 'WebKitGTK 2.50',
+  tauriVersion: '2.x',
+  initialTheme: 'violet',
+  platform: 'linux',
+  hasCustomTitleBar: true,
+  apiBaseUrl: 'http://127.0.0.1:1234',
+  apiToken: 'tok',
+  wsUrl: 'ws://127.0.0.1:1234/ws?token=tok',
+  wsUrlPrefix: 'ws://127.0.0.1:1234/ws',
+};
+
+function loadBridge(onInvoke) {
+  const channels = [];
+  class Channel { constructor() { this.onmessage = null; channels.push(this); } }
+  const calls = [];
+  const window = {
+    fetch: async () => { throw new Error('native fetch should not be used for /api'); },
+    WebSocket: function NativeWebSocket() { this.native = true; },
+    addEventListener: () => {},
+    __TAURI__: { core: { Channel }, event: { listen: async () => () => {} } },
+    __TAURI_INTERNALS__: {
+      invoke: async (cmd, args, options) => {
+        calls.push({ cmd, args, options });
+        return onInvoke ? onInvoke(cmd, args) : null;
+      },
+    },
+  };
+  const context = vm.createContext({
+    window, document: { addEventListener: () => {} }, console,
+    URL, Headers, Request, Response, ReadableStream, AbortController, setTimeout, TextDecoder, TextEncoder, DataView, Uint8Array, ArrayBuffer,
+    EventTarget, Event, MessageEvent, CloseEvent: class CloseEvent extends Event {}, DOMException, Blob, URLSearchParams, Promise, BigInt,
+  });
+  vm.runInContext(bridgeSource.replace('__PROBEX_CONFIG__', JSON.stringify(config)), context, { filename: 'probex-bridge.js' });
+  return { window, calls, channels };
+}
+
+test('exposes the probexDesktop contract the renderer reads', () => {
+  const { window } = loadBridge();
+  const bridge = window.probexDesktop;
+  assert.equal(bridge.apiBaseUrl, 'http://127.0.0.1:1234');
+  assert.equal(bridge.apiToken, 'tok');
+  assert.equal(bridge.appVersion, '9.9.9');
+  assert.equal(bridge.initialTheme, 'violet');
+  assert.equal(bridge.hasCustomTitleBar, true);
+  assert.equal(bridge.versions.core, 'Rust core 9.9.9');
+  for (const fn of ['showOpenDialog', 'showSaveDialog', 'readClipboardFiles', 'readClipboardText', 'startDrag',
+    'statPaths', 'minimizeWindow', 'toggleMaximizeWindow', 'closeWindow', 'isWindowMaximized', 'toggleFullScreen',
+    'toggleDevTools', 'quitApp', 'onWindowStateChange', 'getPathForFile', 'stageDroppedFiles']) {
+    assert.equal(typeof bridge[fn], 'function', fn);
+  }
+});
+
+test('api fetches go over IPC and stream the body back', async () => {
+  const { window, calls, channels } = loadBridge((cmd) => {
+    if (cmd === 'api_request') {
+      const channel = channels[channels.length - 1];
+      setTimeout(() => {
+        channel.onmessage({ kind: 'head', status: 200, headers: { 'content-type': 'text/event-stream' } });
+        channel.onmessage(new TextEncoder().encode('event: progress\ndata: {"sent":1}\n\n').buffer);
+        channel.onmessage(new TextEncoder().encode('event: done\ndata: {}\n\n').buffer);
+        channel.onmessage({ kind: 'end' });
+      }, 0);
+    }
+    return null;
+  });
+  const response = await window.fetch('http://127.0.0.1:1234/api/serial/s1/send-file', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-probex-token': 'tok' },
+    body: JSON.stringify({ path: '/tmp/x' }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'event: progress\ndata: {"sent":1}\n\nevent: done\ndata: {}\n\n');
+  const request = calls.find((c) => c.cmd === 'api_request');
+  assert.equal(request.args.method, 'POST');
+  assert.equal(request.args.path, '/api/serial/s1/send-file');
+  assert.equal(request.args.body, '{"path":"/tmp/x"}');
+});
+
+test('aborting a streaming request tells the core to drop it', async () => {
+  const { window, calls } = loadBridge();
+  const controller = new AbortController();
+  const pending = window.fetch('http://127.0.0.1:1234/api/iperf/stream', { method: 'POST', signal: controller.signal });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(calls.some((c) => c.cmd === 'api_request'), 'request should be in flight');
+  controller.abort();
+  await assert.rejects(pending, (err) => err.name === 'AbortError');
+  assert.ok(calls.some((c) => c.cmd === 'api_abort'));
+});
+
+test('non-api URLs keep the native fetch and WebSocket', async () => {
+  const { window } = loadBridge();
+  await assert.rejects(window.fetch('https://example.com/x'), /native fetch/);
+  const socket = new window.WebSocket('wss://example.com/live');
+  assert.equal(socket.native, true);
+});
+
+test('event socket delivers JSON events and serial frames with gap detection', async () => {
+  const { window, channels } = loadBridge((cmd) => (cmd === 'events_subscribe' ? 7 : null));
+  const socket = new window.WebSocket(config.wsUrl);
+  const messages = [];
+  socket.addEventListener('message', (event) => messages.push(event.data));
+  await new Promise((resolve) => socket.addEventListener('open', resolve));
+  const channel = channels[channels.length - 1];
+  const frame = (seq, text) => {
+    const sid = new TextEncoder().encode('s1');
+    const body = new TextEncoder().encode(text);
+    const buf = new ArrayBuffer(11 + sid.length + body.length);
+    const view = new DataView(buf);
+    view.setUint8(0, 1);
+    view.setBigUint64(1, BigInt(seq), true);
+    view.setUint16(9, sid.length, true);
+    new Uint8Array(buf, 11).set(sid);
+    new Uint8Array(buf, 11 + sid.length).set(body);
+    return buf;
+  };
+  channel.onmessage({ type: 'session.state', sessionId: 's1', state: 'connected' });
+  channel.onmessage(frame(1, 'a'));
+  channel.onmessage(frame(4, 'b'));
+  assert.equal(messages[0].type, 'session.state');
+  assert.equal(messages[1].type, 'serial.data');
+  assert.equal(new TextDecoder().decode(messages[1].bytes), 'a');
+  assert.equal(messages[1].gap, 0);
+  assert.equal(messages[2].gap, 2, 'two dropped chunks must be reported');
+});

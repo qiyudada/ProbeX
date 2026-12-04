@@ -15,9 +15,16 @@ pub struct WsQuery {
     token: Option<String>,
 }
 
-pub async fn upgrade(State(state): State<ApiState>, Query(query): Query<WsQuery>, ws: WebSocketUpgrade) -> Response {
+pub async fn upgrade(
+    State(state): State<ApiState>,
+    Query(query): Query<WsQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
     // Master token only: an attachment cannot watch every session's traffic.
-    if !matches!(state.service.authorize(query.token.as_deref()), Caller::Master) {
+    if !matches!(
+        state.service.authorize(query.token.as_deref()),
+        Caller::Master
+    ) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     ws.on_upgrade(move |socket| pump(socket, state))
@@ -26,7 +33,11 @@ pub async fn upgrade(State(state): State<ApiState>, Query(query): Query<WsQuery>
 async fn pump(mut socket: WebSocket, state: ApiState) {
     let mut rx = state.service.bus().subscribe();
     let hello = serde_json::json!({ "type": "app.ready", "appName": "probeX" });
-    if socket.send(Message::Text(hello.to_string().into())).await.is_err() {
+    if socket
+        .send(Message::Text(hello.to_string().into()))
+        .await
+        .is_err()
+    {
         return;
     }
     loop {

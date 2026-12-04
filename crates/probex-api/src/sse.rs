@@ -10,7 +10,10 @@ use tokio_stream::wrappers::ReceiverStream;
 
 /// `event: X\ndata: JSON\n\n`
 pub fn frame(event: &str, data: &Value) -> String {
-    format!("event: {event}\ndata: {}\n\n", serde_json::to_string(data).unwrap_or_else(|_| "null".into()))
+    format!(
+        "event: {event}\ndata: {}\n\n",
+        serde_json::to_string(data).unwrap_or_else(|_| "null".into())
+    )
 }
 
 /// An emitter plus the streaming response. When the client goes away the
@@ -18,7 +21,8 @@ pub fn frame(event: &str, data: &Value) -> String {
 /// producer's cancellation signal.
 pub fn channel() -> (Emitter, Response) {
     let (tx, rx) = mpsc::channel::<String>(256);
-    let stream = ReceiverStream::new(rx).map(|chunk| Ok::<_, std::convert::Infallible>(chunk.into_bytes()));
+    let stream =
+        ReceiverStream::new(rx).map(|chunk| Ok::<_, std::convert::Infallible>(chunk.into_bytes()));
     let mut response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")

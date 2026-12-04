@@ -106,7 +106,12 @@ impl AgentTasks {
     }
 }
 
-pub fn build_agent_prompt(question: &str, info: &crate::SessionInfo, max_turns: i64, wall_ms: i64) -> String {
+pub fn build_agent_prompt(
+    question: &str,
+    info: &crate::SessionInfo,
+    max_turns: i64,
+    wall_ms: i64,
+) -> String {
     let mut lines: Vec<String> = vec![
         "你是 probeX 的模块调试助手，正在通过 MCP 工具驱动一个**已经打开**的串口会话。".into(),
         String::new(),
@@ -177,7 +182,11 @@ pub fn truncate_for_ui(content: &Value, limit: usize) -> String {
             .iter()
             .map(|b| match b {
                 Value::String(s) => s.clone(),
-                other => other.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+                other => other
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -203,16 +212,25 @@ pub fn read_claude_settings_env() -> Vec<(String, String)> {
         .unwrap_or_else(|_| dirs_home().join(".claude"));
     let mut merged: Vec<(String, String)> = Vec::new();
     for name in ["settings.json", "settings.local.json"] {
-        let Ok(text) = std::fs::read_to_string(dir.join(name)) else { continue };
-        let Ok(parsed) = serde_json::from_str::<Value>(&text) else { continue };
-        let Some(env) = parsed.get("env").and_then(Value::as_object) else { continue };
+        let Ok(text) = std::fs::read_to_string(dir.join(name)) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(env) = parsed.get("env").and_then(Value::as_object) else {
+            continue;
+        };
         for (key, value) in env {
             let value = match value {
                 Value::String(s) => s.clone(),
                 Value::Number(n) => n.to_string(),
                 _ => continue,
             };
-            if key == "API_TIMEOUT_MS" || key.starts_with("ANTHROPIC_") || key.starts_with("CLAUDE_CODE_") {
+            if key == "API_TIMEOUT_MS"
+                || key.starts_with("ANTHROPIC_")
+                || key.starts_with("CLAUDE_CODE_")
+            {
                 merged.retain(|(k, _)| k != key);
                 merged.push((key.clone(), value));
             }
@@ -244,14 +262,20 @@ pub fn start_agent_task(service: &ProbeXService, body: &Value) -> Result<Value, 
     if session.kind() != "serial" {
         return Err(ProbeXError::new(
             ErrorCode::BadRequest,
-            format!("Agent mode currently drives serial sessions only (session is \"{}\")", session.kind()),
+            format!(
+                "Agent mode currently drives serial sessions only (session is \"{}\")",
+                session.kind()
+            ),
         )
         .with_details(json!({ "code": "AGENT_UNSUPPORTED_SESSION" })));
     }
     if session.state() != "connected" {
         return Err(ProbeXError::new(
             ErrorCode::SessionNotConnected,
-            format!("Session {session_id} is not connected (state: {})", session.state()),
+            format!(
+                "Session {session_id} is not connected (state: {})",
+                session.state()
+            ),
         ));
     }
     let tasks = service.agents().clone();
@@ -264,15 +288,29 @@ pub fn start_agent_task(service: &ProbeXService, body: &Value) -> Result<Value, 
     if let Some(attach) = service.write_attachment_holder(std::slice::from_ref(&session_id)) {
         return Err(ProbeXError::new(
             ErrorCode::SessionBusy,
-            format!("External attachment {attach} has write access to this session; detach it first"),
+            format!(
+                "External attachment {attach} has write access to this session; detach it first"
+            ),
         ));
     }
-    let question = crate::agent::value_string(body.get("question").unwrap_or(&Value::Null)).trim().to_string();
+    let question = crate::agent::value_string(body.get("question").unwrap_or(&Value::Null))
+        .trim()
+        .to_string();
     if question.is_empty() {
         return Err(ProbeXError::bad_request("question is required"));
     }
-    let max_turns = clamp_int(body.get("maxTurns").unwrap_or(&Value::String("x".into())), 1, 100, DEFAULT_MAX_TURNS);
-    let wall_ms = clamp_int(body.get("wallMs").unwrap_or(&Value::String("x".into())), 10_000, 3_600_000, DEFAULT_WALL_MS);
+    let max_turns = clamp_int(
+        body.get("maxTurns").unwrap_or(&Value::String("x".into())),
+        1,
+        100,
+        DEFAULT_MAX_TURNS,
+    );
+    let wall_ms = clamp_int(
+        body.get("wallMs").unwrap_or(&Value::String("x".into())),
+        10_000,
+        3_600_000,
+        DEFAULT_WALL_MS,
+    );
     let agent_id = new_id("agt");
     let token = service.config().api_token.clone();
     let (config_path, _) = service.write_routed_mcp_config(
@@ -318,7 +356,10 @@ pub fn start_agent_task(service: &ProbeXService, body: &Value) -> Result<Value, 
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<&'static str>();
     tasks.inner.lock().unwrap().insert(
         agent_id.clone(),
-        TaskState { session_id: session_id.clone(), stop: Some(stop_tx) },
+        TaskState {
+            session_id: session_id.clone(),
+            stop: Some(stop_tx),
+        },
     );
     bus.publish(json!({
         "type": "agent.started",
@@ -382,7 +423,14 @@ pub fn start_agent_task(service: &ProbeXService, body: &Value) -> Result<Value, 
                 }
                 let event = serde_json::from_str::<Value>(trimmed)
                     .unwrap_or_else(|_| json!({ "type": "unparsed", "text": trimmed }));
-                let over = map_stream_event(&reader_state, &event, &reader_bus, &reader_agent, &reader_session, max_tool_calls);
+                let over = map_stream_event(
+                    &reader_state,
+                    &event,
+                    &reader_bus,
+                    &reader_agent,
+                    &reader_session,
+                    max_tool_calls,
+                );
                 if over {
                     let _ = budget_tx.send("tool_calls");
                 }
@@ -430,7 +478,11 @@ pub fn start_agent_task(service: &ProbeXService, body: &Value) -> Result<Value, 
         let status = match status {
             Some(status) => Some(status),
             None => {
-                let reason = if stopped_by_user { "stopped_by_user" } else { budget_exceeded.unwrap_or("budget") };
+                let reason = if stopped_by_user {
+                    "stopped_by_user"
+                } else {
+                    budget_exceeded.unwrap_or("budget")
+                };
                 approvals.release(&bus, &agent_id, Some(&session_id), reason);
                 let _ = child.kill().await;
                 child.wait().await.ok()
@@ -443,9 +495,26 @@ pub fn start_agent_task(service: &ProbeXService, body: &Value) -> Result<Value, 
 
         let st = state.lock().unwrap();
         let code = status.and_then(|s| s.code());
-        let reported_failure = st.result.as_ref().and_then(|r| r.get("is_error")).and_then(Value::as_bool) == Some(true);
-        let result_text = st.result.as_ref().and_then(|r| r.get("result")).and_then(Value::as_str).unwrap_or("").to_string();
-        let login = login_required_message(&[st.stderr.clone(), result_text.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"));
+        let reported_failure = st
+            .result
+            .as_ref()
+            .and_then(|r| r.get("is_error"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let result_text = st
+            .result
+            .as_ref()
+            .and_then(|r| r.get("result"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let login = login_required_message(
+            &[st.stderr.clone(), result_text.clone()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         let reason = if stopped_by_user {
             "stopped_by_user"
         } else if budget_exceeded.is_some() {
@@ -458,7 +527,11 @@ pub fn start_agent_task(service: &ProbeXService, body: &Value) -> Result<Value, 
         let message = if stopped_by_user {
             "已手动停止，会话交还给你。".to_string()
         } else if let Some(kind) = budget_exceeded {
-            if kind == "tool_calls" { "工具调用次数超出预算，已强制停止。".into() } else { "超出时间预算，已强制停止。".into() }
+            if kind == "tool_calls" {
+                "工具调用次数超出预算，已强制停止。".into()
+            } else {
+                "超出时间预算，已强制停止。".into()
+            }
         } else if !login.is_empty() {
             format!("Claude Code 未登录，本地 AI agent 无法启动。请在普通终端运行 claude 并按提示执行 /login，登录成功后回到 probeX 重新执行。原始提示：{login}")
         } else if reported_failure {
@@ -466,8 +539,18 @@ pub fn start_agent_task(service: &ProbeXService, body: &Value) -> Result<Value, 
         } else {
             String::new()
         };
-        let turns = st.result.as_ref().and_then(|r| r.get("num_turns")).and_then(Value::as_f64).filter(|n| *n != 0.0);
-        let cost = st.result.as_ref().and_then(|r| r.get("total_cost_usd")).filter(|v| v.is_number()).cloned();
+        let turns = st
+            .result
+            .as_ref()
+            .and_then(|r| r.get("num_turns"))
+            .and_then(Value::as_f64)
+            .filter(|n| *n != 0.0);
+        let cost = st
+            .result
+            .as_ref()
+            .and_then(|r| r.get("total_cost_usd"))
+            .filter(|v| v.is_number())
+            .cloned();
         bus.publish(json!({
             "type": "agent.ended",
             "agentId": agent_id,
@@ -526,36 +609,56 @@ fn map_stream_event(
                 "content_block_start" => {
                     if st.text_block_open {
                         st.text_block_open = false;
-                        bus.publish(base(json!({ "type": "agent.delta_end", "index": st.text_block_index })));
+                        bus.publish(base(
+                            json!({ "type": "agent.delta_end", "index": st.text_block_index }),
+                        ));
                     }
-                    if inner.pointer("/content_block/type").and_then(Value::as_str) == Some("text") {
+                    if inner.pointer("/content_block/type").and_then(Value::as_str) == Some("text")
+                    {
                         st.text_block_open = true;
                         st.text_block_index = inner.get("index").cloned().unwrap_or(Value::Null);
-                        bus.publish(base(json!({ "type": "agent.delta_start", "index": inner.get("index") })));
+                        bus.publish(base(
+                            json!({ "type": "agent.delta_start", "index": inner.get("index") }),
+                        ));
                     }
                 }
                 "content_block_stop" | "message_stop" | "message_delta" => {
                     if st.text_block_open {
                         st.text_block_open = false;
-                        bus.publish(base(json!({ "type": "agent.delta_end", "index": st.text_block_index })));
+                        bus.publish(base(
+                            json!({ "type": "agent.delta_end", "index": st.text_block_index }),
+                        ));
                     }
                 }
-                "content_block_delta" => {
-                    if inner.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") {
-                        if let Some(text) = inner.pointer("/delta/text").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-                            bus.publish(base(json!({ "type": "agent.delta", "text": text, "index": inner.get("index") })));
-                        }
+                "content_block_delta"
+                    if inner.pointer("/delta/type").and_then(Value::as_str)
+                        == Some("text_delta") =>
+                {
+                    if let Some(text) = inner
+                        .pointer("/delta/text")
+                        .and_then(Value::as_str)
+                        .filter(|t| !t.is_empty())
+                    {
+                        bus.publish(base(json!({ "type": "agent.delta", "text": text, "index": inner.get("index") })));
                     }
                 }
                 _ => {}
             }
         }
         "assistant" => {
-            let blocks = event.pointer("/message/content").and_then(Value::as_array).cloned().unwrap_or_default();
+            let blocks = event
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             for block in blocks {
                 match block.get("type").and_then(Value::as_str) {
                     Some("text") => {
-                        if let Some(text) = block.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+                        if let Some(text) = block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.trim().is_empty())
+                        {
                             bus.publish(base(json!({ "type": "agent.message", "text": text })));
                         }
                     }
@@ -576,14 +679,24 @@ fn map_stream_event(
             }
         }
         "user" => {
-            let blocks = event.pointer("/message/content").and_then(Value::as_array).cloned().unwrap_or_default();
+            let blocks = event
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             for block in blocks {
                 if block.get("type").and_then(Value::as_str) != Some("tool_result") {
                     continue;
                 }
                 let id = block.get("tool_use_id").cloned().unwrap_or(Value::Null);
-                let tool = st.tool_calls.iter().find(|c| c["id"] == id).map(|c| c["tool"].clone()).unwrap_or(Value::Null);
-                let is_error = block.get("is_error") == Some(&json!(true)) || block.get("isError") == Some(&json!(true));
+                let tool = st
+                    .tool_calls
+                    .iter()
+                    .find(|c| c["id"] == id)
+                    .map(|c| c["tool"].clone())
+                    .unwrap_or(Value::Null);
+                let is_error = block.get("is_error") == Some(&json!(true))
+                    || block.get("isError") == Some(&json!(true));
                 bus.publish(base(json!({
                     "type": "agent.tool_result",
                     "toolUseId": id,
@@ -606,7 +719,9 @@ fn map_stream_event(
             })));
         }
         "unparsed" => {
-            bus.publish(base(json!({ "type": "agent.stderr", "message": event.get("text") })));
+            bus.publish(base(
+                json!({ "type": "agent.stderr", "message": event.get("text") }),
+            ));
         }
         _ => {}
     }
@@ -636,12 +751,16 @@ mod tests {
         let state = Arc::new(Mutex::new(StreamState::default()));
         let event = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__probex__serial_send","input":{"text":"AT"}}]}});
         assert!(!map_stream_event(&state, &event, &bus, "agt", "s1", 4));
-        let crate::bus::BusEvent::Json(v) = rx.recv().await.unwrap() else { panic!() };
+        let crate::bus::BusEvent::Json(v) = rx.recv().await.unwrap() else {
+            panic!()
+        };
         assert_eq!(v["type"], "agent.tool_call");
         assert_eq!(v["agentId"], "agt");
         let result = json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"OK"}]}});
         map_stream_event(&state, &result, &bus, "agt", "s1", 4);
-        let crate::bus::BusEvent::Json(v) = rx.recv().await.unwrap() else { panic!() };
+        let crate::bus::BusEvent::Json(v) = rx.recv().await.unwrap() else {
+            panic!()
+        };
         assert_eq!(v["tool"], "mcp__probex__serial_send");
         assert_eq!(v["isError"], false);
     }

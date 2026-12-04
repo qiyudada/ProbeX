@@ -34,8 +34,9 @@ impl IntoResponse for ApiError {
             .and_then(|d| d.get("httpStatus"))
             .and_then(serde_json::Value::as_u64)
             .map(|s| s as u16);
-        let status = StatusCode::from_u16(legacy_status.unwrap_or_else(|| self.0.code.http_status()))
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let status =
+            StatusCode::from_u16(legacy_status.unwrap_or_else(|| self.0.code.http_status()))
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         crate::body::json_response(status, &self.0.to_payload())
     }
 }

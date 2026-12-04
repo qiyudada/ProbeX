@@ -1,8 +1,8 @@
 //! iperf3 throughput testing. Measurement stays in the external iperf3; the
 //! core owns argv construction, the live stream, analysis and reports.
 
-use axum::response::Response;
 use axum::extract::State;
+use axum::response::Response;
 use serde_json::json;
 
 use crate::body::{ok, JsonBody};

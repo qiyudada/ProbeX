@@ -31,7 +31,6 @@ probex-mcp = { path = "crates/probex-mcp" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
-anyhow = "1"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -46,3 +45,7 @@ toml = "0.8"
 serde_yaml = "0.9"
 tempfile = "3"
 dirs = "5"
+
+[workspace.lints.clippy]
+# ProbeXError carries structured details by design and crosses every boundary.
+result_large_err = "allow"

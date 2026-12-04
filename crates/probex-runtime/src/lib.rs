@@ -45,13 +45,16 @@ pub type CaptureFactory = Arc<
         + Sync,
 >;
 
+/// Callback receiving a Recent-session entry.
+pub type RecentHook = Arc<dyn Fn(&Value) + Send + Sync>;
+
 /// Collaborators injected by the composition root.
 #[derive(Clone, Default)]
 pub struct Hooks {
     /// Record a connection in the Recent list (`addRecentSession`).
-    pub recent_add: Option<Arc<dyn Fn(&Value) + Send + Sync>>,
+    pub recent_add: Option<RecentHook>,
     /// Drop a connection from the Recent list (`removeRecentSession`).
-    pub recent_remove: Option<Arc<dyn Fn(&Value) + Send + Sync>>,
+    pub recent_remove: Option<RecentHook>,
     /// Live failure-pattern matcher.
     pub failure_matcher: Option<FailureMatcher>,
     /// Build the capture backend for a session: `(session_id, kind, meta)`
@@ -134,7 +137,14 @@ impl ProbeXService {
         self.inner.endpoint.read().unwrap().clone()
     }
 
-    pub fn audit(&self, actor: &Actor, action: &str, session_id: Option<&str>, args: Value, result: &str) {
+    pub fn audit(
+        &self,
+        actor: &Actor,
+        action: &str,
+        session_id: Option<&str>,
+        args: Value,
+        result: &str,
+    ) {
         if let Some(audit) = &self.inner.hooks.audit {
             audit.record(
                 actor,
@@ -183,7 +193,10 @@ impl ProbeXService {
 
     pub fn session_or_err(&self, id: &str) -> Result<Arc<Session>, ProbeXError> {
         self.session(id).ok_or_else(|| {
-            ProbeXError::new(ErrorCode::SessionNotFound, format!("Session not found: {id}"))
+            ProbeXError::new(
+                ErrorCode::SessionNotFound,
+                format!("Session not found: {id}"),
+            )
         })
     }
 
@@ -222,7 +235,9 @@ impl ProbeXService {
                 let bus = self.inner.bus.clone();
                 let sid = session.id.clone();
                 session.set_capture(CaptureHandle::start(dir, raw, backend, move |message| {
-                    bus.publish(json!({ "type": "session.stderr", "sessionId": sid, "message": message }));
+                    bus.publish(
+                        json!({ "type": "session.stderr", "sessionId": sid, "message": message }),
+                    );
                 }));
             }
             Err(err) => session.notice(&format!("Capture disabled: {err}")),
@@ -246,12 +261,13 @@ impl ProbeXService {
         };
         let stopbits = number_or(body.get("stopbits"), 1.0);
         let line_ending = probex_device::serial::normalize_line_ending(
-            body.get("lineEnding").and_then(Value::as_str).unwrap_or("crlf"),
+            body.get("lineEnding")
+                .and_then(Value::as_str)
+                .unwrap_or("crlf"),
         );
         let flag = |key: &str| body.get(key) == Some(&Value::Bool(true));
         let tri = |key: &str| body.get(key).and_then(Value::as_bool);
-        let flow_control =
-            json!({ "xonxoff": flag("xonxoff"), "rtscts": flag("rtscts"), "dsrdtr": flag("dsrdtr") });
+        let flow_control = json!({ "xonxoff": flag("xonxoff"), "rtscts": flag("rtscts"), "dsrdtr": flag("dsrdtr") });
 
         let session = self.new_session(SessionInfo {
             kind: "serial".into(),
@@ -310,7 +326,13 @@ impl ProbeXService {
         session.set_transport(Transport::Serial(link));
         session.update_info(|info| info.state = "connected".into());
         self.register_session(session.clone());
-        self.audit(&Actor::Ui, "session.open", Some(&session.id), json!({ "type": "serial", "port": port, "baudrate": baudrate }), "ok");
+        self.audit(
+            &Actor::Ui,
+            "session.open",
+            Some(&session.id),
+            json!({ "type": "serial", "port": port, "baudrate": baudrate }),
+            "ok",
+        );
         self.recent_add(&json!({
             "type": "serial",
             "port": port,
@@ -371,7 +393,13 @@ impl ProbeXService {
         self.inner
             .agents
             .stop_for_session(&session.id, &self.inner.bus, &self.inner.approvals);
-        self.audit(&Actor::Ui, "session.close", Some(&session.id), json!({ "reason": reason }), "ok");
+        self.audit(
+            &Actor::Ui,
+            "session.close",
+            Some(&session.id),
+            json!({ "reason": reason }),
+            "ok",
+        );
         self.inner.bus.publish(json!({
             "type": "session.state",
             "sessionId": session.id,
@@ -380,17 +408,29 @@ impl ProbeXService {
     }
 
     /// Text/hex/raw writes from the UI or the master-token API.
-    pub async fn write(&self, session_id: &str, actor: &Actor, bytes: Vec<u8>) -> Result<Value, ProbeXError> {
+    pub async fn write(
+        &self,
+        session_id: &str,
+        actor: &Actor,
+        bytes: Vec<u8>,
+    ) -> Result<Value, ProbeXError> {
         let session = self.session_or_err(session_id)?;
         let n = session.write(actor, bytes).await?;
         Ok(json!({ "ok": true, "bytes": n }))
     }
 
     /// `POST /api/serial/:id/send-script`
-    pub async fn send_script(&self, session_id: &str, actor: &Actor, body: &Value) -> Result<Value, ProbeXError> {
+    pub async fn send_script(
+        &self,
+        session_id: &str,
+        actor: &Actor,
+        body: &Value,
+    ) -> Result<Value, ProbeXError> {
         let session = self.session_or_err(session_id)?;
         let line_ending = probex_device::serial::normalize_line_ending(
-            body.get("lineEnding").and_then(Value::as_str).unwrap_or("crlf"),
+            body.get("lineEnding")
+                .and_then(Value::as_str)
+                .unwrap_or("crlf"),
         );
         let delay_ms = match body.get("delayMs").and_then(agent::value_f64) {
             Some(n) if n.is_finite() && n >= 0.0 => n,
@@ -417,7 +457,10 @@ impl ProbeXService {
         let mut bytes = 0;
         for (i, line) in lines.iter().enumerate() {
             bytes += session
-                .write_locked(actor, probex_device::serial::encode_text_payload(line, line_ending))
+                .write_locked(
+                    actor,
+                    probex_device::serial::encode_text_payload(line, line_ending),
+                )
                 .await?;
             if i + 1 < lines.len() && delay_ms > 0.0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
@@ -741,7 +784,16 @@ impl ProbeXService {
             "PROBEX_SESSION_TARGETS".into(),
             json!(serde_json::to_string(&session_targets).unwrap()),
         );
-        for key in ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "TMPDIR", "TEMP", "TMP"] {
+        for key in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+        ] {
             if let Ok(value) = std::env::var(key) {
                 env.insert(key.into(), json!(value));
             }
@@ -786,7 +838,8 @@ impl ProbeXService {
         for id in ids {
             self.remove_attachment(&id, "server_stopped");
         }
-        let sessions: Vec<Arc<Session>> = std::mem::take(&mut *self.inner.sessions.write().unwrap());
+        let sessions: Vec<Arc<Session>> =
+            std::mem::take(&mut *self.inner.sessions.write().unwrap());
         for session in sessions {
             session.stop();
         }

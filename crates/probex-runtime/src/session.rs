@@ -296,11 +296,9 @@ impl Session {
             Some(String::from_utf8_lossy(&bytes[..len.min(512)]).into_owned())
         };
         let result = match transport {
-            Transport::Serial(link) => {
-                tokio::task::spawn_blocking(move || link.write_all(&bytes))
-                    .await
-                    .map_err(|e| ProbeXError::app(format!("Serial writer panicked: {e}")))?
-            }
+            Transport::Serial(link) => tokio::task::spawn_blocking(move || link.write_all(&bytes))
+                .await
+                .map_err(|e| ProbeXError::app(format!("Serial writer panicked: {e}")))?,
             Transport::Remote(remote) => remote.write(bytes).await,
         };
         if let (Some(audit), Some(preview)) = (&self.audit, audit_preview) {
@@ -357,7 +355,15 @@ impl Session {
         });
         let obj = base.as_object_mut().unwrap();
         // JSON.stringify drops undefined; mirror that for fields a kind never sets.
-        for key in ["port", "baudrate", "bytesize", "parity", "stopbits", "lineEnding", "flowControl"] {
+        for key in [
+            "port",
+            "baudrate",
+            "bytesize",
+            "parity",
+            "stopbits",
+            "lineEnding",
+            "flowControl",
+        ] {
             if obj.get(key).is_some_and(Value::is_null) {
                 obj.remove(key);
             }
@@ -462,7 +468,13 @@ mod tests {
 
     #[test]
     fn log_tail_is_bounded() {
-        let session = Session::new("s".into(), SessionInfo::default(), EventBus::default(), None, None);
+        let session = Session::new(
+            "s".into(),
+            SessionInfo::default(),
+            EventBus::default(),
+            None,
+            None,
+        );
         let chunk = vec![b'x'; 1024 * 1024];
         for _ in 0..12 {
             session.ingest(&chunk);

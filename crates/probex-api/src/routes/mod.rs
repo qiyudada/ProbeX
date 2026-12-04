@@ -33,11 +33,20 @@ pub fn build(state: ApiState) -> Router {
         .route("/api/analysis/open-in-app", post(core::open_in_app))
         .route("/api/system/open-path", post(core::open_path))
         // profile / config / recent
-        .route("/api/profile", get(profile::get_profile).post(profile::save_profile))
+        .route(
+            "/api/profile",
+            get(profile::get_profile).post(profile::save_profile),
+        )
         .route("/api/config/export", get(profile::export_config))
         .route("/api/config/import", post(profile::import_config))
-        .route("/api/recent-sessions", get(profile::recent_list).delete(profile::recent_clear))
-        .route("/api/recent-sessions/{key}", put(profile::recent_update).delete(profile::recent_delete))
+        .route(
+            "/api/recent-sessions",
+            get(profile::recent_list).delete(profile::recent_clear),
+        )
+        .route(
+            "/api/recent-sessions/{key}",
+            put(profile::recent_update).delete(profile::recent_delete),
+        )
         .route("/api/tracker/report", post(profile::tracker_report))
         .route("/api/export/log", post(profile::export_log))
         .route("/api/log/save", post(profile::save_log))
@@ -48,7 +57,10 @@ pub fn build(state: ApiState) -> Router {
         .route("/api/hwinfo", get(devices::hwinfo))
         // sessions
         .route("/api/sessions", get(sessions::list))
-        .route("/api/sessions/{id}", get(sessions::detail).delete(sessions::remove))
+        .route(
+            "/api/sessions/{id}",
+            get(sessions::detail).delete(sessions::remove),
+        )
         .route("/api/serial/connect", post(sessions::connect_serial))
         .route("/api/serial/transfer-file", post(sessions::transfer_file))
         .route("/api/serial/{id}/send-text", post(sessions::send_text))
@@ -100,7 +112,10 @@ pub fn build(state: ApiState) -> Router {
         .route("/api/ssh/{id}/disconnect", post(remote::ssh_disconnect))
         .route("/api/telnet/connect", post(remote::telnet_connect))
         .route("/api/telnet/{id}/send-text", post(remote::telnet_send_text))
-        .route("/api/telnet/{id}/disconnect", post(remote::telnet_disconnect))
+        .route(
+            "/api/telnet/{id}/disconnect",
+            post(remote::telnet_disconnect),
+        )
         .route("/api/rdp/preview", post(remote::rdp_preview))
         .route("/api/ftp/{op}", post(remote::ftp_op))
         .route("/api/sftp/{op}", post(remote::sftp_op))
@@ -108,7 +123,10 @@ pub fn build(state: ApiState) -> Router {
         .route("/api/editor/test", post(remote::editor_test))
         .route("/api/editor/open", post(remote::editor_open))
         .fallback(not_found)
-        .layer(middleware::from_fn_with_state(state.clone(), crate::auth::gate))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::auth::gate,
+        ))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
@@ -116,6 +134,10 @@ pub fn build(state: ApiState) -> Router {
 async fn not_found(method: Method, uri: Uri) -> Response {
     json_response(
         StatusCode::NOT_FOUND,
-        &ProbeXError::new(ErrorCode::NotFound, format!("No route for {method} {}", uri.path())).to_payload(),
+        &ProbeXError::new(
+            ErrorCode::NotFound,
+            format!("No route for {method} {}", uri.path()),
+        )
+        .to_payload(),
     )
 }

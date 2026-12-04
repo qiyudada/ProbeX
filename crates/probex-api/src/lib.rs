@@ -96,7 +96,9 @@ pub async fn bind(preferred: u16) -> std::io::Result<tokio::net::TcpListener> {
 /// Serve the router on an already-bound listener.
 pub async fn serve(listener: tokio::net::TcpListener, state: ApiState) -> std::io::Result<()> {
     let port = listener.local_addr()?.port();
-    state.service.set_endpoint(format!("http://127.0.0.1:{port}"));
+    state
+        .service
+        .set_endpoint(format!("http://127.0.0.1:{port}"));
     axum::serve(listener, router(state)).await
 }
 

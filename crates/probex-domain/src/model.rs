@@ -202,14 +202,25 @@ pub struct AuditEvent {
 /// Replace secrets in a JSON argument object before it reaches the audit log.
 pub fn redact_args(value: &Value) -> Value {
     const SENSITIVE: [&str; 8] = [
-        "password", "passwd", "token", "secret", "privatekey", "private_key", "passphrase", "key",
+        "password",
+        "passwd",
+        "token",
+        "secret",
+        "privatekey",
+        "private_key",
+        "passphrase",
+        "key",
     ];
     match value {
         Value::Object(map) => Value::Object(
             map.iter()
                 .map(|(k, v)| {
                     let lower = k.to_ascii_lowercase().replace('-', "_");
-                    if SENSITIVE.iter().any(|s| lower == *s || lower.ends_with(&format!("_{s}")) || lower.ends_with(s) && s.len() > 3) {
+                    if SENSITIVE.iter().any(|s| {
+                        lower == *s
+                            || lower.ends_with(&format!("_{s}"))
+                            || lower.ends_with(s) && s.len() > 3
+                    }) {
                         (k.clone(), Value::String("***".into()))
                     } else {
                         (k.clone(), redact_args(v))
@@ -229,7 +240,9 @@ mod tests {
 
     #[test]
     fn redacts_nested_secrets() {
-        let out = redact_args(&json!({"host": "h", "password": "p", "nested": {"apiToken": "t", "privateKey": "k"}}));
+        let out = redact_args(
+            &json!({"host": "h", "password": "p", "nested": {"apiToken": "t", "privateKey": "k"}}),
+        );
         assert_eq!(out["host"], "h");
         assert_eq!(out["password"], "***");
         assert_eq!(out["nested"]["apiToken"], "***");

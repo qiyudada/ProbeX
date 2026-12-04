@@ -177,10 +177,14 @@ impl Approvals {
             let mut map = self.inner.lock().unwrap();
             let ids: Vec<String> = map
                 .iter()
-                .filter(|(_, e)| e.agent_id == agent_id && session_id.map_or(true, |s| e.session_id == s))
+                .filter(|(_, e)| {
+                    e.agent_id == agent_id && session_id.is_none_or(|s| e.session_id == s)
+                })
                 .map(|(k, _)| k.clone())
                 .collect();
-            ids.into_iter().filter_map(|id| map.remove(&id).map(|e| (id, e))).collect()
+            ids.into_iter()
+                .filter_map(|id| map.remove(&id).map(|e| (id, e)))
+                .collect()
         };
         for (request_id, mut entry) in pending {
             if let Some(tx) = entry.tx.take() {
@@ -197,7 +201,13 @@ impl Approvals {
     }
 
     pub fn release_all(&self, bus: &EventBus, reason: &str) {
-        let owners: Vec<String> = self.inner.lock().unwrap().values().map(|e| e.agent_id.clone()).collect();
+        let owners: Vec<String> = self
+            .inner
+            .lock()
+            .unwrap()
+            .values()
+            .map(|e| e.agent_id.clone())
+            .collect();
         for owner in owners {
             self.release(bus, &owner, None, reason);
         }
@@ -254,7 +264,8 @@ impl Collector {
     pub async fn collect(mut self) -> Collected {
         let deadline = Instant::now() + Duration::from_millis(self.options.duration_ms);
         let quiet_enabled = self.options.quiet_ms > 0 && self.options.until.is_none();
-        let mut quiet_deadline = quiet_enabled.then(|| Instant::now() + Duration::from_millis(self.options.quiet_ms));
+        let mut quiet_deadline =
+            quiet_enabled.then(|| Instant::now() + Duration::from_millis(self.options.quiet_ms));
         let mut buffer = Vec::new();
         let mut text_tail = String::new();
         let stopped_by = loop {
@@ -283,7 +294,8 @@ impl Collector {
                         }
                     }
                     if quiet_enabled {
-                        quiet_deadline = Some(Instant::now() + Duration::from_millis(self.options.quiet_ms));
+                        quiet_deadline =
+                            Some(Instant::now() + Duration::from_millis(self.options.quiet_ms));
                     }
                 }
                 Ok(None) => break "timeout",
@@ -315,7 +327,12 @@ fn session_port(session: &Session) -> (Value, Value) {
 }
 
 /// `POST /api/serial/:id/agent-exec`
-pub async fn agent_exec(session: &Arc<Session>, body: &Value, bus: &EventBus, approvals: &Approvals) -> Result<Value, ProbeXError> {
+pub async fn agent_exec(
+    session: &Arc<Session>,
+    body: &Value,
+    bus: &EventBus,
+    approvals: &Approvals,
+) -> Result<Value, ProbeXError> {
     let text = body.get("text").map(value_string).unwrap_or_default();
     let agent_id = body.get("agentId").map(value_string).unwrap_or_default();
     let hex_payload = match body.get("hex").map(value_string).filter(|s| !s.is_empty()) {
@@ -330,12 +347,17 @@ pub async fn agent_exec(session: &Arc<Session>, body: &Value, bus: &EventBus, ap
         None => text.clone(),
     };
     let gate_text = match &hex_payload {
-        Some(bytes) => format!("{text}\n{}", bytes.iter().map(|b| *b as char).collect::<String>()),
+        Some(bytes) => format!(
+            "{text}\n{}",
+            bytes.iter().map(|b| *b as char).collect::<String>()
+        ),
         None => text.clone(),
     };
     let risk = classify_command(&gate_text);
     if let Some(risk) = risk {
-        let (allowed, reason) = approvals.request(bus, &agent_id, &session.id, &display, risk).await;
+        let (allowed, reason) = approvals
+            .request(bus, &agent_id, &session.id, &display, risk)
+            .await;
         if !allowed {
             bus.publish(json!({
                 "type": "agent.command_denied",
@@ -355,16 +377,31 @@ pub async fn agent_exec(session: &Arc<Session>, body: &Value, bus: &EventBus, ap
             }));
         }
     }
-    let line_ending = body.get("lineEnding").map(value_string).unwrap_or_else(|| "crlf".into());
-    let payload = hex_payload.unwrap_or_else(|| probex_device::serial::encode_text_payload(&text, &line_ending));
+    let line_ending = body
+        .get("lineEnding")
+        .map(value_string)
+        .unwrap_or_else(|| "crlf".into());
+    let payload = hex_payload
+        .unwrap_or_else(|| probex_device::serial::encode_text_payload(&text, &line_ending));
     let read_response = body.get("readResponse") != Some(&Value::Bool(false));
     let collector = read_response.then(|| {
         Collector::open(
             session,
             CollectOptions {
-                quiet_ms: clamp_int(body.get("quietMs").unwrap_or(&Value::Null), 0, 10_000, 0) as u64,
-                duration_ms: clamp_int(body.get("responseTimeoutMs").unwrap_or(&json!(2000)), 100, 60_000, 2000) as u64,
-                max_bytes: clamp_int(body.get("maxBytes").unwrap_or(&json!(262144)), 256, 4 * 1024 * 1024, 262_144) as usize,
+                quiet_ms: clamp_int(body.get("quietMs").unwrap_or(&Value::Null), 0, 10_000, 0)
+                    as u64,
+                duration_ms: clamp_int(
+                    body.get("responseTimeoutMs").unwrap_or(&json!(2000)),
+                    100,
+                    60_000,
+                    2000,
+                ) as u64,
+                max_bytes: clamp_int(
+                    body.get("maxBytes").unwrap_or(&json!(262144)),
+                    256,
+                    4 * 1024 * 1024,
+                    262_144,
+                ) as usize,
                 until: None,
             },
         )
@@ -379,7 +416,11 @@ pub async fn agent_exec(session: &Arc<Session>, body: &Value, bus: &EventBus, ap
         "risk": risk_id,
     }));
     let (port, baudrate) = session_port(session);
-    let actor = Actor::Agent(if agent_id.is_empty() { "api".into() } else { agent_id.clone() });
+    let actor = Actor::Agent(if agent_id.is_empty() {
+        "api".into()
+    } else {
+        agent_id.clone()
+    });
     let written = match session.write(&actor, payload).await {
         Ok(n) => n,
         Err(err) => {
@@ -438,7 +479,11 @@ pub async fn agent_exec(session: &Arc<Session>, body: &Value, bus: &EventBus, ap
 
 /// `POST /api/serial/:id/agent-capture` — observe only, never writes.
 pub async fn agent_capture(session: &Arc<Session>, body: &Value) -> Result<Value, ProbeXError> {
-    let until = match body.get("untilPattern").map(value_string).filter(|s| !s.is_empty()) {
+    let until = match body
+        .get("untilPattern")
+        .map(value_string)
+        .filter(|s| !s.is_empty())
+    {
         Some(pattern) => Some(Regex::new(&pattern).map_err(|e| {
             ProbeXError::new(
                 ErrorCode::BadRequest,
@@ -458,7 +503,12 @@ pub async fn agent_capture(session: &Arc<Session>, body: &Value) -> Result<Value
         CollectOptions {
             quiet_ms: clamp_int(body.get("quietMs").unwrap_or(&Value::Null), 0, 10_000, 0) as u64,
             duration_ms: clamp_int(&duration_value, 100, 600_000, 5000) as u64,
-            max_bytes: clamp_int(body.get("maxBytes").unwrap_or(&json!(1024 * 1024)), 256, 8 * 1024 * 1024, 1024 * 1024) as usize,
+            max_bytes: clamp_int(
+                body.get("maxBytes").unwrap_or(&json!(1024 * 1024)),
+                256,
+                8 * 1024 * 1024,
+                1024 * 1024,
+            ) as usize,
             until,
         },
     )
@@ -479,7 +529,12 @@ pub async fn agent_capture(session: &Arc<Session>, body: &Value) -> Result<Value
 /// `POST /api/serial/:id/agent-session` — what the session is plus a tail.
 pub fn agent_session_info(session: &Session, body: &Value) -> Value {
     let (total, tail_bytes) = session.log_snapshot();
-    let wanted_bytes = clamp_int(body.get("tailBytes").unwrap_or(&Value::String("x".into())), 256, TAIL_MAX_BYTES, TAIL_DEFAULT_BYTES) as usize;
+    let wanted_bytes = clamp_int(
+        body.get("tailBytes").unwrap_or(&Value::String("x".into())),
+        256,
+        TAIL_MAX_BYTES,
+        TAIL_DEFAULT_BYTES,
+    ) as usize;
     let wanted_lines = match body.get("tailLines").and_then(value_f64) {
         Some(n) if n > 0.0 => clamp_int(&json!(n), 1, TAIL_MAX_LINES, 0) as usize,
         _ => 0,
@@ -587,12 +642,15 @@ impl Attachment {
     /// Only the three session routes, only for its own sessions, and only
     /// `agent-exec` for write attachments.
     pub fn allows_route(&self, method: &str, path: &str) -> bool {
-        static ROUTE: Lazy<Regex> =
-            Lazy::new(|| Regex::new(r"^/api/serial/([^/]+)/(agent-exec|agent-capture|agent-session)$").unwrap());
+        static ROUTE: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(r"^/api/serial/([^/]+)/(agent-exec|agent-capture|agent-session)$").unwrap()
+        });
         if method != "POST" {
             return false;
         }
-        let Some(caps) = ROUTE.captures(path) else { return false };
+        let Some(caps) = ROUTE.captures(path) else {
+            return false;
+        };
         let session = percent_decode(&caps[1]);
         if !self.session_ids.contains(&session) {
             return false;
@@ -628,7 +686,10 @@ mod tests {
     fn classifier_matches_legacy_patterns() {
         assert_eq!(classify_command("reboot").unwrap().pattern_id, "reboot");
         assert_eq!(classify_command("mtd write x").unwrap().pattern_id, "flash");
-        assert_eq!(classify_command("rm -rf /").unwrap().pattern_id, "destructive");
+        assert_eq!(
+            classify_command("rm -rf /").unwrap().pattern_id,
+            "destructive"
+        );
         assert!(classify_command("ls -la").is_none());
         assert!(classify_command("AT+CFUN=1").is_none());
     }
@@ -670,7 +731,14 @@ mod tests {
         let a2 = approvals.clone();
         let bus2 = bus.clone();
         let pending = tokio::spawn(async move {
-            a2.request(&bus2, "agt", "s1", "reboot", classify_command("reboot").unwrap()).await
+            a2.request(
+                &bus2,
+                "agt",
+                "s1",
+                "reboot",
+                classify_command("reboot").unwrap(),
+            )
+            .await
         });
         let request = loop {
             if let crate::bus::BusEvent::Json(v) = rx.recv().await.unwrap() {
@@ -678,27 +746,44 @@ mod tests {
             }
         };
         let id = request["requestId"].as_str().unwrap().to_string();
-        assert_eq!(approvals.answer(&id, "other", true)["reason"], "agent_mismatch");
+        assert_eq!(
+            approvals.answer(&id, "other", true)["reason"],
+            "agent_mismatch"
+        );
         assert_eq!(approvals.answer(&id, "agt", true)["allowed"], true);
         assert_eq!(pending.await.unwrap(), (true, "allowed".into()));
     }
 
     #[tokio::test]
     async fn capture_stops_on_pattern() {
-        let session = Session::new("s".into(), SessionInfo::default(), EventBus::default(), None, None);
+        let session = Session::new(
+            "s".into(),
+            SessionInfo::default(),
+            EventBus::default(),
+            None,
+            None,
+        );
         let s2 = session.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
             s2.ingest(b"booting...\r\n");
             s2.ingest(b"login: ");
         });
-        let result = agent_capture(&session, &json!({"untilPattern": "login:", "durationS": 5})).await.unwrap();
+        let result = agent_capture(&session, &json!({"untilPattern": "login:", "durationS": 5}))
+            .await
+            .unwrap();
         assert_eq!(result["stopped_by"], "until_pattern");
     }
 
     #[test]
     fn session_info_tail_lines() {
-        let session = Session::new("s".into(), SessionInfo::default(), EventBus::default(), None, None);
+        let session = Session::new(
+            "s".into(),
+            SessionInfo::default(),
+            EventBus::default(),
+            None,
+            None,
+        );
         session.ingest(b"a\nb\nc\n");
         let info = agent_session_info(&session, &json!({"tailLines": 2}));
         assert_eq!(info["tail"], "b\nc\n");
