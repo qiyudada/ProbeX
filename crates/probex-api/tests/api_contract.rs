@@ -196,3 +196,68 @@ async fn serial_session_end_to_end() {
     let (_, sessions, _) = call(&h, "GET", "/api/sessions", Some(TOKEN), None).await;
     assert_eq!(sessions["sessions"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn telnet_session_through_router() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(b"welcome\r\n# ").await.unwrap();
+        let mut buf = [0u8; 256];
+        loop {
+            let n = match sock.read(&mut buf).await { Ok(0) | Err(_) => break, Ok(n) => n };
+            sock.write_all(&buf[..n]).await.unwrap();
+        }
+    });
+    let h = harness();
+    let mut events = h.state.service.bus().subscribe();
+    let (status, session, _) = call(&h, "POST", "/api/telnet/connect", Some(TOKEN), Some(json!({"host": "127.0.0.1", "port": port, "command": "ls"}))).await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    assert_eq!(session["type"], "telnet");
+    assert!(session["sessionId"].as_str().unwrap().starts_with("tel_"));
+    let id = session["sessionId"].as_str().unwrap().to_string();
+    let (status, _, _) = call(&h, "POST", &format!("/api/telnet/{id}/send-text"), Some(TOKEN), Some(json!({"text": "hello\r\n"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut seen = String::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !seen.contains("hello") {
+        if let Ok(Ok(probex_runtime::BusEvent::Data { bytes, .. })) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
+            seen.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    assert!(seen.contains("welcome") && seen.contains("hello"), "{seen:?}");
+    let (status, _, _) = call(&h, "POST", &format!("/api/telnet/{id}/disconnect"), Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, recent, _) = call(&h, "GET", "/api/recent-sessions", Some(TOKEN), None).await;
+    assert_eq!(recent["recentSessions"][0]["type"], "telnet");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_transfer_runs_inside_held_session() {
+    let Some(pty) = socat() else { return };
+    let h = harness();
+    let (status, session, _) = call(&h, "POST", "/api/serial/connect", Some(TOKEN), Some(json!({"port": pty.a}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = session["sessionId"].as_str().unwrap().to_string();
+    let mut peer = std::fs::OpenOptions::new().read(true).write(true).open(&pty.b).unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(file.path(), &payload).unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut got = vec![0u8; 5000];
+        peer.read_exact(&mut got).unwrap();
+        got
+    });
+    let (status, _, sse) = call(&h, "POST", "/api/serial/transfer-file", Some(TOKEN), Some(json!({"port": pty.a, "path": file.path(), "protocol": "raw"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sse.contains("event: progress"), "{sse}");
+    assert!(sse.contains("event: done\ndata: {\"code\":0}"), "{sse}");
+    assert_eq!(reader.join().unwrap(), payload);
+    // The session survived the transfer and still owns the port.
+    let (_, sessions, _) = call(&h, "GET", "/api/sessions", Some(TOKEN), None).await;
+    assert_eq!(sessions["sessions"][0]["sessionId"], id);
+    assert_eq!(sessions["sessions"][0]["state"], "connected");
+}

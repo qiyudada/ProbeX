@@ -188,8 +188,13 @@ impl ProbeXService {
     }
 
     pub fn new_session(&self, info: SessionInfo) -> Arc<Session> {
+        self.new_session_prefixed("sess", info)
+    }
+
+    /// Session ids keep their legacy per-kind prefix (`sess_`, `ssh_`, `tel_`).
+    pub fn new_session_prefixed(&self, prefix: &str, info: SessionInfo) -> Arc<Session> {
         Session::new(
-            ids::new_id("sess"),
+            ids::new_id(prefix),
             info,
             self.inner.bus.clone(),
             self.inner.hooks.failure_matcher.clone(),
