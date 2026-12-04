@@ -261,3 +261,22 @@ async fn raw_transfer_runs_inside_held_session() {
     assert_eq!(sessions["sessions"][0]["sessionId"], id);
     assert_eq!(sessions["sessions"][0]["state"], "connected");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn device_routes_answer_on_this_machine() {
+    let h = harness();
+    let (status, ports, _) = call(&h, "GET", "/api/serial/ports?enrich=0", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{ports}");
+    assert!(ports["ports"].is_array(), "{ports}");
+    let (status, sig, _) = call(&h, "GET", "/api/usb/signature", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sig.get("supported").is_some());
+    let (status, tree, raw) = call(&h, "GET", "/api/usb/tree", Some(TOKEN), None).await;
+    assert!(status == StatusCode::OK || status == StatusCode::INTERNAL_SERVER_ERROR, "{raw}");
+    if status == StatusCode::OK {
+        assert!(tree.is_object());
+    }
+    let (status, _, text) = call(&h, "GET", "/api/hwinfo?format=markdown", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!text.is_empty());
+}
