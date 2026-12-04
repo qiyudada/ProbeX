@@ -1,0 +1,121 @@
+//! Route table. Paths, methods and payloads match app-server.js.
+
+pub mod agent;
+pub mod ai;
+pub mod analysis;
+pub mod core;
+pub mod devices;
+pub mod iperf;
+pub mod profile;
+pub mod remote;
+pub mod sessions;
+
+use axum::extract::DefaultBodyLimit;
+use axum::http::{Method, StatusCode, Uri};
+use axum::middleware;
+use axum::response::Response;
+use axum::routing::{delete, get, post, put};
+use axum::Router;
+use probex_domain::{ErrorCode, ProbeXError};
+
+use crate::body::json_response;
+use crate::{ApiState, MAX_BODY_BYTES};
+
+pub fn build(state: ApiState) -> Router {
+    Router::new()
+        .route("/ws", get(crate::ws::upgrade))
+        // core
+        .route("/api/health", get(core::health))
+        .route("/api/capabilities", get(core::capabilities))
+        .route("/api/contexts", get(core::list_contexts))
+        .route("/api/context/import", post(core::import_context))
+        .route("/api/context/{kind}", post(core::import_context_kind))
+        .route("/api/analysis/open-in-app", post(core::open_in_app))
+        .route("/api/system/open-path", post(core::open_path))
+        // profile / config / recent
+        .route("/api/profile", get(profile::get_profile).post(profile::save_profile))
+        .route("/api/config/export", get(profile::export_config))
+        .route("/api/config/import", post(profile::import_config))
+        .route("/api/recent-sessions", get(profile::recent_list).delete(profile::recent_clear))
+        .route("/api/recent-sessions/{key}", put(profile::recent_update).delete(profile::recent_delete))
+        .route("/api/tracker/report", post(profile::tracker_report))
+        .route("/api/export/log", post(profile::export_log))
+        .route("/api/log/save", post(profile::save_log))
+        // devices
+        .route("/api/serial/ports", get(devices::serial_ports))
+        .route("/api/usb/signature", get(devices::usb_signature))
+        .route("/api/usb/tree", get(devices::usb_tree))
+        .route("/api/hwinfo", get(devices::hwinfo))
+        // sessions
+        .route("/api/sessions", get(sessions::list))
+        .route("/api/sessions/{id}", get(sessions::detail).delete(sessions::remove))
+        .route("/api/serial/connect", post(sessions::connect_serial))
+        .route("/api/serial/transfer-file", post(sessions::transfer_file))
+        .route("/api/serial/{id}/send-text", post(sessions::send_text))
+        .route("/api/serial/{id}/send-hex", post(sessions::send_hex))
+        .route("/api/serial/{id}/send-raw", post(sessions::send_raw))
+        .route("/api/serial/{id}/send-script", post(sessions::send_script))
+        .route("/api/serial/{id}/send-file", post(sessions::send_file))
+        .route("/api/serial/{id}/capture", post(sessions::capture))
+        .route("/api/serial/{id}/disconnect", post(sessions::disconnect))
+        .route("/api/serial/{id}/modem", post(sessions::modem_lines))
+        .route("/api/serial/{id}/agent-exec", post(agent::exec))
+        .route("/api/serial/{id}/agent-capture", post(agent::capture))
+        .route("/api/serial/{id}/agent-session", post(agent::session_info))
+        // agents and MCP
+        .route("/api/agent/run", post(agent::run))
+        .route("/api/agent/{id}/stop", post(agent::stop))
+        .route("/api/agent/{id}/confirm", post(agent::confirm))
+        .route("/api/mcp/info", get(agent::mcp_info))
+        .route("/api/mcp/config", post(agent::mcp_config))
+        .route("/api/mcp/attachments", get(agent::attachments))
+        .route("/api/mcp/attach", post(agent::attach))
+        .route("/api/mcp/attach/{id}/config", get(agent::attach_config))
+        .route("/api/mcp/attach/{id}", delete(agent::detach))
+        // analysis
+        .route("/api/analysis/build-prompt", post(analysis::build_prompt))
+        .route("/api/analysis/scan-log", post(analysis::scan_log))
+        .route("/api/observe/parse-config", post(analysis::observe_parse))
+        .route("/api/observe/run", post(analysis::observe_run))
+        .route("/api/sms/encode", post(analysis::sms_encode))
+        .route("/api/sms/decode", post(analysis::sms_decode))
+        // AI assistant
+        .route("/api/ai/status", get(ai::status))
+        .route("/api/ai/local/status", get(ai::local_status))
+        .route("/api/ai/local/pull", post(ai::local_pull))
+        .route("/api/ai/local/models", delete(ai::local_delete))
+        .route("/api/ai/ask", post(ai::ask))
+        // iperf
+        .route("/api/iperf/status", get(iperf::status))
+        .route("/api/iperf/run", post(iperf::run))
+        .route("/api/iperf/stream", post(iperf::stream))
+        .route("/api/iperf/probe", post(iperf::probe))
+        .route("/api/iperf/report", post(iperf::report))
+        .route("/api/iperf/save-report", post(iperf::save_report))
+        // remote protocols and editor
+        .route("/api/ssh/connect", post(remote::ssh_connect))
+        .route("/api/ssh/cwd", post(remote::ssh_cwd))
+        .route("/api/ssh/{id}/send-text", post(remote::ssh_send_text))
+        .route("/api/ssh/{id}/resize", post(remote::resize))
+        .route("/api/ssh/{id}/disconnect", post(remote::ssh_disconnect))
+        .route("/api/telnet/connect", post(remote::telnet_connect))
+        .route("/api/telnet/{id}/send-text", post(remote::telnet_send_text))
+        .route("/api/telnet/{id}/disconnect", post(remote::telnet_disconnect))
+        .route("/api/rdp/preview", post(remote::rdp_preview))
+        .route("/api/ftp/{op}", post(remote::ftp_op))
+        .route("/api/sftp/{op}", post(remote::sftp_op))
+        .route("/api/editor/detect", get(remote::editor_detect))
+        .route("/api/editor/test", post(remote::editor_test))
+        .route("/api/editor/open", post(remote::editor_open))
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(state.clone(), crate::auth::gate))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(state)
+}
+
+async fn not_found(method: Method, uri: Uri) -> Response {
+    json_response(
+        StatusCode::NOT_FOUND,
+        &ProbeXError::new(ErrorCode::NotFound, format!("No route for {method} {}", uri.path())).to_payload(),
+    )
+}

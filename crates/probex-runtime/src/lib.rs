@@ -1,1 +1,944 @@
-//! placeholder
+//! probeX runtime: the single business entry point (`ProbeXService`).
+//!
+//! Tauri commands, the HTTP/WS compatibility API, the MCP server and the CLI
+//! all call into this service; none of them talks to a device directly.
+//! Collaborators that live in other crates (storage, analysis) are injected
+//! through [`Hooks`], so this crate stays a thin, testable orchestrator.
+
+pub mod agent;
+pub mod audit;
+pub mod bus;
+pub mod capture;
+pub mod ids;
+pub mod session;
+pub mod tasks;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+
+use probex_device::serial::{SerialEvent, SerialLink, SerialOptions};
+use probex_domain::{Actor, ErrorCode, ProbeXError};
+use serde_json::{json, Map, Value};
+
+pub use agent::{Approvals, Attachment};
+pub use audit::AuditSink;
+pub use bus::{BusEvent, EventBus};
+pub use capture::{CaptureBackend, CaptureHandle, RawFileBackend};
+pub use session::{FailureMatcher, RemoteTransport, Session, SessionInfo, Transport};
+pub use tasks::{AgentTasks, McpLauncher};
+
+/// Directories the service works in.
+#[derive(Debug, Clone)]
+pub struct CoreConfig {
+    /// Writable per-user data (profile, token, mcp configs, sessions).
+    pub user_data_dir: PathBuf,
+    /// Project root (where `.mcp.json` goes); the cwd for external agents.
+    pub project_dir: PathBuf,
+    /// Runtime artifacts (`captures/`, `logs/`, `reports/`, ...).
+    pub output_dir: PathBuf,
+    pub api_token: String,
+}
+
+pub type CaptureFactory = Arc<
+    dyn Fn(&str, &str, &Value) -> std::io::Result<(PathBuf, PathBuf, Box<dyn CaptureBackend>)>
+        + Send
+        + Sync,
+>;
+
+/// Collaborators injected by the composition root.
+#[derive(Clone, Default)]
+pub struct Hooks {
+    /// Record a connection in the Recent list (`addRecentSession`).
+    pub recent_add: Option<Arc<dyn Fn(&Value) + Send + Sync>>,
+    /// Drop a connection from the Recent list (`removeRecentSession`).
+    pub recent_remove: Option<Arc<dyn Fn(&Value) + Send + Sync>>,
+    /// Live failure-pattern matcher.
+    pub failure_matcher: Option<FailureMatcher>,
+    /// Build the capture backend for a session: `(session_id, kind, meta)`
+    /// returns `(capture_dir, raw_path, backend)`.
+    pub capture_factory: Option<CaptureFactory>,
+    pub audit: Option<AuditSink>,
+    /// How external agents launch our MCP server.
+    pub mcp_launcher: Option<McpLauncher>,
+}
+
+struct Inner {
+    config: CoreConfig,
+    hooks: Hooks,
+    bus: EventBus,
+    sessions: RwLock<Vec<Arc<Session>>>,
+    contexts: Mutex<Vec<(String, Value)>>,
+    approvals: Approvals,
+    attachments: Mutex<Vec<Attachment>>,
+    agents: AgentTasks,
+    endpoint: RwLock<String>,
+}
+
+/// Cheap to clone; all state is shared.
+#[derive(Clone)]
+pub struct ProbeXService {
+    inner: Arc<Inner>,
+}
+
+/// Who presented a token.
+#[derive(Debug, Clone)]
+pub enum Caller {
+    Master,
+    Attachment(Box<Attachment>),
+    Anonymous,
+}
+
+impl ProbeXService {
+    pub fn new(config: CoreConfig, hooks: Hooks) -> Self {
+        let _ = std::fs::create_dir_all(&config.user_data_dir);
+        Self {
+            inner: Arc::new(Inner {
+                config,
+                hooks,
+                bus: EventBus::default(),
+                sessions: RwLock::new(Vec::new()),
+                contexts: Mutex::new(Vec::new()),
+                approvals: Approvals::default(),
+                attachments: Mutex::new(Vec::new()),
+                agents: AgentTasks::default(),
+                endpoint: RwLock::new(String::new()),
+            }),
+        }
+    }
+
+    pub fn config(&self) -> &CoreConfig {
+        &self.inner.config
+    }
+
+    pub fn hooks(&self) -> &Hooks {
+        &self.inner.hooks
+    }
+
+    pub fn bus(&self) -> &EventBus {
+        &self.inner.bus
+    }
+
+    pub fn approvals(&self) -> &Approvals {
+        &self.inner.approvals
+    }
+
+    pub fn agents(&self) -> &AgentTasks {
+        &self.inner.agents
+    }
+
+    pub fn set_endpoint(&self, endpoint: String) {
+        *self.inner.endpoint.write().unwrap() = endpoint;
+    }
+
+    pub fn endpoint(&self) -> String {
+        self.inner.endpoint.read().unwrap().clone()
+    }
+
+    pub fn audit(&self, actor: &Actor, action: &str, session_id: Option<&str>, args: Value, result: &str) {
+        if let Some(audit) = &self.inner.hooks.audit {
+            audit.record(
+                actor,
+                action,
+                session_id,
+                probex_domain::redact_args(&args),
+                result.to_string(),
+            );
+        }
+    }
+
+    // ── Authorization ────────────────────────────────────────────────────
+
+    pub fn authorize(&self, presented: Option<&str>) -> Caller {
+        let Some(presented) = presented.filter(|p| !p.is_empty()) else {
+            return Caller::Anonymous;
+        };
+        if constant_time_eq(self.inner.config.api_token.as_bytes(), presented.as_bytes()) {
+            return Caller::Master;
+        }
+        self.prune_expired_attachments();
+        let attachments = self.inner.attachments.lock().unwrap();
+        attachments
+            .iter()
+            .find(|a| constant_time_eq(a.token.as_bytes(), presented.as_bytes()))
+            .cloned()
+            .map(|a| Caller::Attachment(Box::new(a)))
+            .unwrap_or(Caller::Anonymous)
+    }
+
+    // ── Sessions ─────────────────────────────────────────────────────────
+
+    pub fn sessions(&self) -> Vec<Arc<Session>> {
+        self.inner.sessions.read().unwrap().clone()
+    }
+
+    pub fn session(&self, id: &str) -> Option<Arc<Session>> {
+        self.inner
+            .sessions
+            .read()
+            .unwrap()
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+    }
+
+    pub fn session_or_err(&self, id: &str) -> Result<Arc<Session>, ProbeXError> {
+        self.session(id).ok_or_else(|| {
+            ProbeXError::new(ErrorCode::SessionNotFound, format!("Session not found: {id}"))
+        })
+    }
+
+    pub fn new_session(&self, info: SessionInfo) -> Arc<Session> {
+        Session::new(
+            ids::new_id("sess"),
+            info,
+            self.inner.bus.clone(),
+            self.inner.hooks.failure_matcher.clone(),
+            self.inner.hooks.audit.clone(),
+        )
+    }
+
+    /// Register a session and announce its state.
+    pub fn register_session(&self, session: Arc<Session>) {
+        self.inner.sessions.write().unwrap().push(session.clone());
+        self.inner.bus.publish(json!({
+            "type": "session.state",
+            "sessionId": session.id,
+            "state": session.state(),
+        }));
+    }
+
+    /// Attach the lossless capture writer to a session.
+    pub fn start_capture(&self, session: &Arc<Session>, meta: &Value) {
+        let Some(factory) = &self.inner.hooks.capture_factory else {
+            return;
+        };
+        match factory(&session.id, &session.kind(), meta) {
+            Ok((dir, raw, backend)) => {
+                let bus = self.inner.bus.clone();
+                let sid = session.id.clone();
+                session.set_capture(CaptureHandle::start(dir, raw, backend, move |message| {
+                    bus.publish(json!({ "type": "session.stderr", "sessionId": sid, "message": message }));
+                }));
+            }
+            Err(err) => session.notice(&format!("Capture disabled: {err}")),
+        }
+    }
+
+    pub fn recent_add(&self, entry: &Value) {
+        if let Some(hook) = &self.inner.hooks.recent_add {
+            hook(entry);
+        }
+    }
+
+    /// `POST /api/serial/connect`
+    pub fn connect_serial(&self, body: &Value) -> Result<Value, ProbeXError> {
+        let port = required_string(body.get("port"), "port")?;
+        let baudrate = number_or(body.get("baudrate"), 115_200.0) as u32;
+        let bytesize = number_or(body.get("bytesize"), 8.0) as u8;
+        let parity = match body.get("parity") {
+            Some(Value::String(s)) if !s.is_empty() => s.clone(),
+            _ => "N".into(),
+        };
+        let stopbits = number_or(body.get("stopbits"), 1.0);
+        let line_ending = probex_device::serial::normalize_line_ending(
+            body.get("lineEnding").and_then(Value::as_str).unwrap_or("crlf"),
+        );
+        let flag = |key: &str| body.get(key) == Some(&Value::Bool(true));
+        let tri = |key: &str| body.get(key).and_then(Value::as_bool);
+        let flow_control =
+            json!({ "xonxoff": flag("xonxoff"), "rtscts": flag("rtscts"), "dsrdtr": flag("dsrdtr") });
+
+        let session = self.new_session(SessionInfo {
+            kind: "serial".into(),
+            state: "connecting".into(),
+            port: Some(port.clone()),
+            baudrate: Some(baudrate),
+            bytesize: Some(bytesize),
+            parity: Some(parity.clone()),
+            stopbits: Some(stopbits),
+            line_ending: Some(line_ending.into()),
+            flow_control: Some(flow_control.clone()),
+            started_at: ids::now_iso(),
+            ..Default::default()
+        });
+
+        let options = SerialOptions {
+            port: port.clone(),
+            baudrate,
+            bytesize,
+            parity: parity.clone(),
+            stopbits: stopbits as f32,
+            xonxoff: flag("xonxoff"),
+            rtscts: flag("rtscts"),
+            dsrdtr: flag("dsrdtr"),
+            dtr: tri("dtr"),
+            rts: tri("rts"),
+        };
+        let weak = Arc::downgrade(&session);
+        let link = SerialLink::open(
+            options,
+            Box::new(move |event| {
+                let Some(session) = weak.upgrade() else {
+                    return;
+                };
+                match event {
+                    SerialEvent::Data(bytes) => session.ingest(&bytes),
+                    SerialEvent::Notice(message) => session.notice(&format!("{message}\n")),
+                    SerialEvent::Closed { code, message } => {
+                        if !message.is_empty() {
+                            session.notice(&format!("{message}\n"));
+                        }
+                        let state = if code == 0 { "closed" } else { "failed" };
+                        let mut extra = Map::new();
+                        extra.insert("code".into(), json!(code));
+                        extra.insert("message".into(), json!(session.info().last_error));
+                        session.update_info(|info| info.exit_code = Some(code));
+                        session.set_state(state, Some(extra));
+                    }
+                }
+            }),
+        )?;
+        self.start_capture(
+            &session,
+            &json!({ "type": "serial", "port": port, "baudrate": baudrate, "sessionId": session.id }),
+        );
+        session.set_transport(Transport::Serial(link));
+        session.update_info(|info| info.state = "connected".into());
+        self.register_session(session.clone());
+        self.audit(&Actor::Ui, "session.open", Some(&session.id), json!({ "type": "serial", "port": port, "baudrate": baudrate }), "ok");
+        self.recent_add(&json!({
+            "type": "serial",
+            "port": port,
+            "baudrate": baudrate,
+            "bytesize": bytesize,
+            "parity": parity,
+            "stopbits": json_number(stopbits),
+            "lineEnding": line_ending,
+            "flowControl": flow_control,
+            "lastSessionId": session.id,
+        }));
+        Ok(session.public())
+    }
+
+    /// `POST /api/<kind>/:id/disconnect` — stop, forget, revoke.
+    pub fn disconnect(&self, session_id: &str) -> Result<(), ProbeXError> {
+        let session = self.session_or_err(session_id)?;
+        self.remove_session(&session, "session_closed");
+        Ok(())
+    }
+
+    /// `DELETE /api/sessions/:id` — also removes the Recent entry.
+    pub fn delete_session(&self, session_id: &str) -> Value {
+        let Some(session) = self.session(session_id) else {
+            return json!({ "ok": true, "alreadyGone": true });
+        };
+        self.remove_session(&session, "session_deleted");
+        if let Some(hook) = &self.inner.hooks.recent_remove {
+            let info = session.info();
+            hook(&json!({
+                "type": info.kind,
+                "port": info.port,
+                "baudrate": info.baudrate,
+                "host": info.host,
+                "sshPort": if info.kind == "ssh" { json!(info.remote_port) } else { Value::Null },
+                "telnetPort": if info.kind == "telnet" { json!(info.remote_port) } else { Value::Null },
+                "username": info.username,
+            }));
+        }
+        json!({ "ok": true })
+    }
+
+    fn remove_session(&self, session: &Arc<Session>, reason: &str) {
+        let stopping = session.clone();
+        // Stopping joins the reader thread; keep that off async workers.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(move || stopping.stop());
+            }
+            Err(_) => stopping.stop(),
+        }
+        self.inner
+            .sessions
+            .write()
+            .unwrap()
+            .retain(|s| s.id != session.id);
+        self.detach_session_attachments(&session.id, reason);
+        self.inner
+            .agents
+            .stop_for_session(&session.id, &self.inner.bus, &self.inner.approvals);
+        self.audit(&Actor::Ui, "session.close", Some(&session.id), json!({ "reason": reason }), "ok");
+        self.inner.bus.publish(json!({
+            "type": "session.state",
+            "sessionId": session.id,
+            "state": "disconnected",
+        }));
+    }
+
+    /// Text/hex/raw writes from the UI or the master-token API.
+    pub async fn write(&self, session_id: &str, actor: &Actor, bytes: Vec<u8>) -> Result<Value, ProbeXError> {
+        let session = self.session_or_err(session_id)?;
+        let n = session.write(actor, bytes).await?;
+        Ok(json!({ "ok": true, "bytes": n }))
+    }
+
+    /// `POST /api/serial/:id/send-script`
+    pub async fn send_script(&self, session_id: &str, actor: &Actor, body: &Value) -> Result<Value, ProbeXError> {
+        let session = self.session_or_err(session_id)?;
+        let line_ending = probex_device::serial::normalize_line_ending(
+            body.get("lineEnding").and_then(Value::as_str).unwrap_or("crlf"),
+        );
+        let delay_ms = match body.get("delayMs").and_then(agent::value_f64) {
+            Some(n) if n.is_finite() && n >= 0.0 => n,
+            _ => 200.0,
+        };
+        let lines: Vec<String> = body
+            .get("lines")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(agent::value_string)
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if lines.is_empty() {
+            return Err(ProbeXError::bad_request(
+                "send-script requires non-empty lines array",
+            ));
+        }
+        // One lock for the whole script: another writer cannot slip a frame
+        // between two lines of a sequence the user meant to run together.
+        let _guard = session.lock_writes().await;
+        let mut bytes = 0;
+        for (i, line) in lines.iter().enumerate() {
+            bytes += session
+                .write_locked(actor, probex_device::serial::encode_text_payload(line, line_ending))
+                .await?;
+            if i + 1 < lines.len() && delay_ms > 0.0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "lines": lines.len(),
+            "bytes": bytes,
+            "delayMs": json_number(delay_ms),
+            "lineEnding": line_ending,
+        }))
+    }
+
+    // ── Contexts ─────────────────────────────────────────────────────────
+
+    pub fn import_context(&self, kind: String, record: Value, path: Value) -> Value {
+        let context_id = ids::new_id("ctx");
+        let mut record = record;
+        record["contextId"] = json!(context_id);
+        self.inner
+            .contexts
+            .lock()
+            .unwrap()
+            .push((context_id.clone(), record));
+        self.inner.bus.publish(json!({
+            "type": "context.received",
+            "contextId": context_id,
+            "kind": kind,
+            "path": if path.is_null() { json!("") } else { path },
+        }));
+        json!({ "contextId": context_id, "accepted": true })
+    }
+
+    pub fn contexts(&self) -> Vec<Value> {
+        self.inner
+            .contexts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
+    pub fn context(&self, id: &str) -> Option<Value> {
+        self.inner
+            .contexts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, v)| v.clone())
+    }
+
+    // ── Attachments ──────────────────────────────────────────────────────
+
+    pub fn attachments(&self) -> Vec<Attachment> {
+        self.prune_expired_attachments();
+        self.inner.attachments.lock().unwrap().clone()
+    }
+
+    pub fn attachment(&self, attach_id: &str) -> Option<Attachment> {
+        self.attachments()
+            .into_iter()
+            .find(|a| a.attach_id == attach_id)
+    }
+
+    pub fn touch_attachment(&self, attach_id: &str) {
+        let mut list = self.inner.attachments.lock().unwrap();
+        if let Some(a) = list.iter_mut().find(|a| a.attach_id == attach_id) {
+            a.last_used_at = Some(ids::now_iso());
+            a.tool_calls += 1;
+        }
+    }
+
+    pub fn prune_expired_attachments(&self) {
+        let now = chrono::Utc::now();
+        let expired: Vec<String> = self
+            .inner
+            .attachments
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.expires_at <= now)
+            .map(|a| a.attach_id.clone())
+            .collect();
+        for id in expired {
+            self.remove_attachment(&id, "expired");
+        }
+    }
+
+    pub fn remove_attachment(&self, attach_id: &str, reason: &str) -> bool {
+        let removed = {
+            let mut list = self.inner.attachments.lock().unwrap();
+            let index = list.iter().position(|a| a.attach_id == attach_id);
+            index.map(|i| list.remove(i))
+        };
+        let Some(attachment) = removed else {
+            return false;
+        };
+        let approval_reason = match reason {
+            "expired" => "attachment_expired",
+            "server_stopped" => "server_stopped",
+            _ => "attachment_detached",
+        };
+        for sid in &attachment.session_ids {
+            self.inner
+                .approvals
+                .release(&self.inner.bus, attach_id, Some(sid), approval_reason);
+        }
+        let _ = std::fs::remove_file(&attachment.config_path);
+        self.audit(
+            &Actor::Ui,
+            "mcp.detach",
+            Some(&attachment.session_id),
+            json!({ "attachId": attach_id, "reason": reason }),
+            "ok",
+        );
+        self.inner.bus.publish(json!({
+            "type": "agent.detached",
+            "attachId": attach_id,
+            "sessionId": attachment.session_id,
+            "sessionIds": attachment.session_ids,
+            "reason": reason,
+        }));
+        true
+    }
+
+    fn detach_session_attachments(&self, session_id: &str, reason: &str) {
+        let ids: Vec<String> = self
+            .inner
+            .attachments
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.session_ids.iter().any(|s| s == session_id))
+            .map(|a| a.attach_id.clone())
+            .collect();
+        for id in ids {
+            self.remove_attachment(&id, reason);
+        }
+    }
+
+    pub fn write_attachment_holder(&self, session_ids: &[String]) -> Option<String> {
+        self.inner
+            .attachments
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|a| a.mode == "write" && a.session_ids.iter().any(|id| session_ids.contains(id)))
+            .map(|a| a.attach_id.clone())
+    }
+
+    /// `POST /api/mcp/attach` (master token only).
+    pub fn attach(&self, body: &Value) -> Result<Value, ProbeXError> {
+        let session_id = agent::value_string(body.get("sessionId").unwrap_or(&Value::Null));
+        let session = self.session_or_err(&session_id)?;
+        if session.kind() != "serial" {
+            return Err(ProbeXError::new(
+                ErrorCode::AttachUnsupportedSession,
+                format!(
+                    "External MCP attach currently supports serial sessions only (session is \"{}\")",
+                    session.kind()
+                ),
+            ));
+        }
+        if session.state() != "connected" {
+            return Err(ProbeXError::new(
+                ErrorCode::SessionNotConnected,
+                format!(
+                    "Session {session_id} is not connected (state: {})",
+                    session.state()
+                ),
+            ));
+        }
+        let mut targets: Vec<Arc<Session>> = self
+            .sessions()
+            .into_iter()
+            .filter(|s| s.kind() == "serial" && s.state() == "connected")
+            .collect();
+        targets.sort_by_key(|s| s.id != session_id);
+        let target_ids: Vec<String> = targets.iter().map(|s| s.id.clone()).collect();
+        let mode = if body.get("mode").and_then(Value::as_str) == Some("write") {
+            "write"
+        } else {
+            "read"
+        };
+        let label = {
+            let text = agent::value_string(body.get("label").unwrap_or(&Value::Null));
+            let trimmed: String = text.trim().chars().take(80).collect();
+            if trimmed.is_empty() {
+                "external agent".to_string()
+            } else {
+                trimmed
+            }
+        };
+        let ttl = agent::clamp_int(
+            body.get("ttlMinutes").unwrap_or(&Value::String("x".into())),
+            agent::ATTACH_MIN_TTL_MIN,
+            agent::ATTACH_MAX_TTL_MIN,
+            agent::ATTACH_DEFAULT_TTL_MIN,
+        );
+        self.prune_expired_attachments();
+        if mode == "write" {
+            if let Some((agent_id, held)) = self.inner.agents.holder_of(&target_ids) {
+                return Err(ProbeXError::new(
+                    ErrorCode::SessionBusy,
+                    format!("An internal agent task ({agent_id}) already holds session {held}; stop it before attaching an external agent"),
+                ));
+            }
+            if let Some(existing) = self.write_attachment_holder(&target_ids) {
+                return Err(ProbeXError::new(
+                    ErrorCode::AttachExists,
+                    format!("Attachment {existing} already has write access to one or more connected serial sessions; detach it first"),
+                ));
+            }
+        }
+        let attach_id = ids::new_id("atc");
+        let token = new_attachment_token();
+        let (config_path, config) = self.write_routed_mcp_config(
+            &format!("attach_{attach_id}"),
+            &attach_id,
+            &targets,
+            &session_id,
+            &token,
+        )?;
+        let now = chrono::Utc::now();
+        let attachment = Attachment {
+            attach_id: attach_id.clone(),
+            session_id: session_id.clone(),
+            session_ids: target_ids.clone(),
+            mode: mode.into(),
+            label: label.clone(),
+            token: token.clone(),
+            created_at: now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            expires_at: now + chrono::Duration::minutes(ttl),
+            last_used_at: None,
+            tool_calls: 0,
+            config_path: config_path.clone(),
+        };
+        self.inner
+            .attachments
+            .lock()
+            .unwrap()
+            .push(attachment.clone());
+        self.audit(
+            &Actor::Ui,
+            "mcp.attach",
+            Some(&session_id),
+            json!({ "attachId": attach_id, "mode": mode, "sessions": target_ids }),
+            "ok",
+        );
+        self.inner.bus.publish(json!({
+            "type": "agent.attached",
+            "attachId": attach_id,
+            "sessionId": session_id,
+            "sessionIds": target_ids,
+            "mode": mode,
+            "label": label,
+            "expiresAt": attachment.public()["expiresAt"],
+        }));
+        Ok(json!({
+            "ok": true,
+            "attachment": attachment.public(),
+            "config": config,
+            "configPath": config_path.display().to_string(),
+            "command": agent::attach_command(&config_path),
+            "token": token,
+        }))
+    }
+
+    /// The routed MCP config: our own executable in `mcp` mode, pointed at the
+    /// running app with a scoped token passed through the environment (argv
+    /// is world-readable via `ps`).
+    pub fn write_routed_mcp_config(
+        &self,
+        file_stem: &str,
+        agent_id: &str,
+        targets: &[Arc<Session>],
+        current_session_id: &str,
+        token: &str,
+    ) -> Result<(PathBuf, Value), ProbeXError> {
+        let launcher = self
+            .inner
+            .hooks
+            .mcp_launcher
+            .clone()
+            .unwrap_or_else(McpLauncher::current_exe);
+        let current = targets
+            .iter()
+            .find(|s| s.id == current_session_id)
+            .or_else(|| targets.first())
+            .ok_or_else(|| ProbeXError::bad_request("No session to route to"))?;
+        let info = current.info();
+        let mut args = launcher.prefix_args.clone();
+        args.extend([
+            "mcp".to_string(),
+            "--session-endpoint".into(),
+            self.endpoint(),
+            "--session-id".into(),
+            current.id.clone(),
+            "--agent-id".into(),
+            agent_id.to_string(),
+        ]);
+        if let Some(port) = &info.port {
+            args.extend(["--session-port".into(), port.clone()]);
+        }
+        if let Some(baud) = info.baudrate {
+            args.extend(["--session-baud".into(), baud.to_string()]);
+        }
+        let session_targets: Vec<Value> = targets
+            .iter()
+            .map(|s| {
+                let i = s.info();
+                json!({ "session_id": s.id, "port": i.port.unwrap_or_default(), "baudrate": i.baudrate })
+            })
+            .collect();
+        let mut env = Map::new();
+        env.insert("PROBEX_SESSION_TOKEN".into(), json!(token));
+        env.insert(
+            "PROBEX_SESSION_TARGETS".into(),
+            json!(serde_json::to_string(&session_targets).unwrap()),
+        );
+        for key in ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "TMPDIR", "TEMP", "TMP"] {
+            if let Ok(value) = std::env::var(key) {
+                env.insert(key.into(), json!(value));
+            }
+        }
+        let config = json!({
+            "mcpServers": {
+                "probex": {
+                    "type": "stdio",
+                    "command": launcher.command,
+                    "args": args,
+                    "env": env,
+                    "alwaysLoad": true,
+                }
+            }
+        });
+        let dir = self.inner.config.user_data_dir.join("mcp");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{file_stem}.json"));
+        write_private(
+            &path,
+            format!("{}\n", serde_json::to_string_pretty(&config).unwrap()).as_bytes(),
+        )?;
+        Ok((path, config))
+    }
+
+    /// Stop everything: agents, approvals, attachments, sessions.
+    pub fn shutdown(&self) {
+        self.inner
+            .agents
+            .stop_all(&self.inner.bus, &self.inner.approvals);
+        self.inner
+            .approvals
+            .release_all(&self.inner.bus, "server_stopped");
+        let ids: Vec<String> = self
+            .inner
+            .attachments
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a.attach_id.clone())
+            .collect();
+        for id in ids {
+            self.remove_attachment(&id, "server_stopped");
+        }
+        let sessions: Vec<Arc<Session>> = std::mem::take(&mut *self.inner.sessions.write().unwrap());
+        for session in sessions {
+            session.stop();
+        }
+    }
+}
+
+pub fn new_attachment_token() -> String {
+    use base64::Engine;
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    format!(
+        "atk_{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    )
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Write a file readable only by the current user (0600 on Unix).
+pub fn write_private(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(contents)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, contents)
+    }
+}
+
+pub fn required_string(value: Option<&Value>, name: &str) -> Result<String, ProbeXError> {
+    let text = value.map(agent::value_string).unwrap_or_default();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ProbeXError::bad_request(format!(
+            "Missing required field: {name}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// `Number(value || fallback)`.
+pub fn number_or(value: Option<&Value>, fallback: f64) -> f64 {
+    match value {
+        Some(Value::Number(n)) => n.as_f64().filter(|v| *v != 0.0).unwrap_or(fallback),
+        Some(Value::String(s)) if !s.is_empty() => s.trim().parse().unwrap_or(fallback),
+        _ => fallback,
+    }
+}
+
+/// Integers serialise without a fractional part, as in JSON.stringify.
+pub fn json_number(value: f64) -> Value {
+    if value.fract() == 0.0 && value.abs() < 9.0e15 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service() -> (ProbeXService, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = ProbeXService::new(
+            CoreConfig {
+                user_data_dir: dir.path().join("data"),
+                project_dir: dir.path().to_path_buf(),
+                output_dir: dir.path().join("output"),
+                api_token: "master".into(),
+            },
+            Hooks::default(),
+        );
+        (svc, dir)
+    }
+
+    #[test]
+    fn authorize_distinguishes_callers() {
+        let (svc, _dir) = service();
+        assert!(matches!(svc.authorize(Some("master")), Caller::Master));
+        assert!(matches!(svc.authorize(Some("nope")), Caller::Anonymous));
+        assert!(matches!(svc.authorize(None), Caller::Anonymous));
+    }
+
+    #[test]
+    fn delete_unknown_session_is_idempotent() {
+        let (svc, _dir) = service();
+        assert_eq!(svc.delete_session("missing")["alreadyGone"], true);
+        assert_eq!(
+            svc.disconnect("missing").unwrap_err().code,
+            ErrorCode::SessionNotFound
+        );
+    }
+
+    #[test]
+    fn connect_missing_port_is_rejected() {
+        let (svc, _dir) = service();
+        let err = svc.connect_serial(&json!({})).unwrap_err();
+        assert_eq!(err.message, "Missing required field: port");
+    }
+
+    #[test]
+    fn attach_requires_connected_serial() {
+        let (svc, _dir) = service();
+        let session = svc.new_session(SessionInfo {
+            kind: "ssh".into(),
+            state: "connected".into(),
+            ..Default::default()
+        });
+        svc.register_session(session.clone());
+        let err = svc.attach(&json!({ "sessionId": session.id })).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AttachUnsupportedSession);
+    }
+
+    #[test]
+    fn attach_issues_scoped_token_and_detach_revokes_it() {
+        let (svc, _dir) = service();
+        svc.set_endpoint("http://127.0.0.1:1".into());
+        let session = svc.new_session(SessionInfo {
+            kind: "serial".into(),
+            state: "connected".into(),
+            port: Some("/dev/ttyUSB0".into()),
+            baudrate: Some(115200),
+            ..Default::default()
+        });
+        svc.register_session(session.clone());
+        let result = svc
+            .attach(&json!({ "sessionId": session.id, "mode": "write" }))
+            .unwrap();
+        let token = result["token"].as_str().unwrap().to_string();
+        let path = PathBuf::from(result["configPath"].as_str().unwrap());
+        assert!(path.exists());
+        let Caller::Attachment(attachment) = svc.authorize(Some(&token)) else {
+            panic!("token not accepted")
+        };
+        assert!(attachment.allows_route("POST", &format!("/api/serial/{}/agent-exec", session.id)));
+        let second = svc
+            .attach(&json!({ "sessionId": session.id, "mode": "write" }))
+            .unwrap_err();
+        assert_eq!(second.code, ErrorCode::AttachExists);
+        assert!(svc.remove_attachment(&attachment.attach_id, "detached"));
+        assert!(matches!(svc.authorize(Some(&token)), Caller::Anonymous));
+        assert!(!path.exists());
+    }
+}

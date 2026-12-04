@@ -10,15 +10,13 @@ members = [
   "crates/probex-api",
   "crates/probex-mcp",
   "crates/probex-cli",
-  # "app/desktop-tauri/src-tauri",
+  "app/desktop-tauri/src-tauri",
 ]
 
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.80"
 license = "MIT"
-authors = ["Saikia Project Team"]
 
 [workspace.dependencies]
 probex-domain = { path = "crates/probex-domain" }
@@ -44,7 +42,6 @@ sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
 rand = "0.8"
-uuid = { version = "1", features = ["v4"] }
 toml = "0.8"
 serde_yaml = "0.9"
 tempfile = "3"

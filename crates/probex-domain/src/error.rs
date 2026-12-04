@@ -136,16 +136,33 @@ impl ProbeXError {
         self.source_hint = Some(source.into());
         self
     }
-    /// The `{ ok: false, error: { code, message } }` envelope app-server.js used.
+    /// The `{ error: { code, message, details } }` envelope app-server.js used.
     pub fn to_payload(&self) -> serde_json::Value {
-        let mut error = serde_json::json!({ "code": self.code.as_str(), "message": self.message });
-        if let Some(details) = &self.details {
-            error["details"] = details.clone();
-        }
+        let mut error = serde_json::json!({
+            "code": self.wire_code(),
+            "message": self.message,
+            "details": self.details.clone().unwrap_or_else(|| serde_json::json!({})),
+        });
         if self.retryable {
             error["retryable"] = serde_json::Value::Bool(true);
         }
-        serde_json::json!({ "ok": false, "error": error })
+        serde_json::json!({ "error": error })
+    }
+
+    /// The code on the wire. A legacy route-specific code (for example
+    /// `RECENT_SESSION_NOT_FOUND`) can be carried in `details.code`.
+    pub fn wire_code(&self) -> String {
+        self.details
+            .as_ref()
+            .and_then(|d| d.get("code").or_else(|| d.get("legacyCode")))
+            .and_then(|c| c.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.code.as_str().to_string())
+    }
+
+    /// An error whose wire code is a legacy, route-specific string.
+    pub fn legacy(code: ErrorCode, wire_code: &str, message: impl Into<String>) -> Self {
+        Self::new(code, message).with_details(serde_json::json!({ "code": wire_code }))
     }
 }
 
@@ -175,8 +192,10 @@ mod tests {
     fn payload_matches_legacy_envelope() {
         let err = ProbeXError::new(ErrorCode::SessionNotFound, "Session not found: s1");
         let payload = err.to_payload();
-        assert_eq!(payload["ok"], false);
         assert_eq!(payload["error"]["code"], "SESSION_NOT_FOUND");
+        assert_eq!(payload["error"]["details"], serde_json::json!({}));
+        let legacy = ProbeXError::legacy(ErrorCode::NotFound, "RECENT_SESSION_NOT_FOUND", "gone");
+        assert_eq!(legacy.to_payload()["error"]["code"], "RECENT_SESSION_NOT_FOUND");
         assert_eq!(err.code.http_status(), 404);
     }
 }
