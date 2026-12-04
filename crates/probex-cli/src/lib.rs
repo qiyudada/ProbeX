@@ -72,7 +72,22 @@ pub fn is_cli_invocation(args: &[String]) -> bool {
 /// parent's so `probeX.exe version` prints in a terminal. Pipes (MCP stdio)
 /// are inherited handles and work regardless.
 #[cfg(windows)]
-pub fn attach_parent_console() {}
+pub fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: plain Win32 calls without pointers; a failure leaves the process
+    // as it was (no console), which is the GUI-subsystem default.
+    unsafe {
+        let handle: HANDLE = GetStdHandle(STD_OUTPUT_HANDLE);
+        // Inherited pipes or files (MCP stdio, redirection) are already usable
+        // and must not be replaced by the parent's console.
+        if handle == 0 || handle == INVALID_HANDLE_VALUE {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
 
 /// Run a CLI invocation; returns the process exit code.
 pub fn run(args: Vec<String>) -> i32 {

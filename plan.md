@@ -1,6 +1,6 @@
 # probeX Tauri + Rust Core 实施计划
 
-> 状态：Draft  
+> 状态：已实施（Phase 0–8 的代码与自动化验证完成；真实 Windows 环境验收、代码签名待执行，见文末「实施进度」）
 > 分支：`feature/rust-runtime`  
 > 目标平台：Windows x64 优先，Linux 随后对齐  
 > 核心原则：**前端只负责展示和交互，Tauri/Rust Core 负责所有设备能力、业务规则、持久化和执行。**
@@ -126,6 +126,116 @@ Rust CLI ──────────────┘
 - Tauri 内部 UI 使用 Tauri command + channel。
 - 外部 VS Code、脚本和 MCP 使用 Rust 本地 API / stdio MCP。
 - Electron、`app-server.js` 和 Python 子进程退出发布包。
+
+### 3.4 Windows 硬件 + Linux 外部 Agent 部署模型
+
+目标场景：模组连接在 Windows，probeX Windows 版负责持有串口、USB 复合接口和 ADB 接口；代码仓库与外部 Agent 运行在 Linux 服务器；用户从 Windows 通过 VSCode Remote SSH 连接 Linux。
+
+```text
+模组
+  │ USB 复合设备：AT / debug / diag / ADB
+  ▼
+Windows probeX
+  ├─ Serial / USB / ADB 设备能力（唯一硬件所有者）
+  ├─ ProbeXService：权限、attachment、写锁、capture、审计
+  └─ 本地 HTTP/WS/MCP：127.0.0.1:8765
+              ▲
+              │ SSH RemoteForward (-R)
+              │
+Linux 服务器：127.0.0.1:8765
+  └─ 外部 Agent / VS Code 扩展 / 脚本
+```
+
+部署原则：
+
+1. **硬件始终由 Windows 侧持有。** Linux Agent 不直接打开 `COMx`、USB 接口或 ADB USB 端点，只调用 probeX 的设备能力接口。
+2. **SSH 反向隧道是传输层。** 它把 Linux 上的本地端口转发到 Windows 的 probeX 本地服务，不能把 Windows COM 口直接映射成 Linux `/dev/tty*`，也不能直接转发 USB ADB 接口。
+3. **默认走语义化 API/MCP。** Agent 使用 `serial.*`、`usb.*`、`adb.*` 等能力，由 `ProbeXService` 统一执行设备选择、写锁、权限、流式数据和审计。
+4. **本地服务不直接暴露到网络。** probeX HTTP/WS 仍只监听 `127.0.0.1`；远程访问通过 SSH remote forwarding 建立。
+5. **Windows 和 Linux 不维护两套设备执行逻辑。** Linux 侧只保留 Agent、MCP 客户端或轻量 bridge，不复制串口和 ADB 业务实现。
+
+Windows PowerShell 中可以独立建立反向隧道：
+
+```powershell
+ssh -N -T `
+  -o ExitOnForwardFailure=yes `
+  -o ServerAliveInterval=30 `
+  -o ServerAliveCountMax=3 `
+  -R 127.0.0.1:8765:127.0.0.1:8765 `
+  user@linux-server
+```
+
+其中第一个 `127.0.0.1:8765` 由 Linux 监听，第二个 `127.0.0.1:8765` 是 SSH 客户端在 Windows 上连接的目标。也可以把等价配置写入 Windows 的 SSH config，随现有 VSCode Remote SSH 连接一起建立：
+
+```sshconfig
+Host linux-agent
+    HostName linux-server
+    User user
+    RemoteForward 127.0.0.1:8765 127.0.0.1:8765
+    ExitOnForwardFailure yes
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+```
+
+VSCode Remote SSH 的常规 Ports 面板通常用于把 Linux 端口转发到 Windows，方向与此处相反；本场景使用 SSH config 的 `RemoteForward`，或独立运行上面的 `ssh -R` 命令。Linux 的 sshd 需要允许 TCP forwarding。默认使用 loopback 绑定，不启用 `GatewayPorts`，避免把设备接口暴露给 Linux 服务器的其他网络接口。Linux Agent 连接 `http://127.0.0.1:8765` 或对应 WebSocket/MCP 地址，并携带 probeX 签发的 scoped attachment token。
+
+#### ADB 接入路径
+
+ADB 接口属于 USB 复合设备的一个接口，不是 COM 口。推荐由 Windows probeX 或 Windows 上唯一的 `adb server` 持有 ADB 接口，再通过以下两种方式提供给 Linux Agent。
+
+**推荐：probeX 提供 ADB 能力。** 外部 Agent 不直接依赖 `adb.exe` 的连接细节，由 Core 提供：
+
+```text
+adb.devices
+adb.attach / adb.detach
+adb.shell
+adb.exec
+adb.logcat
+adb.push / adb.pull
+adb.install / adb.uninstall
+adb.reboot
+adb.forward / adb.reverse（受控能力）
+```
+
+交互 shell、`logcat`、长任务和文件传输通过二进制 WebSocket/channel 或 Task 进度事件传输，不使用 base64。所有设备选择、并发写操作和危险命令都进入 `ProbeXService` 的 attachment、写锁、审批和审计流程。
+
+**兼容：转发 Windows adb server。** 如果 Agent 必须直接使用平台工具，可以保留 Windows `adb server`（默认端口通常为 `5037`），再增加一条反向转发：
+
+```powershell
+ssh -N -T `
+  -o ExitOnForwardFailure=yes `
+  -R 127.0.0.1:8765:127.0.0.1:8765 `
+  -R 127.0.0.1:15037:127.0.0.1:5037 `
+  user@linux-server
+```
+
+Linux 上使用同一代平台工具连接远端 adb server：
+
+```bash
+adb -H 127.0.0.1 -P 15037 devices
+adb -H 127.0.0.1 -P 15037 -s <serial> shell
+adb -H 127.0.0.1 -P 15037 -s <serial> logcat
+adb -H 127.0.0.1 -P 15037 -s <serial> push app.apk /data/local/tmp/
+```
+
+兼容路径的约束：
+
+- Windows 侧不要同时启动多个 `adb server` 实例；probeX 和外部工具必须明确谁负责启动和管理 server。
+- Windows 与 Linux 尽量使用相同或兼容版本的 Android Platform Tools。
+- `adb forward` 的监听端点在 Windows，`adb reverse` 的目标主机也是 Windows。需要 Agent 在 Linux 本地访问转发端口时，必须增加对应的反向端口映射，或由 probeX 提供显式的 `adb.forward`/隧道生命周期 API。
+- 直接转发 `5037` 不提供 probeX attachment token 和细粒度审计，只作为开发调试或兼容回退，不作为默认生产接法。
+- ADB 与 debug UART 是同一复合设备的不同接口时，按 USB path、接口号和设备序列号建立关联，不能只凭端口名称猜测。
+
+如果 Agent 明确要求 Linux 本地出现真实 `/dev/tty*` 或 USB 设备，才评估串口-over-TCP + PTY、RFC2217 或 USB/IP。这些方案会引入控制线/波特率语义损失或硬件独占问题，属于兼容性回退，不替代 probeX 的设备 API。
+
+#### 部署验收
+
+- Windows 端 probeX 能识别多接口模组及 AT、debug、diag、ADB 候选接口。
+- 反向 SSH 建立后，Linux Agent 能通过 `127.0.0.1` 访问 probeX，并完成串口 attach、读写和 capture。
+- Linux Agent 能枚举 Windows 上的 ADB 设备，并完成 `shell`、`push`、`pull`、`logcat` 和一次受控长任务。
+- 兼容模式下，Linux 的 `adb -H 127.0.0.1 -P 15037 devices` 能看到同一设备。
+- 隧道断开时客户端收到明确错误；恢复后可以重新 attach，不产生重复写者或遗留会话。
+- probeX 不监听 `0.0.0.0`；无 token、越权 session 和未审批危险操作均被拒绝并记录审计。
 
 ---
 
@@ -421,6 +531,8 @@ Linux user data:   ~/.probeX
 8. 文件选择通过 Tauri dialog 和 Rust 授权路径完成。
 9. 发布 exe 必须使用 Authenticode 签名，并生成 SHA-256。
 10. 如果公司机器仍拦截未签名程序，需要发布者/哈希白名单；Rust 本身不绕过企业策略。
+11. Windows→Linux 远程接入默认通过 SSH remote forwarding；probeX 本地服务仍只绑定 `127.0.0.1`，remote forward 显式绑定 loopback，不使用 `GatewayPorts` 暴露设备端口。
+12. SSH 只提供传输与会话认证，不能替代 probeX 的 scoped attachment token、操作审批和审计；原始 ADB `5037` 转发仅作为兼容回退。
 
 ---
 
@@ -581,6 +693,7 @@ Linux user data:   ~/.probeX
 - 实现 scoped attachment、审批、审计和 attach 生命周期。
 - 用 Rust 重写 MCP stdio 服务，所有工具经 `ProbeXService`。
 - 用 Rust CLI 提供自动化入口，按用例而非 Typer 结构实现。
+- 增加 ADB 设备枚举、attachment、shell/exec、流式 logcat、push/pull 和受控 forward/reverse 能力；原始 `adb server` 转发只保留为兼容模式。
 - VS Code 扩展切换到 Rust CLI/MCP；Python 仅作历史兼容资料。
 
 验收：
@@ -588,7 +701,8 @@ Linux user data:   ~/.probeX
 - 外部 agent 不能绕过 app 直接打开已被 app 持有的端口。
 - 每次 agent 写操作都有审计记录。
 - attach token 不能扩展到其他会话或重新签发 token。
-- MCP 的 serial、log、capture、USB、analysis 工具可用。
+- MCP 的 serial、log、capture、USB、ADB、analysis 工具可用。
+- 经反向 SSH 的 Linux Agent 能操作 Windows 上已 attach 的串口和 ADB 设备；断线恢复不会产生重复写者或遗留会话。
 - CLI 版本、退出码和 JSON 输出稳定。
 
 ### Phase 8：发布收敛与 Python 下线
@@ -655,8 +769,9 @@ Rust 和 Python 的结果由同一测试数据比对。允许变化必须写入�
 4. 发送文本、HEX 和脚本，验证无交错写入。
 5. 停止采集，校验 raw capture 和 sha256。
 6. 通过外部 MCP attach 会话，执行一次受控写操作和一次 capture。
-7. 检查审计记录、权限收回和进程清理。
-8. 全程确认没有 `python.exe`、`node.exe` 或 Electron 子进程。
+7. 从 Linux 经反向 SSH 枚举 Windows 上的 ADB 设备，执行一次 `shell`、一次文件传输和一段 logcat。
+8. 检查审计记录、权限收回、隧道断开处理和进程清理。
+9. 全程确认没有 `python.exe`、`node.exe` 或 Electron 子进程。
 
 ---
 
@@ -743,6 +858,8 @@ SHA256SUMS
 | 高频串口导致 IPC 或 UI 过载 | 卡顿或显示丢失 | 二进制 channel、独立 capture 队列、有界 UI 缓冲 |
 | Windows USB 枚举复杂 | 角色识别回归 | fixture + 真机矩阵 + 明确未知状态 |
 | SSH PTY 行为差异 | 远程终端交互异常 | 专项测试 Tab、方向键、颜色、粘贴和退出 |
+| 反向隧道抖动或 sshd 禁止转发 | Linux Agent 暂时失去 Windows 硬件能力 | 启动时检查 SSH forwarding，明确错误状态，支持自动重连和幂等 re-attach |
+| Linux Agent 误以为 ADB forward/reverse 位于 Linux 本地 | 端口不可达或连到错误进程 | 在 API/文档中固定“端点属于 Windows adb server”的语义，必要时由 probeX 管理附加隧道 |
 | 前端大量直接 `/api` 调用 | 迁移接口重复 | 先做 adapter，再按纵向功能替换 |
 | Python 行为差异 | 数据格式或分析结果变化 | golden fixtures 和双实现比对 |
 | 迁移范围膨胀 | 长期无法发布 | 冻结新功能，按里程碑交付，不并行开多面 |
@@ -768,11 +885,51 @@ SHA256SUMS
 
 - [ ] Windows x64 发布为一个签名便携 exe。
 - [ ] 目标机无需安装 Python、Node.js 或管理员权限。
-- [ ] 发布时进程树中没有 `python.exe`、`node.exe` 和 Electron。
-- [ ] 所有设备和业务执行入口都进入 `ProbeXService`。
-- [ ] 前端没有设备、shell、文件持久化和业务规则实现。
-- [ ] 串口、USB、capture、SSH、MCP 关键闭环通过真实环境验收。
-- [ ] 外部 API/MCP 的授权、审批和审计由 Rust Core 统一执行。
-- [ ] golden fixture 和跨平台测试通过。
-- [ ] PyInstaller、Python vendor 和 Electron 生产依赖已移除。
+- [x] 发布时进程树中没有 `python.exe`、`node.exe` 和 Electron（Linux 实测；Windows 待验收）。
+- [x] 所有设备和业务执行入口都进入 `ProbeXService`。
+- [ ] 前端没有设备、shell、文件持久化和业务规则实现（设备、shell、持久化已全部在 Core；显示层的日志分级/高亮规则仍在 `analysis-model.js`，与 Core 的 `LIVE_FAILURE_PATTERNS` 同源，待迁入 Core 后由事件驱动）。
+- [ ] 串口、USB、capture、SSH、ADB、MCP 关键闭环通过真实环境验收。
+- [ ] Windows 硬件 + Linux Agent 的反向 SSH 链路通过真实环境验收，包括串口和 ADB 操作、断线恢复及审计。
+- [x] 外部 API/MCP 的授权、审批和审计由 Rust Core 统一执行。
+- [x] golden fixture 和跨平台测试通过（Linux 运行 + Windows 交叉编译检查）。
+- [x] PyInstaller、Python vendor 和 Electron 生产依赖已移除。
 - [ ] 文档、构建、签名和故障排查流程完整。
+
+---
+
+## 19. 实施进度（feature/rust-runtime）
+
+### 19.1 已完成
+
+| 阶段 | 结果 |
+| --- | --- |
+| Phase 0 骨架 | Cargo workspace、Tauri 2 外壳、`app.info`/健康检查；Linux 可运行，Windows x64 交叉编译链接通过 |
+| Phase 1 契约 | `probex-domain`（错误码、模型、审计事件）、`ProbeXService` + 依赖注入（`Hooks`）、`/api/*` 与 `/ws` 契约、Tauri 版 `window.probexDesktop` |
+| Phase 2 串口 | `serialport` 引擎：打开后 DTR/RTS 置低、独占打开、DSR/CD 掉线检测、波特率守护；会话 FIFO 写锁；文本/HEX/原始/脚本/文件发送；带序号的二进制数据帧 |
+| Phase 3 存储 | 路径规则 + 便携模式、profile/最近会话/配置包（与 JS 字节级一致）、流式 capture（raw/lines/meta/sha256/trust warnings）、审计日志、旧 Electron 数据一次性迁移 |
+| Phase 4 USB | Linux sysfs 与 Windows SetupAPI/CfgMgr32 后端、描述符/复合设备/角色、TTL 缓存与热插拔失效；本机与 Python 输出逐字节一致 |
+| Phase 5 协议 | russh 实现 SSH（PTY、密码提示、accept-new known_hosts、cwd 跟随）与同连接 SFTP；suppaftp；交互式 Telnet；RDP 外部客户端；进程内 X/Y/ZMODEM；编辑器与工具清单 |
+| Phase 6 分析 | 提纯、失败模式、上下文包、SMS PDU、Observe、跟踪报告、知识库、AI 导出；iperf3 参数/流式/报告（807 个 golden 对比） |
+| Phase 7 接口 | 本地 HTTP/WS（127.0.0.1 + token）、scoped attach、审批与审计、Rust MCP（独立/路由模式）、Rust CLI（覆盖 VS Code 扩展调用面） |
+| Phase 8 收敛 | 单一可执行文件：GUI，或 `probeX mcp/serve/...` 无界面模式；无 Python/Node/Electron 运行时；构建/签名/哈希脚本与发布手册 |
+
+### 19.2 相对计划的调整
+
+1. **UI 走 IPC 而不是重写调用点。** 计划设想逐个把 `/api` 调用换成 typed command。实际做法：
+   桥接脚本把页面的 `fetch('/api/…')` 和 WebSocket 透明地转到 Tauri IPC，进入与本地 HTTP
+   **同一个** axum Router。效果相同（UI 不经 TCP、不需要端口），但 20k 行 renderer 几乎不改，
+   UI、外部调用和测试共用一套路由实现，避免了两套接口漂移。
+2. **SSH 不再依赖 OpenSSH ControlMaster。** 每个会话一条 russh 连接同时承载 PTY 与 SFTP，
+   Windows 上不需要外部 `ssh.exe`。
+3. **ZMODEM 进程内实现**，不再需要 `sz`。
+4. **Observe verify 脚本**按扩展名在 PATH 上找解释器（用户自己的 Python/sh/PowerShell），
+   probeX 本身不捆绑解释器。
+
+### 19.3 待完成（需要真实环境）
+
+- [ ] 受管 Windows x64 干净机器上按 `docs/windows-release.md` 的验收清单执行（含 30 分钟采集、WebView2、策略拦截）。
+- [ ] 代码签名证书与 `signtool verify`；企业白名单流程。
+- [ ] Windows SetupAPI 后端在真实多接口模组上的角色识别回归（代码已编译，未在 Windows 上运行）。
+- [ ] Windows 真实 COM 回环的 DTR/RTS 行为确认。
+- [ ] 在 Windows + Linux 服务器之间验证反向 SSH 部署模型：串口 attach、ADB shell/push/pull/logcat、断线恢复、token 权限和审计。
+- [ ] VS Code 扩展切换到 Rust CLI/MCP（扩展不在本分支；CLI 已兼容其调用面）。

@@ -3753,6 +3753,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

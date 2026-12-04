@@ -316,6 +316,19 @@ impl Session {
         result
     }
 
+    /// Record a decision about this session in the audit trail.
+    pub fn audit(&self, actor: &Actor, action: &str, args: Value, result: &str) {
+        if let Some(audit) = &self.audit {
+            audit.record(
+                actor,
+                action,
+                Some(&self.id),
+                redact_args(&args),
+                result.to_string(),
+            );
+        }
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
         if let Some(Transport::Remote(remote)) = self.transport() {
             remote.resize(cols, rows);
