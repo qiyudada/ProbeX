@@ -1,6 +1,16 @@
 # Local tool caches
 .cache/
 
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+
 # Node and package-manager caches
 node_modules/
 .npm/

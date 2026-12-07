@@ -112,7 +112,7 @@ pub fn validate_host(host: &str) -> Result<()> {
     if (host.contains(':') && !is_ipv6) || bad_char {
         return Err(legacy_bad_request(
             "INVALID_SSH_HOST",
-            "Invalid SSH host. Use an IPv4 address such as 10.77.90.118, an IPv6 address, or a hostname; enter the SSH port separately.",
+            "Invalid SSH host. Use an IPv4 address such as 192.0.2.10, an IPv6 address, or a hostname; enter the SSH port separately.",
         ));
     }
     Ok(())

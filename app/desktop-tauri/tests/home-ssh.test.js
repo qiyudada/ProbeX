@@ -17,7 +17,7 @@ async function bootHomeSsh() {
     state.activeTab = 'home';
     state.sessionsCache = [];
     state.sessionId = '';
-    nsModal.sshHost.value = '10.77.90.118';
+    nsModal.sshHost.value = '192.0.2.10';
     nsModal.sshPort.value = '2222';
     nsModal.sshUser.value = '';
     nsModal.sshCommand.value = '';
@@ -63,8 +63,8 @@ test('Home opens New Session and SSH activates before a slow list refresh, prese
       probe.call('flushTerminalDataQueue');
       assert.equal(output.length, 0, 'early prompt must not be written to the startup terminal');
       return {
-        sessionId: 'home-ssh', type: 'ssh', state: 'connected', host: '10.77.90.118',
-        sshPort: 2222, port: '10.77.90.118:2222', fileTransferReady: false,
+        sessionId: 'home-ssh', type: 'ssh', state: 'connected', host: '192.0.2.10',
+        sshPort: 2222, port: '192.0.2.10:2222', fileTransferReady: false,
       };
     };
     const connecting = probe.call('connectSshFromModal');
@@ -73,7 +73,7 @@ test('Home opens New Session and SSH activates before a slow list refresh, prese
     assert.equal(probe.read('state.activeTab'), 'terminal', 'Home must switch before the list refresh resolves');
     assert.equal(probe.read('state.sessionId'), 'home-ssh');
     assert.equal(probe.read('state.sessionsCache[0].type'), 'ssh');
-    assert.equal(sent[0].body.host, '10.77.90.118');
+    assert.equal(sent[0].body.host, '192.0.2.10');
     assert.equal(sent[0].body.port, 2222);
     assert.equal(sent[0].body.promptLogin, true);
     probe.call('flushTerminalDataQueue');
@@ -97,12 +97,12 @@ test('invalid SSH input keeps the form available for correction and reports the 
     const messages = [];
     probe.sandbox.closeNewSessionModal = () => { closed = true; };
     probe.sandbox.appendTerminal = (message) => messages.push(message);
-    probe.sandbox.requestJson = async () => { throw new Error('Invalid SSH host. Use an IPv4 address such as 10.77.90.118'); };
-    probe.read("nsModal.sshHost.value = '10:77:90:118'");
+    probe.sandbox.requestJson = async () => { throw new Error('Invalid SSH host. Use an IPv4 address such as 192.0.2.10'); };
+    probe.read("nsModal.sshHost.value = '10:0:2:10'");
     await probe.call('connectSshFromModal');
     assert.equal(closed, false);
     assert.equal(probe.read('state.activeTab'), 'home');
-    assert.equal(probe.read('nsModal.sshHost.value'), '10:77:90:118');
+    assert.equal(probe.read('nsModal.sshHost.value'), '10:0:2:10');
     assert.equal(probe.read('nsModal.sshPort.value'), '2222');
     assert.match(messages.join('\n'), /SSH connect failed: Invalid SSH host/);
   } finally {

@@ -8,7 +8,7 @@
 				"remote_port":	45211
 			}],
 		"version":	"iperf 3.9",
-		"system_info":	"Linux user-virtual-machine 6.8.0-138-generic #138~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug  7 13:43:15 UTC  x86_64",
+		"system_info":	"Linux test-host 6.8.0-generic #1 SMP PREEMPT_DYNAMIC x86_64",
 		"timestamp":	{
 			"time":	"Fri, 04 Dec 2026 08:32:46 GMT",
 			"timesecs":	1796373166

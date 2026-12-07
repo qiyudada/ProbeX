@@ -3,6 +3,7 @@
     PYTHONDONTWRITEBYTECODE=1 python3 gen_python_capture.py /path/to/probex-main
 """
 
+import json
 import shutil
 import sys
 from datetime import datetime, timedelta
@@ -31,5 +32,9 @@ capture = CaptureStore(here).create_from_lines(
     stopped_by="duration",
     capture_id="20260102-030405-abcdef",
 )
+meta_path = capture.directory / "meta.json"
+meta = json.loads(meta_path.read_text(encoding="utf-8"))
+meta["raw_path"] = f"/tmp/probex-capture/{capture.capture_id}/raw.bin"
+meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 (here / "capture_id.txt").write_text(capture.capture_id + "\n", encoding="utf-8")
 print(capture.directory)
