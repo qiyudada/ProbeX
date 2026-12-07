@@ -387,6 +387,9 @@ function pasteClipboardToTerminal() {
   navigator.clipboard.readText().then((text) => {
     if (!text) { return; }
     if (resolveActiveSessionId()) {
+      // Like typing, a paste over a pending Auto Reply hint is the user taking
+      // over; left armed, the next Enter would send the rule's response instead.
+      autoReplyDismissPending();
       void sendRawData(text);
       return;
     }
@@ -854,6 +857,7 @@ const state = {
   agentNotes: new Map(),
   agentTunnelSsh: '',
   atPanelVisible: false,
+  terminalTimestamps: false,
   paletteOpen: false,
   paletteIndex: 0,
   xtermReady: false,
@@ -910,6 +914,11 @@ const state = {
     followTimer: null,
     followPending: false,
     followGeneration: 0,
+    // Explorer mirrors the selected terminal: what it last showed, and the
+    // folder each SSH session was left in so switching back returns there.
+    viewKey: null,
+    pathBySession: new Map(),
+    shownSessions: new Set(),
     // remotePath -> { localPath, stagedAt }: local copies kept for drag-out.
     dragStage: new Map(),
     // Set while an internal drag is in flight so a dragover of our own rows
@@ -1187,6 +1196,7 @@ const els = {
   explorerUseActiveSsh: document.getElementById('explorer-use-active-ssh'),
   explorerCloseSession: document.getElementById('explorer-close-session'),
   explorerFollowTerminal: document.getElementById('explorer-follow-terminal'),
+  explorerTarget: document.getElementById('explorer-target'),
   explorerStatus: document.getElementById('explorer-status'),
   explorerInputModal: document.getElementById('explorer-input-modal'),
   explorerInputLabel: document.getElementById('explorer-input-label'),
@@ -1226,6 +1236,7 @@ const els = {
 
   // Header toolbar
   atStatusPill: document.getElementById('at-status-pill'),
+  terminalTimestampToggle: document.getElementById('terminal-timestamp-toggle'),
   modeGroup: document.getElementById('mode-group'),
   headerMoreBtn: document.getElementById('header-more-btn'),
   headerOverflowMenu: document.getElementById('header-overflow-menu'),
@@ -1449,6 +1460,7 @@ let lineNumberRefreshFrame = 0;
 let consoleRenderFrame = 0;
 let terminalDataFlushFrame = 0;
 const terminalDataQueue = new Map();
+const serialTimestampStates = new Map();
 let lastLineNumberHtml = '';
 const logMonitorHighlights = new Map();
 const logMonitorWriteQueues = new WeakMap();
@@ -1555,6 +1567,7 @@ async function boot() {
   initNewSessionModal();
   updateFxConnectionStatus();
   syncAtPanelButton();
+  setTerminalTimestamps(false, { persist: false });
   updateFooterStatus();
   appendTerminal('[app] probeX desktop shell is ready.');
   appendTerminal('[app] Local API: ' + apiBaseUrl);
@@ -2429,6 +2442,39 @@ function bindAppMenu() {
   dismiss(els.aboutModal, closeAboutModal);
 }
 
+function bindAssistantDisclosures() {
+  document.querySelectorAll('[data-aa-disclosure]').forEach((section) => {
+    const toggle = section.querySelector('.aa-disclosure-toggle');
+    const body = section.querySelector('.aa-disclosure-body');
+    let pinned = false;
+    let hovered = false;
+    let hoverDismissed = false;
+    const setExpanded = (expanded) => {
+      body.hidden = !expanded;
+      toggle.setAttribute('aria-expanded', String(expanded));
+    };
+    toggle.addEventListener('mouseenter', () => {
+      hovered = true;
+      if (!hoverDismissed) setExpanded(true);
+    });
+    section.addEventListener('mouseleave', () => {
+      hovered = false;
+      hoverDismissed = false;
+      if (!pinned && !body.contains(document.activeElement)) setExpanded(false);
+    });
+    section.addEventListener('focusout', (event) => {
+      if (!pinned && !section.contains(event.relatedTarget) && (!hovered || hoverDismissed)) {
+        setExpanded(false);
+      }
+    });
+    toggle.addEventListener('click', () => {
+      pinned = !pinned;
+      hoverDismissed = !pinned && hovered;
+      setExpanded(pinned);
+    });
+  });
+}
+
 function bindUi() {
   bindWindowControls();
   bindAppMenu();
@@ -2576,6 +2622,7 @@ function bindUi() {
   });
 
   // Agent access: authorise ports for an outside agent and watch what it does.
+  bindAssistantDisclosures();
   els.mcpAttachCreate?.addEventListener('click', () => void createMcpAttachment());
   els.mcpAttachRefresh?.addEventListener('click', () => void refreshAgentAccess());
   els.mcpAttachRevokeAll?.addEventListener('click', () => void revokeAllMcpAttachments());
@@ -2789,7 +2836,9 @@ function bindUi() {
   els.explorerUseActiveSsh?.addEventListener('click', () => {
     if (hydrateExplorerFromActiveSsh()) void explorerBrowse();
   });
-  els.explorerCloseSession?.addEventListener('click', closeSession);
+  els.explorerCloseSession?.addEventListener('click', () => {
+    if (state.fileTransferSshSessionId) void closeSession(state.fileTransferSshSessionId);
+  });
   els.explorerFollowTerminal?.addEventListener('click', () => void followTerminalFolder());
   els.explorerPath?.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') void explorerBrowse();
@@ -3144,6 +3193,9 @@ function bindHeaderToolbar() {
   els.atStatusPill?.addEventListener('click', () => {
     setAtPanelVisible(!state.atPanelVisible);
     void saveProfile();
+  });
+  els.terminalTimestampToggle?.addEventListener('click', () => {
+    setTerminalTimestamps(!state.terminalTimestamps);
   });
 
   // Overflow menu toggle
@@ -4409,6 +4461,7 @@ function syncAtPanelButton() {
   if (els.atStatusPill) {
     els.atStatusPill.classList.toggle('is-active', state.atPanelVisible);
     els.atStatusPill.title = state.atPanelVisible ? 'AT Panel On' : 'AT Panel Off';
+    els.atStatusPill.setAttribute('aria-pressed', String(state.atPanelVisible));
   }
   if (els.atComposerDock) {
     els.atComposerDock.classList.toggle('is-hidden', !state.atPanelVisible);
@@ -4422,6 +4475,18 @@ function syncAtPanelButton() {
 function setAtPanelVisible(visible) {
   state.atPanelVisible = visible === true;
   syncAtPanelButton();
+}
+
+function setTerminalTimestamps(enabled, { persist = true } = {}) {
+  state.terminalTimestamps = enabled === true;
+  if (els.terminalTimestampToggle) {
+    const title = state.terminalTimestamps ? 'Hide serial timestamps' : 'Show serial timestamps';
+    els.terminalTimestampToggle.classList.toggle('is-active', state.terminalTimestamps);
+    els.terminalTimestampToggle.setAttribute('aria-pressed', String(state.terminalTimestamps));
+    els.terminalTimestampToggle.setAttribute('aria-label', title);
+    els.terminalTimestampToggle.title = title;
+  }
+  if (persist) void saveProfile();
 }
 
 function autoOpenAtPanelForPort(port) {
@@ -4448,18 +4513,30 @@ function isLikelyAtPort(port) {
 }
 
 function isLikelyAtPortPortObj(portObj) {
-  if (String(portObj.role || '').toLowerCase() === 'at') {
+  const role = String(portObj.role || '').toLowerCase();
+  if (role === 'at') {
     return true;
+  }
+  if (['diag', 'debug', 'data', 'nmea'].includes(role)
+      || (role === 'modem' && String(portObj.roleLabel || '').toLowerCase() === 'nmea')) {
+    return false;
   }
   const label = [
     portObj.device,
     portObj.friendly_name,
+    portObj.displayName,
     portObj.description,
     portObj.name,
     portObj.interface,
     portObj.subsystem,
   ].map((item) => String(item || '').toLowerCase()).join(' ');
   return /\bat\b|modem|serial-at|at\s*port/.test(label);
+}
+
+function cachePortMetadata(ports) {
+  for (const port of ports || []) {
+    if (port.device) state.portCatalog.set(String(port.device), port);
+  }
 }
 
 async function fetchPortPayload(options = {}) {
@@ -4675,6 +4752,9 @@ async function connectPort(options = {}) {
     // Save the config used for reconnect
     state.serialConfig = { ...cfg, ...config };
     state.lastSerialConfig = { ...state.serialConfig };
+    if (options.portInfo && String(options.portInfo.device || '') === port) {
+      state.portCatalog.set(port, options.portInfo);
+    }
 
     // Push session into sessionsCache immediately so badge has data
     state.sessionsCache = (state.sessionsCache || []).filter(
@@ -4694,10 +4774,10 @@ async function connectPort(options = {}) {
     }
     appendTerminal(`[app] opening ${port} @ ${payload.baudrate}`);
     writeToTerminals(`\r\n${appTerminalNotice(`[connect] ${port} @ ${payload.baudrate} connected successfully`, { connected: true })}\r\n`);
+    autoOpenAtPanelForPort(port);
     rememberRecentPort(port);
     await saveProfile();
     await refreshSessions();
-    autoOpenAtPanelForPort(port);
   } catch (error) {
     updateFooterStatus();
     appendTerminal(`[app] connect failed: ${error.message}`);
@@ -5644,8 +5724,9 @@ async function loadAgentActivity() {
 }
 
 /**
- * Every step an external agent takes is written to the AI Trace once, in
- * order: the initial fetch and the live stream overlap, so `seq` dedupes.
+ * Only what an external agent writes to a port goes into the AI Trace, once,
+ * in order: the initial fetch and the live stream overlap, so `seq` dedupes.
+ * Device replies are already in the terminal and are not repeated here.
  */
 function ingestAgentActivity(entries) {
   const fresh = entries
@@ -5659,7 +5740,9 @@ function ingestAgentActivity(entries) {
       if (entry.label) state.agentLabels[entry.agentId] = entry.label;
       Object.assign(state.agentPortNotes, entry.notes || {});
     }
-    appendAiTrace(ProbexAgentAccess.traceText(entry, agentActivityContext()));
+    if (entry.type === 'agent.command') {
+      appendAiTrace(ProbexAgentAccess.traceText(entry, agentActivityContext()));
+    }
     state.agentTraceSeq = entry.seq;
   }
 }
@@ -6089,21 +6172,31 @@ async function captureSessionLog() {
   }
 }
 
-async function closeSession() {
-  if (!state.sessionId) {
+// Event listeners pass the click event, so only a string id targets another
+// session (the Explorer closes its own SSH session, not the terminal's).
+async function closeSession(targetSessionId) {
+  const sessionId = typeof targetSessionId === 'string' && targetSessionId ? targetSessionId : state.sessionId;
+  if (!sessionId) {
     appendTerminal('[app] no session selected.');
     return;
   }
+  const isCurrent = sessionId === state.sessionId;
   try {
-    suppressReconnectFor(3000);
-    cancelReconnect('session closed');
-    await requestJson(`/api/sessions/${encodeURIComponent(state.sessionId)}`, { method: 'DELETE' });
-    appendTerminal(`[app] session closed: ${state.sessionId}`);
-    state.sessionId = '';
-    // No active session means no stream to monitor. This path leaves the
-    // terminal buffer in place, so the hits stay jumpable — only tracking stops.
-    logMonitorStopForSession('session closed');
-    autoReplyStopForSession('session closed');
+    if (isCurrent) {
+      suppressReconnectFor(3000);
+      cancelReconnect('session closed');
+    }
+    await requestJson(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+    appendTerminal(`[app] session closed: ${sessionId}`);
+    state.explorer.pathBySession.delete(sessionId);
+    state.explorer.shownSessions.delete(sessionId);
+    if (isCurrent) {
+      state.sessionId = '';
+      // No active session means no stream to monitor. This path leaves the
+      // terminal buffer in place, so the hits stay jumpable — only tracking stops.
+      logMonitorStopForSession('session closed');
+      autoReplyStopForSession('session closed');
+    }
     updateFooterStatus();
     await refreshSessions();
   } catch (error) {
@@ -6561,7 +6654,7 @@ function logMonitorWantsFeed() {
 // the wrapper's carried tail first and skips re-highlighting. Hint text has no
 // newline, so the normal path would hold it in `carryOver` and splice it into
 // the next device line.
-function queueTerminalWrite(term, text, { monitor = true, raw = false } = {}) {
+function queueTerminalWrite(term, text, { monitor = true, raw = false, monitorText = text, timestamps = null } = {}) {
   if (!term) { return; }
   const value = String(text == null ? '' : text);
   if (!value) { return; }
@@ -6570,7 +6663,7 @@ function queueTerminalWrite(term, text, { monitor = true, raw = false } = {}) {
     queue = { entries: [], writing: false, closed: false };
     logMonitorWriteQueues.set(term, queue);
   }
-  queue.entries.push({ text: value, monitor, raw });
+  queue.entries.push({ text: value, monitor, raw, monitorText, timestamps });
   const drain = () => {
     if (queue.closed || queue.writing) { return; }
     const entry = queue.entries.shift();
@@ -6580,7 +6673,7 @@ function queueTerminalWrite(term, text, { monitor = true, raw = false } = {}) {
     const chunk = entry.monitor && logMonitorWantsFeed() ? logMonitorBeginChunk(term) : null;
     const done = () => {
       if (chunk && !queue.closed && term === logMonitorActiveTerminal()
-          && generation === (state.logMonitor.generation || 0)) { logMonitorFeedRaw(entry.text, chunk); }
+          && generation === (state.logMonitor.generation || 0)) { logMonitorFeedRaw(entry.monitorText, chunk, entry.timestamps); }
       queue.writing = false;
       scheduleLiveLineNumberRefresh();
       drain();
@@ -6596,8 +6689,8 @@ function queueTerminalWrite(term, text, { monitor = true, raw = false } = {}) {
   drain();
 }
 
-function writeMonitoredTerminal(term, text) {
-  queueTerminalWrite(term, text);
+function writeMonitoredTerminal(term, text, monitorText = text, timestamps = null) {
+  queueTerminalWrite(term, text, { monitorText, timestamps });
 }
 
 function logMonitorPlainText(text) {
@@ -6717,7 +6810,36 @@ function logMonitorSyncHighlights() {
   }
 }
 
-function logMonitorFeedRaw(rawText, chunk) {
+function logMonitorTimestampPrefixes(rawText, timestamps, skipLeadingLf) {
+  if (!timestamps || (!timestamps.initialPrefix && !timestamps.insertions.length)) return [];
+  // Associate generated prefixes with the monitor's logical lines across writes.
+  const prefixes = [];
+  let prefix = skipLeadingLf ? '' : timestamps.initialPrefix;
+  let insertion = 0;
+  for (let i = skipLeadingLf ? 1 : 0; i < rawText.length; i += 1) {
+    while (insertion < timestamps.insertions.length && timestamps.insertions[insertion].offset <= i) {
+      prefix = timestamps.insertions[insertion].prefix;
+      insertion += 1;
+    }
+    if (rawText[i] === '\r' || rawText[i] === '\n') {
+      prefixes.push(prefix);
+      prefix = '';
+      if (rawText[i] === '\r' && rawText[i + 1] === '\n') i += 1;
+    }
+  }
+  prefixes.push(prefix);
+  return prefixes;
+}
+
+function logMonitorMatchableLine(visibleLine, rawLine, prefix) {
+  // A fallback line is already raw; keep visible text for hit positions and context.
+  if (prefix && visibleLine.startsWith(prefix) && visibleLine !== logMonitorPlainText(rawLine)) {
+    return visibleLine.slice(prefix.length);
+  }
+  return visibleLine;
+}
+
+function logMonitorFeedRaw(rawText, chunk, timestamps = null) {
   if (!state.logMonitor.enabled || !state.logMonitor.keywords.length) return;
 
   const contextWindow = logMonitorGetContextWindow();
@@ -6738,6 +6860,7 @@ function logMonitorFeedRaw(rawText, chunk) {
   const splitCRLF = state.logMonitor.endedWithCR && rawText.startsWith('\n');
   state.logMonitor.endedWithCR = rawText.endsWith('\r');
   const parts = (pendingLine + (splitCRLF ? rawText.slice(1) : rawText)).split(/\r\n|\r|\n/);
+  const prefixes = logMonitorTimestampPrefixes(rawText, timestamps, splitCRLF);
   // The last piece is either the line still unfinished, or the empty string a
   // trailing break leaves behind. Popping settles both cases the same way.
   const tail = parts.pop() ?? '';
@@ -6792,7 +6915,10 @@ function logMonitorFeedRaw(rawText, chunk) {
     if (!completesCarried) { beginsHere += 1; }
 
     const visibleLine = logMonitorVisibleLine(position, line);
-    const groups = ProbexTracker.matchGroups(visibleLine, state.logMonitor.keywords);
+    const groups = ProbexTracker.matchGroups(
+      logMonitorMatchableLine(visibleLine, line, prefixes[index]),
+      state.logMonitor.keywords,
+    );
     const matchedKeywords = groups.map((group) => group.text);
     const preview = tracker.preview;
     if (preview && !groups.length) { logMonitorUpdateEvent(preview, []); }
@@ -6823,7 +6949,10 @@ function logMonitorFeedRaw(rawText, chunk) {
   state.logMonitor.pendingLine = tail;
   if (tail) {
     const visibleLine = logMonitorVisibleLine(state.logMonitor.pendingPosition, tail);
-    const groups = ProbexTracker.matchGroups(visibleLine, state.logMonitor.keywords);
+    const groups = ProbexTracker.matchGroups(
+      logMonitorMatchableLine(visibleLine, tail, prefixes[parts.length]),
+      state.logMonitor.keywords,
+    );
     if (tracker.preview && !groups.length) { logMonitorUpdateEvent(tracker.preview, []); }
     const event = tracker.previewLine(visibleLine, groups.map((group) => group.text), state.logMonitor.pendingPosition);
     if (event) {
@@ -7389,6 +7518,12 @@ function autoReplyResetStream(sessionId = '') {
   state.autoReply.feedSession = sessionId;
 }
 
+function autoReplyIsSshLogin(sessionId) {
+  const session = getActiveSessionInfo(sessionId);
+  if (!session || String(session.type || '').toLowerCase() !== 'ssh') { return false; }
+  return String(session.state || '').toLowerCase() !== 'connected';
+}
+
 // Feeds raw device text through the line assembler, then matches rules against
 // each complete line and against the unfinished tail. The tail is what a
 // prompt looks like: the device prints `Password: ` and waits.
@@ -7403,6 +7538,17 @@ function autoReplyFeedRaw(rawText) {
   if (!sessionId) { return; }
   const text = String(rawText || '');
   if (!text) { return; }
+
+  // Until an SSH session is connected, its terminal shows ProbeX's own login
+  // prompts (`user@host's password:`). Rules are written for device consoles;
+  // answering here would send a device password to the SSH server as the
+  // login password. Nothing is kept from this text either, so a stale prompt
+  // tail cannot match against the first line after login.
+  if (autoReplyIsSshLogin(sessionId)) {
+    autoReplyDismissPending();
+    autoReplyResetLine();
+    return;
+  }
 
   // A prompt waiting for the user has no line terminator after it. Once the
   // device prints one, that prompt is behind the cursor and its hint is stale:
@@ -7532,6 +7678,7 @@ function autoReplyDrawHint(pending) {
   const term = xterm;
   if (!term) { return; }
   const hasPrompt = autoReplySanitizeForTerminal(pending.line).trim().length > 0;
+  pending.timestampPrefix = serialTimestampStates.get(pending.sessionId)?.linePrefix || '';
   pending.term = term;
   pending.rendered = true;
   autoReplyTerminalWrite(term, `${hasPrompt ? '   ' : '\r\n'}${autoReplyHintMarkup(pending)}`);
@@ -7555,16 +7702,16 @@ function autoReplyEraseHint(pending) {
   const term = pending.term;
   if (!term) { return; }
   autoReplyTerminalWrite(term, '\r\x1b[2K');
-  autoReplyRedrawLineOn(term, pending.line);
+  autoReplyRedrawLineOn(term, pending.line, pending.timestampPrefix);
 }
 
 // The transcript still holds the device's own copy of the prompt; this redraw
 // exists only so the terminal does not lose the prompt whose line the hint was
 // sharing. It is written dim, as app prose.
-function autoReplyRedrawLineOn(term, line) {
+function autoReplyRedrawLineOn(term, line, timestampPrefix = '') {
   const visible = autoReplySanitizeForTerminal(line).replace(/^\s+$/, '');
   if (!visible) { return; }
-  autoReplyTerminalWrite(term, `\x1b[2m${visible}\x1b[0m`);
+  autoReplyTerminalWrite(term, `\x1b[2m${timestampPrefix}${visible}\x1b[0m`);
 }
 
 function autoReplyWaitForEnter(rule, response, line, sessionId) {
@@ -8026,6 +8173,7 @@ function applyAppSettings(settingsProfile) {
   const autoOpenAt = settingsProfile?.autoOpenAtPanel !== false;
   const atPanelVisible = settingsProfile?.atPanelVisible === true;
   setAtPanelVisible(atPanelVisible);
+  setTerminalTimestamps(settingsProfile?.terminalTimestamps === true, { persist: false });
   if (els.settingAutoOpenAtPanel) {
     els.settingAutoOpenAtPanel.checked = autoOpenAt;
   }
@@ -8109,6 +8257,7 @@ function readAppSettings() {
     language: window.probexI18n.normalize(state.profile.settings?.language),
     autoOpenAtPanel: Boolean(els.settingAutoOpenAtPanel?.checked ?? true),
     atPanelVisible: Boolean(state.atPanelVisible),
+    terminalTimestamps: state.terminalTimestamps,
     scrollback: clampScrollback(els.settingScrollback?.value ?? state.profile.settings?.scrollback),
     fontSize: clampTerminalFontSize(
       els.settingTerminalFontSize?.value ?? state.profile.settings?.fontSize
@@ -8786,6 +8935,7 @@ async function openNewSessionModal(initialType = 'serial', options = {}) {
       const after = modalPortsPresence(payload);
       if (after !== before) {
         nsModal.ports = payload.ports || [];
+        cachePortMetadata(nsModal.ports);
         nsModal.groups = payload.groups || [];
         nsModal.devicesWithoutPorts = payload.devicesWithoutPorts || [];
         nsModal.portSignature = modalPortsSignature(payload);
@@ -8814,6 +8964,7 @@ async function loadModalPorts() {
       if (!painted) nsModal.portList.innerHTML = '<div class="ns-no-ports">Failed to scan ports.</div>';
       return;
     }
+    cachePortMetadata(payload.ports);
     const signature = modalPortsSignature(payload);
     if (painted && signature === nsModal.portSignature) {
       return;
@@ -9255,9 +9406,11 @@ async function connectFromModal() {
   state.serialConfig.rtscts = nsModal.rtsctsToggle?.checked || false;
   state.serialConfig.xonxoff = nsModal.xonxoffToggle?.checked || false;
 
+  const portInfo = nsModal.ports.find((item) => item.device === nsModal.selectedPort);
   closeNewSessionModal();
   await connectPort({
     portOverride: nsModal.selectedPort,
+    portInfo,
     baudrate: state.serialConfig.baudrate,
     bytesize: state.serialConfig.bytesize,
     parity: state.serialConfig.parity,
@@ -9289,9 +9442,9 @@ async function connectTelnetFromModal() {
   closeNewSessionModal();
   try {
     const result = await requestJson('/api/telnet/connect', { method: 'POST', body });
+    adoptOpenedSession(result);
     appendTerminal(`[app] Telnet connected: ${host}. Session: ${result.sessionId}`);
     await refreshSessions();
-    activateSessionById(result.sessionId);
   } catch (err) {
     appendTerminal(`[app] Telnet connect failed: ${err.message}`);
   }
@@ -9364,13 +9517,7 @@ async function connectSshFromModal() {
   try {
     const result = await requestJson('/api/ssh/connect', { method: 'POST', body });
     closeNewSessionModal();
-    const cached = state.sessionsCache.find((item) => item.sessionId === result.sessionId);
-    if (cached) {
-      Object.assign(cached, { ...result, ...cached, type: result.type, port: result.port });
-    } else {
-      state.sessionsCache.push(result);
-    }
-    activateSessionById(result.sessionId);
+    adoptOpenedSession(result);
     appendTerminal(`[app] SSH session created: ${host}:${body.port}. Session: ${result.sessionId}`);
     await refreshSessions();
     // Auto-switch to explorer sidebar for SSH sessions. Idempotent on purpose:
@@ -9381,6 +9528,29 @@ async function connectSshFromModal() {
   } catch (err) {
     appendTerminal(`[app] SSH connect failed: ${err.message}`);
   }
+}
+
+/**
+ * Puts a session the user just opened on screen as the active terminal.
+ *
+ * Every "open" path -- New Session (SSH/Telnet), Duplicate, Reconnect from
+ * Recent, and any future transport -- goes through here with the connect
+ * response, before the session list refresh lands: the new instance must be
+ * the active tab immediately, even while it is still `connecting` (e.g. at its
+ * login prompt) and even when the strip already overflows. A state event that
+ * beat the response keeps its state; the response fills in everything else.
+ */
+function adoptOpenedSession(result) {
+  if (!result?.sessionId) return;
+  if (!Array.isArray(state.sessionsCache)) state.sessionsCache = [];
+  const cached = state.sessionsCache.find((item) => item.sessionId === result.sessionId);
+  if (cached) {
+    Object.assign(cached, result, { state: cached.state || result.state });
+  } else {
+    state.sessionsCache.push({ ...result });
+  }
+  if (state.sessionId && state.sessionId !== result.sessionId) cancelReconnect('switch session');
+  activateSessionById(result.sessionId);
 }
 
 function activateSessionById(sessionId) {
@@ -10384,7 +10554,7 @@ async function handleSocketMessage(payload) {
     if (payload.gap > 0) {
       // The display channel dropped chunks to keep the core reading; the raw
       // capture on disk is complete. Say so instead of silently skipping.
-      enqueueTerminalData(targetSessionId, `\r\n\x1b[33m[probeX] 显示不完整：界面跳过了 ${payload.gap} 段数据（磁盘 capture 完整）\x1b[0m\r\n`);
+      enqueueTerminalData(targetSessionId, `\r\n\x1b[33m[probeX] 显示不完整：界面跳过了 ${payload.gap} 段数据（磁盘 capture 完整）\x1b[0m\r\n`, { timestamps: false });
     }
     const decoded = payload.bytes
       ? decodeSessionBytes(targetSessionId, payload.bytes)
@@ -10393,8 +10563,9 @@ async function handleSocketMessage(payload) {
     return;
   }
   if (payload.type === 'session.state') {
-    if (['failed', 'disconnected', 'closed'].includes(payload.state)) {
-      explorerAutoBrowseSessions.delete(payload.sessionId);
+    if (payload.state === 'closed') {
+      state.explorer.pathBySession.delete(payload.sessionId);
+      state.explorer.shownSessions.delete(payload.sessionId);
     }
     recordAppEvent(`[app] Session ${String(payload.state || 'unknown')}.`, String(payload.sessionId || ''));
     // Immediately patch the matching session in cache so badge updates instantly.
@@ -10429,6 +10600,7 @@ async function handleSocketMessage(payload) {
         }
       }
     }
+    void syncExplorerWithActiveSession();
     if ((payload.state === 'failed' || payload.state === 'disconnected' || payload.state === 'closed')
       && payload.sessionId === state.sessionId
       && Date.now() > state.suppressReconnectUntil) {
@@ -10485,11 +10657,120 @@ async function handleSocketMessage(payload) {
   }
 }
 
-function enqueueTerminalData(sessionId, text) {
+function formatSerialTimestamp(at) {
+  const date = new Date(at);
+  const pad = (value, width = 2) => String(value).padStart(width, '0');
+  return `[${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
+    + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}] `;
+}
+
+function formatSerialTimestampChunk(sessionId, text, receivedAt, enabled, onTimestamp = null) {
+  let stream = serialTimestampStates.get(sessionId);
+  if (!stream) {
+    stream = { lineStart: true, linePrefix: '', escape: '' };
+    serialTimestampStates.set(sessionId, stream);
+  }
+  const value = String(text || '');
+  if (!enabled && !stream.escape && !/[\x1b\x90\x98\x9b\x9d-\x9f]/.test(value)) {
+    const lastNewline = value.lastIndexOf('\n');
+    const tail = value.slice(lastNewline + 1);
+    if (lastNewline >= 0) {
+      stream.lineStart = true;
+      stream.linePrefix = '';
+    }
+    if (stream.lineStart && /[\t\x20-\x7e\xa0-\uffff]/.test(tail)) stream.lineStart = false;
+    return value;
+  }
+
+  const parts = [];
+  let start = 0;
+  let prefix = '';
+  // Keep escape sequences intact even when they span reads, and track line
+  // starts while disabled so enabling midway through a line waits for the next.
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    const char = value[index];
+    if (stream.escape === 'esc') {
+      if (char === '[') stream.escape = 'csi';
+      else if (char === ']') stream.escape = 'osc';
+      else if ('PX^_'.includes(char)) stream.escape = 'string';
+      else if (code === 0x1b || (code >= 0x20 && code <= 0x2f)) continue;
+      else stream.escape = '';
+    } else if (stream.escape === 'csi') {
+      if (code === 0x1b) stream.escape = 'esc';
+      else if (code >= 0x40 && code <= 0x7e) stream.escape = '';
+    } else if (stream.escape === 'osc' || stream.escape === 'string') {
+      if (code === 0x9c || (stream.escape === 'osc' && code === 0x07)) stream.escape = '';
+      else if (code === 0x1b) stream.escape += '-esc';
+    } else if (stream.escape === 'osc-esc' || stream.escape === 'string-esc') {
+      if (char === '\\' || code === 0x9c) stream.escape = '';
+      else if (code !== 0x1b) stream.escape = stream.escape.slice(0, -4);
+    } else if (code === 0x1b) {
+      stream.escape = 'esc';
+    } else if (code === 0x9b) {
+      stream.escape = 'csi';
+    } else if (code === 0x9d) {
+      stream.escape = 'osc';
+    } else if (code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f) {
+      stream.escape = 'string';
+    } else if (code === 0x0a) {
+      stream.lineStart = true;
+      stream.linePrefix = '';
+    } else if (code === 0x09 || (code >= 0x20 && code !== 0x7f && (code < 0x80 || code >= 0xa0))) {
+      if (stream.lineStart && enabled) {
+        if (!prefix) prefix = formatSerialTimestamp(receivedAt);
+        stream.linePrefix = prefix;
+        parts.push(value.slice(start, index), prefix);
+        if (onTimestamp) onTimestamp(index, prefix);
+        start = index;
+      }
+      stream.lineStart = false;
+    }
+  }
+  if (!parts.length) return value;
+  parts.push(value.slice(start));
+  return parts.join('');
+}
+
+function discardTerminalQueueChars(batch, count) {
+  while (count > 0 && batch.chunks.length) {
+    const first = batch.chunks[0];
+    const removed = Math.min(count, first.text.length);
+    count -= removed;
+    batch.length -= removed;
+    if (removed === first.text.length) batch.chunks.shift();
+    else first.text = first.text.slice(removed);
+  }
+}
+
+function enqueueTerminalData(sessionId, text, { timestamps = true } = {}) {
   const key = String(sessionId || '');
   const value = String(text || '');
   if (!value) return;
-  terminalDataQueue.set(key, appendBoundedText(terminalDataQueue.get(key) || '', value, false, MAX_TERMINAL_TEXT_CHARS));
+  const batch = terminalDataQueue.get(key) || { chunks: [], length: 0, trimmed: false };
+  const enabled = timestamps && state.terminalTimestamps;
+  const receivedAt = enabled ? Date.now() : 0;
+  const last = batch.chunks[batch.chunks.length - 1];
+  if (last && last.enabled === enabled && (!enabled || last.receivedAt === receivedAt)) {
+    last.text += value;
+  } else {
+    batch.chunks.push({ text: value, receivedAt, enabled });
+  }
+  batch.length += value.length;
+  if (batch.length > MAX_TERMINAL_TEXT_CHARS) {
+    discardTerminalQueueChars(batch, batch.length - MAX_TERMINAL_TEXT_CHARS);
+    let beforeNewline = 0;
+    for (const chunk of batch.chunks) {
+      const newline = chunk.text.indexOf('\n');
+      if (newline >= 0) {
+        discardTerminalQueueChars(batch, beforeNewline + newline + 1);
+        break;
+      }
+      beforeNewline += chunk.text.length;
+    }
+    batch.trimmed = true;
+  }
+  terminalDataQueue.set(key, batch);
   if (terminalDataFlushFrame) return;
   terminalDataFlushFrame = requestAnimationFrame(flushTerminalDataQueue);
 }
@@ -10498,18 +10779,37 @@ function flushTerminalDataQueue() {
   terminalDataFlushFrame = 0;
   const batches = Array.from(terminalDataQueue.entries());
   terminalDataQueue.clear();
-  for (const [sessionId, text] of batches) {
+  for (const [sessionId, batch] of batches) {
     if (sessionId && !terminalMap.has(sessionId)) {
-      terminalDataQueue.set(sessionId, text);
+      terminalDataQueue.set(sessionId, batch);
       continue;
     }
+    const text = batch.chunks.map((chunk) => chunk.text).join('');
+    const isSerial = String(getActiveSessionInfo(sessionId)?.type || '').toLowerCase() === 'serial';
+    if (batch.trimmed) serialTimestampStates.delete(sessionId);
     const isActive = !sessionId || sessionId === state.activeTerminalKey;
+    const initialPrefix = isSerial ? serialTimestampStates.get(sessionId)?.linePrefix || '' : '';
+    const timestamps = isSerial && isActive && (initialPrefix || batch.chunks.some((chunk) => chunk.enabled)) ? {
+      initialPrefix,
+      insertions: [],
+    } : null;
+    let offset = 0;
+    const displayText = isSerial
+      ? batch.chunks.map((chunk) => {
+        const formatted = formatSerialTimestampChunk(
+          sessionId, chunk.text, chunk.receivedAt, chunk.enabled,
+          timestamps && ((index, prefix) => timestamps.insertions.push({ offset: offset + index, prefix })),
+        );
+        offset += chunk.text.length;
+        return formatted;
+      }).join('')
+      : text;
     if (isActive) {
-      appendTerminal(text, false);
+      appendTerminal(displayText, false);
       // The chunk is opened BEFORE the write so its marker pins the row the
       // write starts on; the tracker is fed once xterm has applied it, at which
       // point the buffer says where each line landed.
-      writeMonitoredTerminal(xterm, text);
+      writeMonitoredTerminal(xterm, displayText, text, timestamps);
       // Auto Reply needs no buffer positions, so it reads the raw chunk here
       // rather than from the applied-write callback below — that callback never
       // runs when the terminal is not ready yet, and a prompt must still be
@@ -10523,8 +10823,8 @@ function flushTerminalDataQueue() {
     }
     const entry = terminalMap.get(sessionId);
     if (entry) {
-      entry.xterm?.write(text);
-      entry.text = appendBoundedText(entry.text || '', text, false, MAX_TERMINAL_TEXT_CHARS);
+      entry.xterm?.write(displayText);
+      entry.text = appendBoundedText(entry.text || '', displayText, false, MAX_TERMINAL_TEXT_CHARS);
     }
   }
 }
@@ -10825,11 +11125,6 @@ function renderDrawerSessions(sessions) {
     els.drawerSessionList.innerHTML = '<div class="empty-note">No active sessions.<br>Click + New Session to connect.</div>';
     return;
   }
-  const keyCounts = new Map();
-  deduped.forEach((session) => {
-    const key = liveSessionOrderKey(session);
-    keyCounts.set(key, (keyCounts.get(key) || 0) + 1);
-  });
   els.drawerSessionList.innerHTML = deduped.map((session) => {
     const stateLabel = String(session.state || '').toLowerCase();
     const isConnected = stateLabel === 'connected';
@@ -10839,8 +11134,7 @@ function renderDrawerSessions(sessions) {
       ? `${escapeHtml(session.type)}://${escapeHtml(session.host || session.port || session.sessionId)}`
       : escapeHtml(session.port || session.sessionId);
     // Duplicates share a name, so the meta line carries the session id tail.
-    const idTag = keyCounts.get(liveSessionOrderKey(session)) > 1
-      ? ` · #${escapeHtml(String(session.sessionId).slice(-6))}` : '';
+    const idTag = escapeHtml(sessionInstanceTag(session, deduped));
     // The meta line names the transport state, not the startup command: every
     // SSH session launched without one carries the login-shell sentinel, which
     // says nothing about *this* session and crowded out the state. A command the
@@ -10926,7 +11220,7 @@ function liveSessionOrderKey(session) {
   if (type === 'ssh' || type === 'telnet') {
     return `live:${type}:${session.host || session.port || session.sessionId}`;
   }
-  return `live:serial:${session?.port || session?.sessionId || ''}`;
+  return `live:${type}:${session?.port || session?.sessionId || ''}`;
 }
 
 function recentSessionOrderKey(entry) {
@@ -11051,9 +11345,9 @@ async function duplicateSession(sessionId) {
     };
   try {
     const result = await requestJson(`/api/${type}/connect`, { method: 'POST', body });
+    adoptOpenedSession(result);
     appendTerminal(`[app] Duplicated ${type}://${session.host}. Session: ${result.sessionId}`);
     await refreshSessions();
-    selectSessionForView(result.sessionId);
   } catch (error) {
     appendTerminal(`[app] Duplicate failed: ${error.message}`);
   }
@@ -11409,9 +11703,9 @@ async function reconnectFromRecent(key) {
         getPty: entry.getPty !== false,
       };
       var result = await requestJson('/api/ssh/connect', { method: 'POST', body: body });
+      adoptOpenedSession(result);
       appendTerminal('[app] SSH reconnected: ' + entry.host + '. Session: ' + result.sessionId);
       await refreshSessions();
-      selectSessionForView(result.sessionId);
       // Auto-switch to explorer sidebar for SSH reconnects (idempotent).
       var sess = (state.sessionsCache || []).find(function(s) { return s.sessionId === result.sessionId; });
       void refreshExplorerForSshSession(sess);
@@ -11431,9 +11725,9 @@ async function reconnectFromRecent(key) {
         encoding: entry.encoding || 'utf-8',
       };
       var result = await requestJson('/api/telnet/connect', { method: 'POST', body: body });
+      adoptOpenedSession(result);
       appendTerminal('[app] Telnet reconnected: ' + entry.host + '. Session: ' + result.sessionId);
       await refreshSessions();
-      selectSessionForView(result.sessionId);
     } catch (err) {
       appendTerminal('[app] Telnet reconnect failed: ' + err.message);
     }
@@ -11482,6 +11776,7 @@ async function deleteSession(sessionId, sessions) {
 
 function destroySessionTerminal(sessionId) {
   terminalDataQueue.delete(sessionId);
+  serialTimestampStates.delete(sessionId);
   const entry = terminalMap.get(sessionId);
   if (!entry) return;
   try { entry.observer?.disconnect(); } catch { /* ignore */ }
@@ -11638,11 +11933,19 @@ function renderSessionControls(sessions) {
 }
 
 
+const STALE_SESSION_STATES = new Set(['failed', 'closed', 'disconnected']);
+
+function isLiveSession(session) {
+  return !STALE_SESSION_STATES.has(String(session?.state || '').toLowerCase());
+}
+
 function deduplicateSessions(sessions) {
   if (!Array.isArray(sessions) || !sessions.length) return [];
-  // Per port: every connected session is shown (SSH/Telnet can hold several
-  // connections to one host, e.g. after Duplicate); stale failed/closed ones
-  // are hidden behind them, and with none connected only the latest is kept.
+  // Every live session is its own instance and always shown: one endpoint can
+  // hold several at once (SSH/Telnet/ADB shells to the same target), and one
+  // still connecting -- e.g. sitting at its login prompt -- is exactly the one
+  // the user is looking at. Only dead sessions are collapsed: per endpoint they
+  // hide behind any live one, and with none live only the latest is kept.
   const byPort = new Map();
   for (const session of sessions) {
     const port = session.port || session.sessionId;
@@ -11651,14 +11954,22 @@ function deduplicateSessions(sessions) {
   }
   const result = [];
   for (const group of byPort.values()) {
-    const connected = group.filter((s) => String(s.state || '').toLowerCase() === 'connected');
-    if (connected.length) {
-      result.push(...connected);
+    const live = group.filter(isLiveSession);
+    if (live.length) {
+      result.push(...live);
     } else {
       result.push(group.reduce((latest, s) => (String(s.sessionId) > String(latest.sessionId) ? s : latest)));
     }
   }
   return result;
+}
+
+/** " · #abc123" when another listed session shares this one's endpoint, so
+    instances of the same target stay tellable apart; '' otherwise. */
+function sessionInstanceTag(session, sessions, separator = ' · ') {
+  const key = liveSessionOrderKey(session);
+  const twins = (sessions || []).filter((item) => liveSessionOrderKey(item) === key).length;
+  return twins > 1 ? `${separator}#${String(session.sessionId).slice(-6)}` : '';
 }
 
 async function requestJson(pathname, options = {}) {
@@ -13715,19 +14026,23 @@ function updateFooterStatus() {
     els.footerPlatform.textContent = 'Linux';
   }
   updateTerminalSessionBadge();
+  syncExplorerWithActiveSession();
   updateExplorerCloseButton();
 }
 
 function updateExplorerCloseButton() {
+  updateExplorerTarget();
   if (!els.explorerCloseSession) return;
-  const hasSession = Boolean(state.sessionId);
-  els.explorerCloseSession.disabled = !hasSession;
-  els.explorerCloseSession.title = hasSession ? 'Close current session' : 'No session selected';
+  const bound = explorerBoundSession();
+  els.explorerCloseSession.disabled = !bound;
+  els.explorerCloseSession.title = bound
+    ? `Close SSH session ${explorerTargetLabel(bound)}`
+    : 'No SSH session bound to Explorer';
 }
 
 const TERMINAL_SESSION_TAB_LIMIT = 3;
 
-function terminalSessionDisplay(session) {
+function terminalSessionDisplay(session, peers) {
   var sessionId = String(session?.sessionId || '');
   var stateLabel = String(session?.state || '').toLowerCase();
   var portLabel = String(session?.port || '');
@@ -13750,16 +14065,21 @@ function terminalSessionDisplay(session) {
   if (!isRemoteSession && stateLabel === 'connected' && isLikelyAtPort(portLabel)) {
     displayText = shortPort + ' @ ' + baud + ' AT';
   }
+  // Instances of one endpoint would otherwise share a label, leaving no way to
+  // tell which pill is the terminal on screen.
+  var instanceTag = sessionInstanceTag(session, peers || [], '');
   if (stateLabel === 'connecting') {
     displayText = isRemoteSession ? shortPort + ' connecting' : shortPort + ' @ ' + baud + ' connecting';
   } else if (stateLabel === 'failed' || stateLabel === 'closed' || stateLabel === 'disconnected') {
     displayText = shortPort + ' (' + stateLabel + ')';
   }
+  if (instanceTag) titleText += ' (' + instanceTag + ')';
 
   return {
     sessionId,
     stateLabel,
     displayText,
+    instanceTag,
     titleText,
     className: 'terminal-session-badge terminal-session-tab state-'
       + (stateLabel.replace(/[^a-z0-9_-]/g, '') || 'unknown'),
@@ -13810,22 +14130,23 @@ function splitTerminalSessionTabs(sessions) {
   };
 }
 
-function renderTerminalSessionTab(session) {
-  var display = terminalSessionDisplay(session);
+function renderTerminalSessionTab(session, peers) {
+  var display = terminalSessionDisplay(session, peers);
   var isActive = display.sessionId === state.sessionId;
   return `<span class="${display.className}${isActive ? ' is-active' : ''}" data-session-tab="${escapeHtml(display.sessionId)}" role="tab" tabindex="0" aria-selected="${isActive ? 'true' : 'false'}" title="${escapeHtml(display.titleText)}">`
     + `<span class="terminal-session-badge-text">${escapeHtml(display.displayText)}</span>`
+    + (display.instanceTag ? `<span class="terminal-session-instance">${escapeHtml(display.instanceTag)}</span>` : '')
     + `<button class="session-close-btn" type="button" data-close-terminal-session="${escapeHtml(display.sessionId)}" title="Disconnect ${escapeHtml(display.displayText)}" aria-label="Disconnect ${escapeHtml(display.displayText)}">${iconMarkup('x')}</button>`
     + '</span>';
 }
 
-function showTerminalSessionOverflow(trigger, sessions) {
+function showTerminalSessionOverflow(trigger, sessions, peers) {
   if (!trigger || !sessions.length) return;
   var rect = trigger.getBoundingClientRect();
   var specs = sessions.map(function(session) {
-    var display = terminalSessionDisplay(session);
+    var display = terminalSessionDisplay(session, peers || sessions);
     return {
-      label: display.displayText,
+      label: display.displayText + (display.instanceTag ? ' ' + display.instanceTag : ''),
       hint: display.stateLabel,
       run: function() { selectSessionForView(display.sessionId); },
     };
@@ -13857,7 +14178,8 @@ function bindTerminalSessionTabs() {
     if (overflow && tabs.contains(overflow)) {
       event.preventDefault();
       event.stopPropagation();
-      showTerminalSessionOverflow(overflow, splitTerminalSessionTabs(terminalSessionTabSessions()).hidden);
+      var all = terminalSessionTabSessions();
+      showTerminalSessionOverflow(overflow, splitTerminalSessionTabs(all).hidden, all);
       return;
     }
 
@@ -13884,7 +14206,7 @@ function updateTerminalSessionBadge() {
   }
 
   var split = splitTerminalSessionTabs(sessions);
-  tabs.innerHTML = split.visible.map(renderTerminalSessionTab).join('')
+  tabs.innerHTML = split.visible.map(function(session) { return renderTerminalSessionTab(session, sessions); }).join('')
     + (split.hidden.length
       ? `<button class="terminal-session-more" type="button" data-session-overflow title="${split.hidden.length} more open session${split.hidden.length === 1 ? '' : 's'}" aria-haspopup="menu">+${split.hidden.length}${iconMarkup('chevron-down')}</button>`
       : '');
@@ -13958,11 +14280,30 @@ function renderAppEvents() {
  * meant before the sidebar could hold a session of its own; the mirror passes
  * its bound id explicitly so typing there cannot land in the main panel's port.
  */
+// Each send is its own HTTP request, and concurrent requests may reach the
+// backend in any order. Keystrokes have to arrive in the order they were typed
+// -- a reordered password is silently wrong -- so sends to one session queue
+// behind each other.
+const rawSendChains = new Map();
+
 async function sendRawData(text, targetSessionId) {
   const sessionId = targetSessionId || resolveActiveSessionId();
   if (!sessionId) {
     return;
   }
+  const previous = rawSendChains.get(sessionId);
+  const current = previous
+    ? previous.then(() => sendRawDataNow(text, sessionId))
+    : sendRawDataNow(text, sessionId);
+  rawSendChains.set(sessionId, current);
+  try {
+    await current;
+  } finally {
+    if (rawSendChains.get(sessionId) === current) { rawSendChains.delete(sessionId); }
+  }
+}
+
+async function sendRawDataNow(text, sessionId) {
   const activeSession = getActiveSessionInfo(sessionId);
   const protocol = activeSession?.type || 'serial';
   try {
@@ -14054,6 +14395,11 @@ function writeToTerminals(text) {
  */
 function clearTerminals() {
   clearTerminalBuffer();
+  const stream = serialTimestampStates.get(state.activeTerminalKey);
+  if (stream) {
+    stream.lineStart = true;
+    stream.linePrefix = '';
+  }
   const reset = '\x1b[H\x1b[2J\x1b[3J';
   const marker = '\x1b[2m[cleared]\x1b[0m\r\n';
   if (xterm && typeof xterm.write === 'function') {
@@ -16510,17 +16856,99 @@ function hydrateFileTransferFromSshModal() {
   if (els.fxCurrentPath) els.fxCurrentPath.value = '.';
   if (els.fxListPath) els.fxListPath.value = '.';
   state.fileTransferSshSessionId = '';
+  updateExplorerTarget();
   updateFxConnectionStatus();
 }
 
+function isConnectedSsh(session) {
+  return session?.type === 'ssh' && String(session.state || '').toLowerCase() === 'connected';
+}
+
+// Explorer only ever shows the SSH session of the selected terminal tab.
+function resolveActiveSshForExplorer() {
+  const current = (state.sessionsCache || []).find((session) => session.sessionId === state.sessionId);
+  if (current?.type === 'ssh') return { session: current };
+  return { error: explorerIdleMessage() };
+}
+
+function explorerIdleMessage() {
+  const current = (state.sessionsCache || []).find((session) => session.sessionId === state.sessionId);
+  if (!state.sessionId || !current) return 'No terminal selected. Explorer shows the files of the selected SSH terminal.';
+  if (current.type !== 'ssh') return 'The current terminal is not SSH. Switch to an SSH tab to browse its files.';
+  const stateLabel = String(current.state || 'connecting').toLowerCase();
+  // `connecting` covers the login prompt: SSH only turns `connected` once it
+  // has an authenticated shell.
+  if (stateLabel === 'connected' || stateLabel === 'connecting') return 'Waiting for SSH login to finish…';
+  return `SSH session ${stateLabel}. Reconnect it to browse its files.`;
+}
+
+function explorerReadySession() {
+  const current = (state.sessionsCache || []).find((session) => session.sessionId === state.sessionId);
+  return isConnectedSsh(current) && current.fileTransferReady !== false ? current : null;
+}
+
+function syncExplorerWithActiveSession() {
+  const ready = explorerReadySession();
+  const current = (state.sessionsCache || []).find((session) => session.sessionId === state.sessionId);
+  const key = ready ? `ssh:${ready.sessionId}` : `idle:${state.sessionId || ''}:${current?.type || ''}:${current?.state || ''}`;
+  if (key === state.explorer.viewKey) return undefined;
+  state.explorer.viewKey = key;
+  const previous = state.fileTransferSshSessionId;
+  if (previous && previous !== ready?.sessionId && els.explorerPath?.value) {
+    state.explorer.pathBySession.set(previous, els.explorerPath.value);
+  }
+  if (!ready) {
+    if (previous) {
+      state.fileTransferSshSessionId = '';
+      explorerBrowseRequestId++;
+    }
+    renderExplorerTree([], explorerIdleMessage());
+    updateExplorerCloseButton();
+    return undefined;
+  }
+  if (!state.explorer.shownSessions.has(ready.sessionId)) {
+    state.explorer.shownSessions.add(ready.sessionId);
+    setBlockExpanded('sidebar-explorer');
+  }
+  hydrateFileTransferFromSession(ready);
+  return explorerBrowse(state.explorer.pathBySession.get(ready.sessionId) || '.');
+}
+
+function explorerBoundSession() {
+  const id = state.fileTransferSshSessionId;
+  return id ? (state.sessionsCache || []).find((session) => session.sessionId === id) || { sessionId: id } : null;
+}
+
+function explorerTargetLabel(session) {
+  if (!session) return '';
+  const host = session.host || els.fxHost?.value || session.sessionId;
+  const user = session.username || els.fxUser?.value || '';
+  const port = Number(session.sshPort || 22);
+  return `${user ? `${user}@` : ''}${host}${port !== 22 ? `:${port}` : ''}`;
+}
+
+function updateExplorerTarget() {
+  const el = els.explorerTarget;
+  if (!el) return;
+  const bound = explorerBoundSession();
+  const sshCount = (state.sessionsCache || []).filter(isConnectedSsh).length;
+  if (!bound) {
+    el.textContent = sshCount ? 'SSH: current terminal is not SSH' : 'SSH: none';
+    el.title = '';
+    el.classList?.toggle('is-stale', false);
+    return;
+  }
+  const stateLabel = String(bound.state || 'connected').toLowerCase();
+  const stale = stateLabel !== 'connected';
+  el.textContent = `SSH: ${explorerTargetLabel(bound)}${stale ? ` (${stateLabel})` : ''}`;
+  el.title = `Explorer is browsing ${explorerTargetLabel(bound)} [${bound.sessionId}]`;
+  el.classList?.toggle('is-stale', stale);
+}
+
 function hydrateFileTransferFromActiveSsh() {
-  const active = (state.sessionsCache || []).find((session) =>
-    session.sessionId === state.sessionId && session.type === 'ssh'
-  ) || (state.sessionsCache || []).find((session) =>
-    session.type === 'ssh' && String(session.state || '').toLowerCase() === 'connected'
-  );
+  const { session: active, error } = resolveActiveSshForExplorer();
   if (!active) {
-    updateFxConnectionStatus('No active SSH session found.');
+    updateFxConnectionStatus(error);
     return false;
   }
   setFxProto('sftp');
@@ -16530,6 +16958,7 @@ function hydrateFileTransferFromActiveSsh() {
   if (els.fxCurrentPath) els.fxCurrentPath.value = '.';
   if (els.fxListPath) els.fxListPath.value = '.';
   state.fileTransferSshSessionId = active.sessionId || '';
+  updateExplorerCloseButton();
   updateFxConnectionStatus('Using active SSH connection.');
   hydrateExplorerFromFileTransfer();
   return true;
@@ -16544,26 +16973,21 @@ function hydrateFileTransferFromSession(session) {
   if (els.fxPassword) els.fxPassword.value = '';
   if (els.fxKeyFile) els.fxKeyFile.value = '';
   state.fileTransferSshSessionId = session.sessionId || '';
+  updateExplorerCloseButton();
   updateFxConnectionStatus('Using active SSH connection.');
   hydrateExplorerFromFileTransfer();
   return true;
 }
 
-const explorerAutoBrowseSessions = new Set();
-
-async function refreshExplorerForSshSession(session) {
-  if (!session || session.type !== 'ssh' || session.state !== 'connected'
-    || session.fileTransferReady === false || explorerAutoBrowseSessions.has(session.sessionId)) return;
-  explorerAutoBrowseSessions.add(session.sessionId);
-  setBlockExpanded('sidebar-explorer');
-  hydrateFileTransferFromSession(session);
-  await explorerBrowse('.');
+// Connect/ready notifications only matter when they concern the selected terminal.
+function refreshExplorerForSshSession() {
+  return syncExplorerWithActiveSession();
 }
 
 function hydrateExplorerFromActiveSsh() {
   const ok = hydrateFileTransferFromActiveSsh();
   if (!ok) {
-    renderExplorerTree([], 'No active SSH session found.');
+    renderExplorerTree([], resolveActiveSshForExplorer().error || 'No active SSH session found.');
     return false;
   }
   hydrateExplorerFromFileTransfer();
@@ -16578,6 +17002,12 @@ let explorerBrowseRequestId = 0;
 
 async function explorerBrowse(pathOverride = null) {
   const requestId = ++explorerBrowseRequestId;
+  const ready = explorerReadySession();
+  if (!ready) {
+    renderExplorerTree([], explorerIdleMessage());
+    return;
+  }
+  if (state.fileTransferSshSessionId !== ready.sessionId) hydrateFileTransferFromSession(ready);
   setFxProto('sftp');
   const pathValue = pathOverride ?? (els.explorerPath?.value || els.fxCurrentPath?.value || '.');
   if (els.fxCurrentPath) els.fxCurrentPath.value = String(pathValue || '.').trim() || '.';

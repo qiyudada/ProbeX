@@ -130,6 +130,7 @@ pub fn default_profile() -> Value {
             "rawInputEnabled": true,
             "autoOpenAtPanel": true,
             "atPanelVisible": false,
+            "terminalTimestamps": false,
             "highlightRulesCollapsed": true,
             "scrollback": DEFAULT_WEBVIEW_SCROLLBACK,
             "fontSize": DEFAULT_WEBVIEW_FONT_SIZE,
@@ -294,6 +295,10 @@ pub fn sanitize_profile(value: &Value) -> Result<Value> {
     settings_out.insert(
         "atPanelVisible".into(),
         json!(is_true(s("atPanelVisible")?)),
+    );
+    settings_out.insert(
+        "terminalTimestamps".into(),
+        json!(is_true(s("terminalTimestamps")?)),
     );
     settings_out.insert(
         "sidebarCollapsedBlocks".into(),
@@ -1139,6 +1144,28 @@ mod tests {
         assert_eq!(lang(r#"{"settings":{"language":"fr"}}"#), "en");
         assert_eq!(lang(r#"{"settings":{"language":1}}"#), "en");
         assert_eq!(lang(r#"{}"#), "en");
+    }
+
+    #[test]
+    fn terminal_timestamps_round_trip_through_profile_and_config() {
+        let dir = crate::test_support::test_dir();
+        assert_eq!(default_profile()["settings"]["terminalTimestamps"], false);
+        assert_eq!(
+            sanitize_profile(&json!({"settings": {"terminalTimestamps": "true"}})).unwrap()
+                ["settings"]["terminalTimestamps"],
+            false
+        );
+        for enabled in [true, false] {
+            let profile =
+                sanitize_profile(&json!({"settings": {"terminalTimestamps": enabled}})).unwrap();
+            write_profile(dir.path(), &profile).unwrap();
+            let saved = read_profile(dir.path());
+            assert_eq!(saved["settings"]["terminalTimestamps"], enabled);
+            let current =
+                sanitize_profile(&json!({"settings": {"terminalTimestamps": !enabled}})).unwrap();
+            let restored = apply_config_bundle(&current, &export_config_bundle(&saved)).unwrap();
+            assert_eq!(restored.profile["settings"]["terminalTimestamps"], enabled);
+        }
     }
 
     #[test]

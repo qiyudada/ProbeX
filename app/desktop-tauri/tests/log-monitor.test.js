@@ -82,6 +82,54 @@ for (const highlight of [false, true]) {
   });
 }
 
+test('timestamped display output still feeds raw serial lines to monitoring and auto reply', (t) => {
+  const ctx = setup(t, { highlight: true });
+  const autoReply = [];
+  ctx.probe.sandbox.autoReplyFeedRaw = (text) => autoReply.push(text);
+  ctx.probe.read(`
+    state.terminalTimestamps = true;
+    state.sessionsCache = [{ sessionId: 'serial-monitor', type: 'serial' }];
+  `);
+  ctx.feed('ERROR serial failure\r\n');
+  ctx.apply();
+  assert.match(ctx.writes.join(''), /\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}\] /);
+  assert.equal(ctx.probe.read('state.logMonitor.matches[0].line'), 'ERROR serial failure');
+  assert.deepEqual(autoReply, ['ERROR serial failure\r\n']);
+});
+
+test('monitor matches device text rather than generated timestamps, including split lines', (t) => {
+  const ctx = setup(t);
+  const now = new Date(2026, 11, 7, 19, 24, 51, 123).getTime();
+  const stamp = '[2026-12-07 19:24:51.123] ';
+  ctx.probe.sandbox.Date = class extends Date { static now() { return now; } };
+  ctx.probe.sandbox.logMonitorVisibleLine = (_position, line) =>
+    line.startsWith('ER') ? stamp + line : line;
+  ctx.probe.read(`
+    state.terminalTimestamps = true;
+    state.sessionsCache = [{ sessionId: 'serial-monitor', type: 'serial' }];
+    state.logMonitor.keywords = ProbexTracker.normalizeGroups([
+      { id: 'errors', text: '^ERROR', isRegex: true },
+      { id: 'device-time', text: '^\\\\[2026', isRegex: true }
+    ]).map(group => ({ ...group, hits: 0 }));
+  `);
+  ctx.feed('ERROR first\r\nER');
+  ctx.apply();
+  ctx.feed('ROR second\r\n');
+  ctx.apply();
+  ctx.probe.read('state.terminalTimestamps = false');
+  ctx.feed(`${stamp}device time\r\n`);
+  ctx.apply();
+  ctx.probe.read('state.terminalTimestamps = true');
+  ctx.probe.call('enqueueTerminalData', 'serial-monitor', 'ERROR third\r\n');
+  ctx.probe.read('state.terminalTimestamps = false');
+  ctx.probe.call('enqueueTerminalData', 'serial-monitor', `${stamp}device time again\r\n`);
+  ctx.probe.call('flushTerminalDataQueue');
+  ctx.apply();
+  assert.equal(ctx.probe.read('state.logMonitor.keywords[0].hits'), 3);
+  assert.equal(ctx.probe.read('state.logMonitor.keywords[1].hits'), 2,
+    'a device timestamp still matches, but generated timestamps do not');
+});
+
 test('buffered split keywords reach the monitor once, in write order', (t) => {
   const ctx = setup(t, { highlight: true });
   ctx.feed('ERR');

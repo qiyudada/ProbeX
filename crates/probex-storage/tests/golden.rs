@@ -13,7 +13,39 @@ use serde_json::{json, Value};
 
 fn golden() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/golden.json");
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    let mut fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    fixture["defaultProfileText"] = json!(with_timestamp_setting(
+        fixture["defaultProfileText"].as_str().unwrap()
+    ));
+    for key in ["profiles", "applies"] {
+        for case in fixture[key].as_array_mut().unwrap() {
+            if let Some(text) = case["text"].as_str() {
+                case["text"] = json!(with_timestamp_setting(text));
+            }
+        }
+    }
+    fixture
+}
+
+// The golden files predate the desktop timestamp setting; keep comparing every
+// legacy field while adding the new default to the expected profile.
+fn with_timestamp_setting(text: &str) -> String {
+    let mut value: Value = serde_json::from_str(text).unwrap();
+    let profile = if value.get("profile").is_some() {
+        &mut value["profile"]
+    } else {
+        &mut value
+    };
+    let settings = profile["settings"].as_object_mut().unwrap();
+    assert!(settings.contains_key("atPanelVisible"));
+    for (key, entry) in std::mem::take(settings) {
+        let is_anchor = key == "atPanelVisible";
+        settings.insert(key, entry);
+        if is_anchor {
+            settings.insert("terminalTimestamps".into(), json!(false));
+        }
+    }
+    stringify_pretty(&value)
 }
 
 fn parse(text: &Value) -> Value {

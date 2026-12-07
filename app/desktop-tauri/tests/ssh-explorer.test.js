@@ -51,9 +51,10 @@ async function bootExplorer() {
   return { probe, requests, listings };
 }
 
-test('SSH connected waits for authentication, then lists the newly ready session rather than the selected one', async () => {
+test('SSH connected waits for authentication, then lists the selected session once it is ready', async () => {
   const { probe, requests, listings } = await bootExplorer();
   try {
+    probe.read("state.sessionId = 'new'; state.fileTransferSshSessionId = ''");
     await probe.call('handleSocketMessage', { type: 'session.state', sessionId: 'new', state: 'connected' });
     assert.equal(requests.length, 0, 'a login/password prompt is not SFTP readiness');
     await probe.call('handleSocketMessage', {
@@ -72,7 +73,7 @@ test('SSH connected waits for authentication, then lists the newly ready session
     assert.equal(requests[0].body.path, '.');
     assert.equal(probe.read('els.explorerPath.value'), '/home/new');
     assert.ok(listings.some((item) => item.entries?.[0]?.name === 'data'));
-    assert.equal(probe.read('state.sessionId'), 'old', 'refreshing Explorer does not change terminals');
+    assert.equal(probe.read('state.sessionId'), 'new', 'refreshing Explorer does not change terminals');
   } finally {
     probe.cleanup();
   }
@@ -81,7 +82,7 @@ test('SSH connected waits for authentication, then lists the newly ready session
 test('ready-before-cache and duplicate notifications issue only one initial listing', async () => {
   const { probe, requests } = await bootExplorer();
   try {
-    probe.read('state.sessionsCache = []');
+    probe.read("state.sessionsCache = []; state.sessionId = 'new'");
     const session = { sessionId: 'new', type: 'ssh', state: 'connected', host: 'new-host',
       username: 'user', fileTransferReady: true };
     await probe.call('handleSocketMessage', { type: 'ssh.ready', session });
@@ -97,15 +98,17 @@ test('ready-before-cache and duplicate notifications issue only one initial list
 test('fast connections browse without waiting for another socket notification', async () => {
   const { probe, requests } = await bootExplorer();
   try {
-    await probe.call('refreshExplorerForSshSession', {
-      sessionId: 'fast', type: 'ssh', state: 'connected', host: 'fast-host',
-      fileTransferReady: true,
-    });
+    probe.read(`
+      state.sessionsCache.push(
+        { sessionId: 'fast', type: 'ssh', state: 'connected', host: 'fast-host', fileTransferReady: true },
+        { sessionId: 'serial', type: 'serial', state: 'connected' });
+      state.sessionId = 'fast';
+    `);
+    await probe.call('refreshExplorerForSshSession');
     assert.equal(requests.length, 1);
     assert.equal(requests[0].body.sshSessionId, 'fast');
-    await probe.call('refreshExplorerForSshSession', {
-      sessionId: 'serial', type: 'serial', state: 'connected',
-    });
+    probe.read("state.sessionId = 'serial'");
+    await probe.call('refreshExplorerForSshSession');
     assert.equal(requests.length, 1);
   } finally {
     probe.cleanup();
@@ -122,7 +125,7 @@ test('a late connect response does not overwrite the authenticated interactive u
       nsModal.sshUser.value = '';
       nsModal.sshAuthMethod.value = 'prompt';
     `);
-    probe.sandbox.activateSessionById = () => {};
+    probe.sandbox.activateSessionById = (id) => { probe.read(`state.sessionId = '${id}'`); };
     probe.sandbox.requestJson = async () => ({
       sessionId: 'new', type: 'ssh', state: 'connecting', host: 'new-host',
       sshPort: 2222, username: '', fileTransferReady: false,
@@ -157,19 +160,23 @@ test('automatic listing failures remain visible in Explorer', async () => {
   }
 });
 
-test('a slower previous SSH listing cannot replace the newly connected target', async () => {
+test('a slower listing of the previous tab cannot replace the newly selected SSH session', async () => {
   const { probe, listings } = await bootExplorer();
   try {
     const pending = new Map();
     probe.sandbox.requestJsonWithTimeout = (url, options) => new Promise((resolve) => {
       pending.set(options.body.sshSessionId, resolve);
     });
-    const first = probe.call('refreshExplorerForSshSession', {
-      sessionId: 'first', type: 'ssh', state: 'connected', host: 'first-host', fileTransferReady: true,
-    });
-    const second = probe.call('refreshExplorerForSshSession', {
-      sessionId: 'second', type: 'ssh', state: 'connected', host: 'second-host', fileTransferReady: true,
-    });
+    probe.read(`
+      state.sessionsCache = [
+        { sessionId: 'first', type: 'ssh', state: 'connected', host: 'first-host', fileTransferReady: true },
+        { sessionId: 'second', type: 'ssh', state: 'connected', host: 'second-host', fileTransferReady: true },
+      ];
+      state.sessionId = 'first';
+    `);
+    const first = probe.call('syncExplorerWithActiveSession');
+    probe.read("state.sessionId = 'second'");
+    const second = probe.call('syncExplorerWithActiveSession');
     pending.get('second')({ path: '/second', entries: [{ name: 'second-dir' }] });
     await second;
     pending.get('first')({ path: '/first', entries: [{ name: 'first-dir' }] });
@@ -178,6 +185,76 @@ test('a slower previous SSH listing cannot replace the newly connected target', 
     assert.equal(probe.read('state.fileTransferSshSessionId'), 'second');
     assert.ok(listings.some((item) => item.entries?.[0]?.name === 'second-dir'));
     assert.ok(!listings.some((item) => item.entries?.[0]?.name === 'first-dir'));
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('Explorer follows the selected tab: each SSH shows its own files, serial shows none, and paths are remembered', async () => {
+  const { probe, requests, listings } = await bootExplorer();
+  try {
+    probe.sandbox.requestJsonWithTimeout = async (url, options) => {
+      requests.push(options.body);
+      return { path: options.body.path === '.' ? `/home/${options.body.sshSessionId}` : options.body.path, entries: [] };
+    };
+    probe.read(`
+      state.sessionsCache = [
+        { sessionId: 'serial', type: 'serial', state: 'connected', port: '/dev/ttyUSB0' },
+        { sessionId: 'a', type: 'ssh', state: 'connected', host: 'a-host', fileTransferReady: true },
+        { sessionId: 'b', type: 'ssh', state: 'connected', host: 'b-host', fileTransferReady: true },
+      ];
+      state.fileTransferSshSessionId = '';
+      state.sessionId = 'a';
+    `);
+    await probe.call('syncExplorerWithActiveSession');
+    assert.equal(requests.at(-1).sshSessionId, 'a');
+    await probe.call('explorerBrowse', '/home/a/src');
+
+    probe.read("state.sessionId = 'b'");
+    await probe.call('syncExplorerWithActiveSession');
+    assert.equal(requests.at(-1).sshSessionId, 'b');
+    assert.equal(requests.at(-1).path, '.');
+
+    probe.read("state.sessionId = 'serial'");
+    const count = requests.length;
+    await probe.call('syncExplorerWithActiveSession');
+    assert.equal(requests.length, count, 'a serial tab lists nothing');
+    assert.equal(probe.read('state.fileTransferSshSessionId'), '');
+    assert.match(listings.at(-1).message, /not SSH/);
+    await probe.call('explorerBrowse');
+    assert.equal(requests.length, count, 'Refresh on a serial tab does not reach any SSH host');
+
+    probe.read("state.sessionId = 'a'");
+    await probe.call('syncExplorerWithActiveSession');
+    assert.equal(requests.at(-1).sshSessionId, 'a');
+    assert.equal(requests.at(-1).path, '/home/a/src', 'switching back returns to the folder left open');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('Explorer close targets the selected SSH session, and a disconnect clears the tree', async () => {
+  const { probe, listings } = await bootExplorer();
+  try {
+    const deleted = [];
+    probe.sandbox.requestJson = async (url, options) => { deleted.push({ url, method: options?.method }); return {}; };
+    probe.sandbox.refreshSessions = async () => {};
+    probe.sandbox.appendTerminal = () => {};
+    probe.read(`
+      state.sessionsCache[0].fileTransferReady = true;
+      state.fileTransferSshSessionId = '';
+    `);
+    await probe.call('syncExplorerWithActiveSession');
+    assert.equal(probe.read('state.fileTransferSshSessionId'), 'old');
+    await probe.call('handleSocketMessage', { type: 'session.state', sessionId: 'old', state: 'disconnected' });
+    assert.equal(probe.read('state.fileTransferSshSessionId'), '');
+    assert.match(listings.at(-1).message, /SSH session disconnected/);
+
+    probe.read("state.sessionId = 'new'; state.sessionsCache[1].state = 'connected'; state.sessionsCache[1].fileTransferReady = true");
+    await probe.call('syncExplorerWithActiveSession');
+    probe.call('updateExplorerCloseButton');
+    await probe.call('closeSession', probe.read('state.fileTransferSshSessionId'));
+    assert.deepEqual(deleted, [{ url: '/api/sessions/new', method: 'DELETE' }]);
   } finally {
     probe.cleanup();
   }
@@ -212,7 +289,7 @@ test('Follow tracks the selected terminal and notices cwd changes without parsin
     cwd = '/home/old/1803_sdk';
     await probe.call('syncTerminalFolder');
     assert.equal(requests[1].path, '/home/old/1803_sdk');
-    probe.read("state.sessionsCache[1].state = 'connected'; state.sessionId = 'new'");
+    probe.read("Object.assign(state.sessionsCache[1], { state: 'connected', fileTransferReady: true }); state.sessionId = 'new'");
     cwd = '/home/new/path with spaces';
     await probe.call('syncTerminalFolder');
     assert.equal(queries.at(-1), 'new');

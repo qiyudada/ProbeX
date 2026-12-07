@@ -17,8 +17,8 @@ Rust 中执行；运行时不需要 Python、Node.js 或 Electron。
 - **设备识别**：枚举串口与 USB 设备树，识别接口、驱动和可能的设备角色。
 - **日志分析**：失败模式扫描、关键词跟踪、Observe 断言、上下文打包与导入导出。
 - **网络与协议**：iPerf3 测试、文件传输、SMS PDU 编解码和多种远程连接。
-- **AI Agent 接入**：通过作用域令牌、有效期和人工确认控制外部 Agent；所有操作显示在
-  **AI Trace** 中，写入另记入审计日志。
+- **AI Agent 接入**：通过作用域令牌、有效期和人工确认控制外部 Agent；发送到端口的
+  命令显示在 **AI Trace** 中，写入另记入审计日志。
 - **中英文界面**：可在设置中即时切换，设备输出和终端内容保持原文。
 
 ## 快速开始
@@ -31,6 +31,10 @@ cargo run -p probex-desktop
 
 启动后从首页新建串口或 SSH 会话。常用的串口参数包括端口、波特率、数据位、校验位和
 停止位；打开串口后会默认把 `DTR/RTS` 置低，可在连接设置中修改。
+
+识别为 AT 的端口连接成功后会自动打开 AT 命令面板，可在设置中关闭自动打开。终端顶部的
+**时间戳**按钮可为之后收到的串口新行显示本地时间，默认关闭并记住选择；SSH/Telnet 显示、
+发送数据和原始采集文件不受影响。
 
 ### 命令行
 
@@ -63,58 +67,137 @@ probeX version
    和有效期后，复制生成的交接文本给 Agent。令牌只对已勾选的串口有效，可随时续期或撤销。
 2. 使用 `probeX mcp` 启动 stdio MCP 服务，由 Agent 自行持有一个独立进程和串口会话。
 
+将鼠标停留在 Assistant 的目录标题上即可查看内容，点击标题可保持展开；也可使用键盘的
+Enter 或空格键展开、收起。
+
 桌面工作台支持多串口授权，并可通过已有 SSH 会话为 Linux 上的 Agent 建立反向隧道。
 授权覆盖多个串口时，每次调用必须明确指定端口。危险命令会等待人工确认，超时则拒绝。
-Agent 的发送、回复、日志读取、确认和拒绝会显示在 **AI Trace** 中。
+**AI Trace** 只记录 Agent 发送到端口的命令，模组回显仍在终端中查看。
 
 常用工具包括 `serial_send`、`serial_capture`、`session_info`、`log_grep` 和
 `skill_search`。Agent 从桌面工作台接入时会复用已打开的会话，不会抢占界面的串口。
 
 ## 从源码构建
 
-需要稳定版 Rust。Node.js 仅用于安装 Tauri CLI、构建前端依赖和运行前端测试。
+probeX 的发布原则是源码优先：仓库只提交源码、构建配置和静态前端资源，不提交
+`target/`、安装包或本地编译出的可执行文件。用户可以从本文说明的步骤自行构建和修改；
+如果项目同时提供预编译版本，应作为 GitHub Releases 的附件发布，并附带 SHA-256 校验值，
+而不是放进源码仓库。安装包应在目标操作系统上原生构建；Tauri 不能替代 Windows 与
+Linux 各自的打包环境。
 
-### Linux
+### 构建环境
 
-Ubuntu 22.04 及以上版本可先安装系统依赖：
+| 目标 | 构建机需要 |
+|---|---|
+| 命令行、本地 API 和 MCP 服务 | Rust stable |
+| 桌面应用、便携版和安装包 | Rust stable、Node.js LTS（含 npm）及对应平台的 Tauri 系统依赖 |
+
+桌面程序运行时不需要 Rust 或 Node.js。Windows 目标机需要 WebView2 Runtime；Linux
+目标机需要 GTK 3、WebKitGTK 4.1 和图形会话。
+
+### 只构建命令行和无界面程序
+
+这一方式不需要 Node.js，也不需要 Tauri 的桌面依赖：
 
 ```bash
-sudo apt install build-essential libwebkit2gtk-4.1-dev libgtk-3-dev \
-  libayatana-appindicator3-dev librsvg2-dev libssl-dev libudev-dev libxdo-dev
+cargo build --release -p probex-cli --locked
 ```
 
-然后构建：
+产物为 `target/release/probex`，Windows 上为 `target\release\probex.exe`。该程序支持
+`list`、`usb`、`send`、`monitor`、`serve` 和 `mcp` 等无界面命令。
+
+### Linux 桌面版
+
+以下命令适用于 Ubuntu 22.04/24.04。先安装编译工具和 WebKitGTK、GTK 等系统库：
 
 ```bash
-cargo build -p probex-cli             # 命令行
-cargo build -p probex-desktop         # 桌面工作台
-cargo test --workspace --locked
+sudo apt update
+sudo apt install -y build-essential curl wget file libwebkit2gtk-4.1-dev \
+  libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev \
+  libudev-dev libxdo-dev
 ```
 
-如需构建安装包，再进入 `app/desktop-tauri/` 安装前端依赖并使用 Tauri：
+从仓库根目录启动开发版：
+
+```bash
+cargo run -p probex-desktop
+```
+
+生成不带安装器的发布版可执行文件：
 
 ```bash
 cd app/desktop-tauri
-npm install
+npm ci
+npm run build:portable
+```
+
+产物为 `target/release/probeX`。如需 `.deb` 和 AppImage：
+
+```bash
 npm run build
 ```
 
-Linux 桌面程序依赖系统的 GTK、WebKit 和图形会话；在没有显示服务的主机上请使用
-`probex serve`、`probex mcp` 或其他命令行模式。
+安装包位于 `target/release/bundle/deb/` 和 `target/release/bundle/appimage/`。构建
+AppImage 时，Tauri 的打包工具可能在首次构建时下载额外组件。无显示服务的机器可以完成
+编译，但无法运行桌面窗口；此类环境应使用 `probex serve`、`probex mcp` 或 CLI。
 
-### Windows
+其他 Linux 发行版请安装与之对应的 GTK 3、WebKitGTK 4.1、AppIndicator、librsvg、
+OpenSSL、udev 和 xdotool 开发包；包名可能不同。
 
-需要 Rust stable、Visual Studio C++ Build Tools 和 WebView2 Runtime。当前构建使用
-Tauri，因此首次构建前端时还需要 Node.js：
+### Windows 桌面版
+
+推荐使用 64 位 Windows 10/11 和 MSVC 工具链：
+
+1. 安装 [Rust stable](https://rustup.rs/)，并确认使用的是 MSVC 工具链：
+   `rustup default stable-x86_64-pc-windows-msvc`。
+2. 安装 Visual Studio 2022 Build Tools，勾选 **Desktop development with C++** 和
+   Windows 10/11 SDK。连接器、C++ 运行库和 SDK 都由这一工作负载提供。
+3. 安装 Node.js LTS，然后在 PowerShell 中进入仓库根目录：
 
 ```powershell
 cd app\desktop-tauri
-npm install
+npm ci
+```
+
+生成不带安装器的发布程序：
+
+```powershell
+npm run build:portable
+```
+
+主要产物为 `target\release\probeX.exe`。`probeX.exe` 不带参数时打开桌面工作台，
+带 CLI 子命令时执行无界面功能。分发便携版时请保留构建目录中随程序生成的运行文件；
+如果同目录存在 `WebView2Loader.dll` 等依赖，也必须与 exe 一起打包。如需 NSIS 安装包：
+
+```powershell
 npm run build
 ```
 
-生成的程序位于 Cargo/Tauri 的输出目录。目标机器不需要 Node.js 或 Rust，但需要可用的
-WebView2 Runtime。
+安装包位于 `target\release\bundle\nsis\`。安装包配置会在缺少 WebView2 Runtime 时使用
+Bootstrapper 安装；目标机器仍需能够访问 Microsoft 的下载服务，或提前离线安装
+WebView2 Evergreen Runtime。若 `link.exe` 找不到，重新打开 Visual Studio Developer
+PowerShell，或确认 Build Tools 的 C++ 工作负载和 Windows SDK 已安装。
+
+### 发布前检查
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked
+cargo test --workspace --locked
+
+cd app/desktop-tauri
+npm ci
+npm test
+```
+
+分别检查 Linux 和 Windows 的发布产物，并在目标系统上实际启动桌面版。若发布二进制，
+请同时生成校验文件，例如：
+
+```bash
+sha256sum target/release/probeX
+```
+
+PowerShell 可使用 `Get-FileHash target\release\probeX.exe -Algorithm SHA256`。
 
 ## 数据目录
 

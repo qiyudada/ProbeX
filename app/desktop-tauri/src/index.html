@@ -173,6 +173,7 @@
               </span>
             </div>
             <div class="block-body">
+              <div id="explorer-target" class="explorer-target">SSH: none</div>
               <input id="explorer-path" class="compact-input explorer-path-input" type="text" value="." placeholder="/home/user">
               <div id="explorer-tree" class="explorer-tree" aria-label="Remote file explorer" tabindex="0" role="tree">
                 <div class="explorer-empty">Use an active SSH session, then refresh.</div>
@@ -433,7 +434,8 @@
                  icon-sized, for those builds; on Linux the title-bar box is
                  already there and CSS keeps this button out of the row. -->
             <button id="header-command-palette" class="icon-btn header-palette-btn" title="Command Palette"><svg class="icon"><use href="#i-search"/></svg></button>
-            <span class="at-status-pill" id="at-status-pill" title="AT Panel Off">AT<span class="at-dot"></span></span>
+            <button type="button" class="at-status-pill" id="at-status-pill" title="AT Panel Off" aria-pressed="false">AT<span class="at-dot"></span></button>
+            <button type="button" id="terminal-timestamp-toggle" class="icon-btn has-label" title="Show serial timestamps" aria-label="Show serial timestamps" aria-pressed="false"><svg class="icon"><use href="#i-clock"/></svg>Timestamp</button>
 
             <button id="decode-toggle" class="icon-btn has-label" title="Toggle numeral decode (hover/select)"><svg class="icon"><use href="#i-swap"/></svg>Decode</button>
 
@@ -1306,59 +1308,61 @@
             <div id="aa-approvals"></div>
           </section>
 
-          <section class="aa-section">
-            <h4 class="aa-title">Authorise an external agent</h4>
-            <p class="aa-hint">Only the ticked serial ports are shared; ports opened later are not added. With several ports, add a note to each (e.g. which image it runs): the agent sees it and must name the port for every command. Access can be changed or revoked at any time, and dangerous commands still need your confirmation.</p>
-            <div id="mcp-attach-session" class="aa-sessions" aria-label="Serial sessions to authorise"></div>
-            <div class="aa-form">
-              <label class="aa-field">
-                <span>Access</span>
-                <select id="mcp-attach-mode" class="compact-select">
-                  <option value="write" selected>Read + write (can send commands)</option>
-                  <option value="read">Read-only (watch logs)</option>
-                </select>
-              </label>
-              <label class="aa-field">
-                <span>Agent runs on</span>
-                <select id="mcp-attach-where" class="compact-select">
-                  <option value="remote" selected>Linux server (SSH reverse tunnel)</option>
-                  <option value="local">This computer</option>
-                </select>
-              </label>
-              <label class="aa-field">
-                <span>Name</span>
-                <input id="mcp-attach-label" class="compact-input" type="text" placeholder="Claude Code · desk" maxlength="80">
-              </label>
-              <label class="aa-field">
-                <span>Expires after (min)</span>
-                <input id="mcp-attach-ttl" class="compact-input" type="number" value="120" min="5" max="1440" step="5">
-              </label>
-            </div>
-            <!-- Remote: probeX opens the reverse tunnel itself over an SSH session
-                 it holds to the agent's host. "Manual" keeps the ssh -R route for
-                 hosts probeX has no session to. -->
-            <div id="mcp-attach-remote" class="aa-form aa-remote">
-              <label class="aa-field">
-                <span>Via SSH session (one-click tunnel)</span>
-                <select id="mcp-attach-ssh" class="compact-select"></select>
-              </label>
-              <label class="aa-field">
-                <span>Linux port (loopback)</span>
-                <input id="mcp-attach-remote-port" class="compact-input" type="number" min="1" max="65535" placeholder="Same as here">
-              </label>
-              <label id="mcp-attach-remote-host-field" class="aa-field hidden">
-                <span>SSH host alias</span>
-                <input id="mcp-attach-remote-host" class="compact-input" type="text" placeholder="linux-agent" maxlength="100">
-              </label>
-              <div class="aa-actions aa-remote-hint">
-                <span id="mcp-attach-ssh-hint" class="aa-hint"></span>
-                <button id="mcp-attach-ssh-new" class="action-btn action-small hidden" type="button">Connect to a Linux server…</button>
+          <section class="aa-section aa-disclosure" data-aa-disclosure>
+            <h4 class="aa-title"><button class="aa-disclosure-toggle" type="button" aria-expanded="false" aria-controls="aa-authorise-body">Authorise an external agent<svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></button></h4>
+            <div id="aa-authorise-body" class="aa-disclosure-body" hidden>
+              <p class="aa-hint">Only the ticked serial ports are shared; ports opened later are not added. With several ports, add a note to each (e.g. which image it runs): the agent sees it and must name the port for every command. Access can be changed or revoked at any time, and dangerous commands still need your confirmation.</p>
+              <div id="mcp-attach-session" class="aa-sessions" aria-label="Serial sessions to authorise"></div>
+              <div class="aa-form">
+                <label class="aa-field">
+                  <span>Access</span>
+                  <select id="mcp-attach-mode" class="compact-select">
+                    <option value="write" selected>Read + write (can send commands)</option>
+                    <option value="read">Read-only (watch logs)</option>
+                  </select>
+                </label>
+                <label class="aa-field">
+                  <span>Agent runs on</span>
+                  <select id="mcp-attach-where" class="compact-select">
+                    <option value="remote" selected>Linux server (SSH reverse tunnel)</option>
+                    <option value="local">This computer</option>
+                  </select>
+                </label>
+                <label class="aa-field">
+                  <span>Name</span>
+                  <input id="mcp-attach-label" class="compact-input" type="text" placeholder="Claude Code · desk" maxlength="80">
+                </label>
+                <label class="aa-field">
+                  <span>Expires after (min)</span>
+                  <input id="mcp-attach-ttl" class="compact-input" type="number" value="120" min="5" max="1440" step="5">
+                </label>
+              </div>
+              <!-- Remote: probeX opens the reverse tunnel itself over an SSH session
+                   it holds to the agent's host. "Manual" keeps the ssh -R route for
+                   hosts probeX has no session to. -->
+              <div id="mcp-attach-remote" class="aa-form aa-remote">
+                <label class="aa-field">
+                  <span>Via SSH session (one-click tunnel)</span>
+                  <select id="mcp-attach-ssh" class="compact-select"></select>
+                </label>
+                <label class="aa-field">
+                  <span>Linux port (loopback)</span>
+                  <input id="mcp-attach-remote-port" class="compact-input" type="number" min="1" max="65535" placeholder="Same as here">
+                </label>
+                <label id="mcp-attach-remote-host-field" class="aa-field hidden">
+                  <span>SSH host alias</span>
+                  <input id="mcp-attach-remote-host" class="compact-input" type="text" placeholder="linux-agent" maxlength="100">
+                </label>
+                <div class="aa-actions aa-remote-hint">
+                  <span id="mcp-attach-ssh-hint" class="aa-hint"></span>
+                  <button id="mcp-attach-ssh-new" class="action-btn action-small hidden" type="button">Connect to a Linux server…</button>
+                </div>
+              </div>
+              <div class="aa-actions">
+                <button id="mcp-attach-create" class="action-btn action-small" type="button">Authorise and open tunnel</button>
               </div>
             </div>
-            <div class="aa-actions">
-              <button id="mcp-attach-create" class="action-btn action-small" type="button">Authorise and open tunnel</button>
-              <span id="mcp-attach-status" class="editor-test-status"></span>
-            </div>
+            <span id="mcp-attach-status" class="editor-test-status" role="status"></span>
           </section>
 
           <section id="aa-result" class="aa-section hidden">
@@ -1370,23 +1374,27 @@
             <div id="aa-steps" class="aa-steps"></div>
           </section>
 
-          <section class="aa-section">
-            <div class="aa-title-row">
-              <h4 class="aa-title">Authorised agents</h4>
-              <div class="aa-log-actions">
-                <button id="mcp-attach-refresh" class="action-btn action-small" type="button">Refresh</button>
-                <button id="mcp-attach-revoke-all" class="action-btn action-small danger" type="button" title="Revoke every token now; your own terminal input is not affected">Revoke all</button>
+          <section class="aa-section aa-disclosure" data-aa-disclosure>
+            <h4 class="aa-title"><button class="aa-disclosure-toggle" type="button" aria-expanded="false" aria-controls="aa-agents-body">Authorised agents<svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></button></h4>
+            <div id="aa-agents-body" class="aa-disclosure-body" hidden>
+              <div class="aa-title-row">
+                <div class="aa-log-actions">
+                  <button id="mcp-attach-refresh" class="action-btn action-small" type="button">Refresh</button>
+                  <button id="mcp-attach-revoke-all" class="action-btn action-small danger" type="button" title="Revoke every token now; your own terminal input is not affected">Revoke all</button>
+                </div>
               </div>
+              <div id="mcp-attach-list" class="mcp-attach-list"></div>
             </div>
-            <div id="mcp-attach-list" class="mcp-attach-list"></div>
           </section>
 
-          <section class="aa-section">
-            <div class="aa-title-row">
-              <h4 class="aa-title">Activity</h4>
-              <button id="aa-open-trace" class="action-btn action-small" type="button">Open AI Trace</button>
+          <section class="aa-section aa-disclosure" data-aa-disclosure>
+            <h4 class="aa-title"><button class="aa-disclosure-toggle" type="button" aria-expanded="false" aria-controls="aa-activity-body">Activity<svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></button></h4>
+            <div id="aa-activity-body" class="aa-disclosure-body" hidden>
+              <div class="aa-title-row">
+                <button id="aa-open-trace" class="action-btn action-small" type="button">Open AI Trace</button>
+              </div>
+              <p class="aa-hint">Every command an agent sends to a port is written to the AI Trace in the bottom panel (device replies stay in the terminal); every write is also recorded in <code>audit/audit.jsonl</code>.</p>
             </div>
-            <p class="aa-hint">Every step an agent takes (commands, replies, log reads, confirmations) is written to the AI Trace in the bottom panel; every write is also recorded in <code>audit/audit.jsonl</code>.</p>
           </section>
         </div>
       </aside>

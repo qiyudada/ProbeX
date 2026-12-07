@@ -232,6 +232,72 @@ test('BOUND_CONTROLS names only ids that actually exist in index.html', () => {
   assert.deepEqual(phantom, [], `ids in BOUND_CONTROLS that index.html does not define: ${phantom.join(', ')}`);
 });
 
+test('assistant sections preview on hover and stay open when pinned or focused', () => {
+  const handlers = {};
+  const button = {
+    attributes: { 'aria-expanded': 'false' },
+    addEventListener(event, handler) { handlers[`button:${event}`] = handler; },
+    setAttribute(name, value) { this.attributes[name] = value; },
+  };
+  const field = {};
+  const body = { hidden: true, contains: (node) => node === field };
+  const section = {
+    querySelector: (selector) => selector === '.aa-disclosure-toggle' ? button : body,
+    addEventListener(event, handler) { handlers[`section:${event}`] = handler; },
+    contains: (node) => node === button || node === field,
+  };
+  const probe = bootRenderer({ querySelectorAll: { '[data-aa-disclosure]': () => [section] } });
+  try {
+    assert.equal(body.hidden, true);
+    handlers['button:mouseenter']();
+    assert.equal(body.hidden, false);
+    assert.equal(button.attributes['aria-expanded'], 'true');
+    handlers['section:mouseleave']();
+    assert.equal(body.hidden, true);
+    assert.equal(button.attributes['aria-expanded'], 'false');
+
+    handlers['button:mouseenter']();
+    probe.sandbox.document.activeElement = field;
+    handlers['section:mouseleave']();
+    assert.equal(body.hidden, false, 'leaving the mouse must not hide a focused form');
+    handlers['section:focusout']({ relatedTarget: null });
+    assert.equal(body.hidden, true);
+
+    handlers['button:mouseenter']();
+    handlers['button:click']();
+    probe.sandbox.document.activeElement = button;
+    handlers['section:mouseleave']();
+    handlers['section:focusout']({ relatedTarget: null });
+    assert.equal(body.hidden, false, 'click pins a hovered section');
+    handlers['button:mouseenter']();
+    handlers['button:click']();
+    assert.equal(body.hidden, true, 'a second click closes it even while hovered');
+    handlers['button:mouseenter']();
+    assert.equal(body.hidden, true, 'manual close lasts until the pointer leaves');
+    handlers['section:mouseleave']();
+    handlers['button:mouseenter']();
+    assert.equal(body.hidden, false);
+    handlers['section:mouseleave']();
+    handlers['button:click']();
+    assert.equal(body.hidden, false, 'click also opens without hover');
+    handlers['button:click']();
+    assert.equal(body.hidden, true);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('assistant headings control initially hidden sections without hiding approvals or hand-over', () => {
+  const html = fs.readFileSync(path.join(appRoot, 'index.html'), 'utf8');
+  for (const id of ['aa-authorise-body', 'aa-agents-body', 'aa-activity-body']) {
+    assert.match(html, new RegExp(`<button[^>]*aria-expanded="false"[^>]*aria-controls="${id}"`));
+    assert.match(html, new RegExp(`<div id="${id}" class="aa-disclosure-body" hidden>`));
+  }
+  assert.match(html, /id="aa-approvals-section" class="aa-section aa-approvals hidden"/);
+  assert.match(html, /id="aa-result" class="aa-section hidden"/);
+  assert.match(html, /<\/div>\s*<span id="mcp-attach-status" class="editor-test-status" role="status"/);
+});
+
 test('scrollback slider previews capacity and commits it to every terminal', async () => {
   const handlers = {};
   const slider = {
@@ -1961,9 +2027,13 @@ test('an external agent\'s approval lands in the access view and opens the panel
 
     assert.equal(nodes.probe.read('state.aiPanelCollapsed'), false, 'a pending approval has to be on screen');
     const trace = nodes.probe.read('state.aiTraceText');
-    assert.match(trace, /\[agent [0-9:]+\] · Claude · desk · Authorised · read \+ write/);
-    assert.match(trace, /Claude · desk · Sent · COM3\n {4}AT/, 'what the agent sent is in the AI Trace');
-    assert.match(trace, /Asked to confirm · COM3/);
+    assert.match(trace, /\[agent [0-9:]+\] · Claude · desk · Sent · COM3\n {4}AT/, 'what the agent sent is in the AI Trace');
+    assert.doesNotMatch(trace, /Authorised|Asked to confirm/, 'only commands sent to the port are traced');
+    nodes.probe.call('ingestAgentActivity', [{
+      type: 'agent.command_result', agentId: 'atc_1', sessionId: 'sess_1', port: 'COM3',
+      response: 'OK', responseBytes: 2, seq: 4, ts,
+    }]);
+    assert.doesNotMatch(nodes.probe.read('state.aiTraceText'), /Reply · COM3/, 'the device reply is not in the AI Trace');
     // The initial fetch overlaps the live stream: a replayed entry is not written twice.
     nodes.probe.call('ingestAgentActivity', [{
       type: 'agent.command', agentId: 'atc_1', sessionId: 'sess_1', port: 'COM3', command: 'AT', seq: 2, ts,

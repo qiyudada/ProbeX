@@ -133,14 +133,16 @@ test('a line that completes later does not fire a second time', async (t) => {
   await delay(10);
 });
 
-test('the next prompt on a new line fires again', (t) => {
+test('the next prompt on a new line fires again', async (t) => {
   const { probe, calls } = bootConfigured([{ pattern: 'Password:', response: 'secret\\n' }]);
   t.after(() => probe.cleanup());
 
   feed(probe, 'Password: ');
   feed(probe, '\r\n');
   feed(probe, 'Password: ');
-  assert.equal(calls.length, 2, 'a fresh line is a fresh prompt');
+  // Sends to one session go out one after another.
+  await delay(10);
+  assert.equal(sendCalls(calls).length, 2, 'a fresh line is a fresh prompt');
 });
 
 test('an echo of the last response is not answered', async (t) => {
@@ -529,6 +531,7 @@ test('custom login, password and Enter-only rules created in settings send the e
   feed(probe, 'word: ');
   feed(probe, '\r\nWelcome\r\nPress ENTER to continue');
   feed(probe, '\r\nboot>');
+  await delay(10);
   assert.deepEqual(sends.map((call) => Buffer.from(call.body.base64, 'base64').toString('utf8')),
     ['root\r', 'admin\r', '\r', 'go']);
   assert.doesNotMatch(probe.read('state.terminalText'), /admin/);
@@ -672,6 +675,25 @@ test('Escape cancels the hint without sending, and the key is swallowed', async 
   assert.match(writes.join(''), /\r\x1b\[2K/, 'the hint is erased from the terminal');
 });
 
+test('dismissing a serial prompt hint preserves its displayed timestamp', (t) => {
+  const { probe } = bootWaiting([{ pattern: 'Password:', response: 'secret\\n' }]);
+  t.after(() => probe.cleanup());
+  const writes = attachTerminal(probe);
+  const now = new Date(2026, 11, 7, 19, 24, 51, 123).getTime();
+  probe.sandbox.Date = class extends Date { static now() { return now; } };
+  probe.read(`
+    state.terminalTimestamps = true;
+    state.activeTerminalKey = 'sess_1';
+    state.sessionsCache = [{ sessionId: 'sess_1', type: 'serial' }];
+    terminalMap.set('sess_1', { xterm, text: '' });
+  `);
+  probe.call('enqueueTerminalData', 'sess_1', 'Password: ');
+  probe.call('flushTerminalDataQueue');
+  probe.read('state.terminalTimestamps = false');
+  assert.equal(pressKey(probe, '\x1b'), true);
+  assert.match(writes.join(''), /\r\x1b\[2K\x1b\[2m\[2026-12-07 19:24:51\.123\] Password: \x1b\[0m/);
+});
+
 test('typing anything else dismisses the hint and reaches the device', async (t) => {
   const { probe, calls } = bootWaiting([{ pattern: 'login:', response: 'root\\n' }]);
   t.after(() => probe.cleanup());
@@ -681,6 +703,83 @@ test('typing anything else dismisses the hint and reaches the device', async (t)
   assert.equal(pressKey(probe, 'a'), false, 'the keystroke is the user taking over');
   assert.equal(probe.read('state.autoReply.pending'), null);
   assert.equal(sendCalls(calls).length, 0, 'dismissing must not send the rule response either');
+});
+
+test('the SSH login prompt is never answered: Enter there goes to the login, not the rule', async (t) => {
+  // Reconnecting from Recent asks for the SSH password in the terminal. A
+  // case-insensitive `Password:` rule matches that prompt, and confirming it
+  // would log in with the device's password instead of the one typed.
+  const { probe, calls } = bootWaiting([{ pattern: 'Password:', response: 'device\\n' }]);
+  t.after(() => probe.cleanup());
+  attachTerminal(probe);
+  probe.read('state.sessionsCache = [{ sessionId: "sess_1", type: "ssh", state: "connecting" }];');
+
+  feed(probe, "user@host.example's password: ");
+  assert.equal(probe.read('state.autoReply.pending'), null, 'no hint on the login prompt');
+  assert.equal(pressKey(probe, '\r'), false, 'Enter must reach the login as Enter');
+
+  // Once logged in, the stale prompt tail must not match the first shell line.
+  probe.read('state.sessionsCache[0].state = "connected";');
+  feed(probe, '\r\nLast login: Mon Dec  7\r\n$ ');
+  assert.equal(probe.read('state.autoReply.pending'), null);
+
+  // Inside the shell the rule works again (su, a nested login, ...).
+  feed(probe, 'Password: ');
+  assert.notEqual(probe.read('state.autoReply.pending'), null);
+  await delay(10);
+  assert.equal(calls.filter((call) => /\/send-text$/.test(call.url)).length, 0);
+});
+
+test('a paste is the user taking over: the next Enter submits it, not the rule response', async (t) => {
+  const { probe, calls } = bootWaiting([{ pattern: 'Password:', response: 'device\\n' }]);
+  t.after(() => probe.cleanup());
+  attachTerminal(probe);
+  probe.read('state.sessionsCache = [{ sessionId: "sess_1", type: "ssh", state: "connected" }];');
+  probe.sandbox.navigator = { clipboard: { readText: () => Promise.resolve('typed-secret') } };
+
+  feed(probe, 'Password: ');
+  assert.notEqual(probe.read('state.autoReply.pending'), null);
+
+  probe.call('pasteClipboardToTerminal');
+  await delay(10);
+  assert.equal(probe.read('state.autoReply.pending'), null, 'pasting dismisses the hint');
+  assert.equal(pressKey(probe, '\r'), false, 'Enter must reach the session as Enter');
+  await delay(10);
+
+  const sent = calls.filter((call) => /\/send-text$/.test(call.url)).map((call) => call.body.text);
+  assert.deepEqual(sent, ['typed-secret']);
+});
+
+test('keystrokes reach the session in the order they were typed', async (t) => {
+  // A password typed at the SSH prompt has no echo: if two keystroke requests
+  // overtook each other, the login would fail with no visible reason.
+  const probe = bootRenderer();
+  t.after(() => probe.cleanup());
+  const arrived = [];
+  const releases = [];
+  probe.sandbox.fetch = (url, options) => {
+    if (!/\/api\/ssh\/ssh_1\/send-text$/.test(String(url))) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    }
+    const text = JSON.parse(options.body).text;
+    return new Promise((resolve) => {
+      releases.push(() => {
+        arrived.push(text);
+        resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) });
+      });
+    });
+  };
+  await delay(60); // let boot's own session refresh settle first
+  probe.read('state.sessionsCache = [{ sessionId: "ssh_1", type: "ssh", state: "connecting" }];');
+
+  for (const key of ['p', 'w', '\r']) { probe.call('sendRawData', key, 'ssh_1'); }
+  await delay(5);
+  assert.equal(releases.length, 1, 'the next key waits for the previous request');
+  while (arrived.length < 3) {
+    releases[arrived.length]();
+    await delay(5);
+  }
+  assert.deepEqual(arrived, ['p', 'w', '\r']);
 });
 
 test('a device line terminator makes the pending prompt stale', (t) => {

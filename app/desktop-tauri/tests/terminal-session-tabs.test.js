@@ -84,3 +84,48 @@ test('the terminal header returns to a single no-session pill when all sessions 
     probe.cleanup();
   }
 });
+
+test('a second SSH instance at its login prompt gets its own tagged, active tab beside connected ones', async () => {
+  const { probe, tabs } = bootTerminalTabs();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.read(`
+      state.sessionId = 'ssh_aaaaaa';
+      state.sessionsCache = [
+        { sessionId: 'ssh_aaaaaa', type: 'ssh', host: '10.0.0.1', port: '10.0.0.1:22', state: 'connected' },
+        { sessionId: 'ssh_bbbbbb', type: 'ssh', host: '10.0.0.1', port: '10.0.0.1:22', state: 'connected' },
+        { sessionId: 'ssh_cccccc', type: 'ssh', host: '10.0.0.1', port: '10.0.0.1:22', state: 'connected' },
+      ];
+    `);
+    probe.call('adoptOpenedSession', {
+      sessionId: 'ssh_dddddd', type: 'ssh', host: '10.0.0.1', port: '10.0.0.1:22', state: 'connecting',
+    });
+
+    assert.equal(probe.read('state.sessionId'), 'ssh_dddddd');
+    assert.equal(sessionTabs(tabs.innerHTML).length, 3);
+    assert.match(tabs.innerHTML,
+      /data-session-tab="ssh_dddddd" role="tab"[^>]*aria-selected="true"[\s\S]*?10\.0\.0\.1:22 connecting<\/span><span class="terminal-session-instance">#dddddd</,
+      'the new instance is the visible active tab, still connecting, and tellable from its twins');
+    assert.match(tabs.innerHTML, /terminal-session-instance">#aaaaaa</);
+    assert.match(tabs.innerHTML, /data-session-overflow[^>]*>\s*\+1\s*<svg/);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('only dead sessions are collapsed per endpoint; every live instance is kept', async () => {
+  const { probe } = bootTerminalTabs();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const kept = probe.call('deduplicateSessions', [
+      { sessionId: 'ssh_1', port: 'h:22', state: 'connected' },
+      { sessionId: 'ssh_2', port: 'h:22', state: 'connecting' },
+      { sessionId: 'ssh_3', port: 'h:22', state: 'closed' },
+      { sessionId: 'sess_1', port: '/dev/ttyUSB0', state: 'failed' },
+      { sessionId: 'sess_2', port: '/dev/ttyUSB0', state: 'closed' },
+    ]).map((session) => session.sessionId);
+    assert.deepEqual(Array.from(kept), ['ssh_1', 'ssh_2', 'sess_2']);
+  } finally {
+    probe.cleanup();
+  }
+});

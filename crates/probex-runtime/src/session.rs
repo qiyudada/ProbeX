@@ -15,7 +15,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -90,6 +90,10 @@ pub struct Session {
     taps: Mutex<HashMap<u64, mpsc::UnboundedSender<Bytes>>>,
     next_tap: AtomicU64,
     sequence: AtomicU64,
+    /// Whether the first received byte promotes `connecting` to `connected`.
+    /// Off for transports whose bytes can precede a usable session (an SSH
+    /// `login as:` prompt), which announce readiness themselves instead.
+    connect_on_data: AtomicBool,
     scan: Mutex<Option<FailureDetector>>,
     capture: Mutex<Option<CaptureHandle>>,
     bus: EventBus,
@@ -122,6 +126,7 @@ impl Session {
             taps: Mutex::new(HashMap::new()),
             next_tap: AtomicU64::new(1),
             sequence: AtomicU64::new(0),
+            connect_on_data: AtomicBool::new(true),
             scan: Mutex::new(matcher.as_ref().map(|factory| factory())),
             capture: Mutex::new(None),
             bus,
@@ -143,6 +148,13 @@ impl Session {
 
     pub fn state(&self) -> String {
         self.info.lock().unwrap().state.clone()
+    }
+
+    /// Keeps the session `connecting` until the transport calls
+    /// [`Session::set_state`] with `connected` itself, however much it prints
+    /// before then (login and password prompts).
+    pub fn require_explicit_ready(&self) {
+        self.connect_on_data.store(false, Ordering::SeqCst);
     }
 
     pub fn set_transport(&self, transport: Transport) {
@@ -223,7 +235,8 @@ impl Session {
         }
         self.scan_failures(chunk);
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
-        let was_connecting = self.state() == "connecting";
+        let was_connecting =
+            self.connect_on_data.load(Ordering::SeqCst) && self.state() == "connecting";
         self.bus.publish_data(&self.id, sequence, bytes);
         if was_connecting {
             self.set_state("connected", None);
@@ -477,6 +490,26 @@ mod tests {
         let (total, tail) = session.log_snapshot();
         assert_eq!(total, 11);
         assert_eq!(tail, b"hello world");
+    }
+
+    #[test]
+    fn explicit_ready_sessions_stay_connecting_through_prompts() {
+        let session = Session::new(
+            "ssh1".into(),
+            SessionInfo {
+                kind: "ssh".into(),
+                state: "connecting".into(),
+                ..Default::default()
+            },
+            EventBus::default(),
+            None,
+            None,
+        );
+        session.require_explicit_ready();
+        session.ingest(b"login as: ");
+        assert_eq!(session.state(), "connecting");
+        session.set_state("connected", None);
+        assert_eq!(session.state(), "connected");
     }
 
     #[test]

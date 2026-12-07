@@ -1026,6 +1026,18 @@ button {
   text-overflow: ellipsis;
 }
 
+.explorer-target {
+  padding: 0 2px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.explorer-target.is-stale { color: #e06c75; }
+
 .explorer-status.is-busy { color: #8fb6de; }
 .explorer-status.is-ok { color: #3fb98f; }
 .explorer-status.is-error { color: #e06c75; }
@@ -1691,6 +1703,7 @@ input[type="checkbox"] {
 .send-btn,
 .mode-chip.is-active,
 .toolbar-btn.is-active,
+#terminal-timestamp-toggle.is-active,
 #decode-toggle.active {
   border-color: rgba(var(--accent-rgb), 0.55);
   background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.28), rgba(var(--accent-blue-rgb), 0.18));
@@ -2733,6 +2746,10 @@ input[type="checkbox"] {
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+.workspace:not([data-active-tab="terminal"]) #terminal-timestamp-toggle {
+  display: none;
 }
 
 /* The command palette's home on builds with a native title bar (Windows and
@@ -5864,6 +5881,13 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   min-width: 0;
 }
 
+/* Tells instances of one endpoint apart; never truncated with the label. */
+.terminal-session-instance {
+  flex-shrink: 0;
+  opacity: 0.7;
+  font-size: 0.9em;
+}
+
 .terminal-session-tab {
   flex-shrink: 0;
   cursor: pointer;
@@ -8474,6 +8498,47 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.04em;
+}
+
+.aa-disclosure-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+  white-space: normal;
+  cursor: pointer;
+}
+
+.aa-disclosure-toggle:hover {
+  color: var(--accent);
+}
+
+.aa-disclosure-toggle:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.aa-disclosure-toggle .icon {
+  flex: 0 0 14px;
+  width: 14px;
+  height: 14px;
+  transform: rotate(-90deg);
+}
+
+.aa-disclosure-toggle[aria-expanded="true"] .icon {
+  transform: none;
+}
+
+.aa-disclosure-body[hidden] {
+  display: none;
 }
 
 .aa-title-row {

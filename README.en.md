@@ -21,8 +21,8 @@ and authorization run in Rust. Python, Node.js and Electron are not required at 
   packing and report export.
 - **Network and protocols**: iPerf3 tests, file transfer, SMS PDU encoding/decoding and remote
   connections.
-- **AI Agent access**: scoped tokens, expiry and human approval for external agents. Their work
-  appears in **AI Trace**, while writes are also recorded in an audit log.
+- **AI Agent access**: scoped tokens, expiry and human approval for external agents. Commands they
+  send to a port appear in **AI Trace**, while writes are also recorded in an audit log.
 - **Bilingual UI**: switch between English and Simplified Chinese immediately. Device output
   and terminal contents are never translated.
 
@@ -37,6 +37,11 @@ cargo run -p probex-desktop
 Create a serial or SSH session from the home screen. A serial connection has the usual port,
 baud rate, data bits, parity and stop bits settings. probeX drives `DTR/RTS` low after opening
 a port by default; this can be changed in the connection settings.
+
+Ports identified as AT open the AT command panel on connection; automatic opening can be
+disabled in Settings. The terminal's **Timestamp** button adds local receive times to new
+serial lines. It is off by default and remembers your choice; SSH/Telnet output, transmitted
+data and raw captures are unchanged.
 
 ### Command line
 
@@ -71,10 +76,13 @@ External agents can use probeX in two ways:
 2. Run `probeX mcp` as a standalone stdio MCP server. The agent owns that process and its serial
    connections independently of the desktop UI.
 
+Hover over an Assistant section heading to reveal its contents, or click it to keep it open.
+Keyboard users can expand or collapse a heading with Enter or Space.
+
 The desktop panel supports multiple ports and can create a reverse tunnel over an existing SSH
 session to an agent on a Linux host. When more than one port is shared, every call must name a
-port. Dangerous commands wait for human confirmation and are rejected on timeout. Sends,
-replies, log reads, approvals and refusals are shown in **AI Trace**.
+port. Dangerous commands wait for human confirmation and are rejected on timeout. **AI Trace**
+records only the commands an agent sends to a port; device replies stay in the terminal.
 
 Common tools include `serial_send`, `serial_capture`, `session_info`, `log_grep` and
 `skill_search`. Desktop-attached agents reuse open sessions and do not take the port away from
@@ -82,50 +90,133 @@ the terminal.
 
 ## Build from Source
 
-A stable Rust toolchain is required. Node.js is only needed for the Tauri CLI, frontend
-dependencies and frontend tests.
+probeX is source-first. The repository contains source code, build configuration and static
+frontend assets, but not `target/`, installers or locally built executables. Users can build
+and modify probeX with the steps below. If prebuilt binaries are offered, publish them as
+GitHub Release assets together with SHA-256 checksums instead of committing them to the source
+tree. Installers must be built natively on their target operating system; Tauri does not
+remove the need for the Windows and Linux packaging environments.
 
-### Linux
+### Build requirements
 
-For Ubuntu 22.04 or newer, install the system libraries first:
+| Target | Required on the build machine |
+|---|---|
+| CLI, local API and MCP server | Stable Rust |
+| Desktop app, portable build and installers | Stable Rust, Node.js LTS with npm, and the platform-specific Tauri system dependencies |
+
+Rust and Node.js are not required on the target machine after building. Windows targets need
+the WebView2 Runtime. Linux targets need GTK 3, WebKitGTK 4.1 and a graphical session.
+
+### CLI and headless build only
+
+This path does not require Node.js or the desktop Tauri dependencies:
 
 ```bash
-sudo apt install build-essential libwebkit2gtk-4.1-dev libgtk-3-dev \
-  libayatana-appindicator3-dev librsvg2-dev libssl-dev libudev-dev libxdo-dev
+cargo build --release -p probex-cli --locked
 ```
 
-Then build:
+The executable is written to `target/release/probex`, or `target\release\probex.exe` on
+Windows. It provides the headless `list`, `usb`, `send`, `monitor`, `serve` and `mcp`
+commands.
+
+### Linux desktop app
+
+The following packages apply to Ubuntu 22.04/24.04. Install the compiler, WebKitGTK, GTK and
+other system libraries first:
 
 ```bash
-cargo build -p probex-cli             # command line
-cargo build -p probex-desktop         # desktop workbench
-cargo test --workspace --locked
+sudo apt update
+sudo apt install -y build-essential curl wget file libwebkit2gtk-4.1-dev \
+  libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev \
+  libudev-dev libxdo-dev
 ```
 
-To create installable packages, install frontend dependencies and use the Tauri CLI:
+Run the development build from the repository root:
+
+```bash
+cargo run -p probex-desktop
+```
+
+Create a release executable without an installer:
 
 ```bash
 cd app/desktop-tauri
-npm install
+npm ci
+npm run build:portable
+```
+
+The executable is `target/release/probeX`. To build a Debian package and an AppImage:
+
+```bash
 npm run build
 ```
 
-The Linux desktop app needs GTK, WebKit and a graphical session. On a headless host, use
-`probex serve`, `probex mcp` or another command-line mode.
+Bundles are written under `target/release/bundle/deb/` and
+`target/release/bundle/appimage/`. Tauri's AppImage tooling may download extra components on
+the first build. A headless host can compile the app but cannot open the desktop window; use
+`probex serve`, `probex mcp` or the CLI there.
 
-### Windows
+On other Linux distributions, install the matching development packages for GTK 3,
+WebKitGTK 4.1, AppIndicator, librsvg, OpenSSL, udev and xdotool. Package names vary by
+distribution.
 
-Install Rust stable, Visual Studio C++ Build Tools and the WebView2 Runtime. The first frontend
-build also requires Node.js:
+### Windows desktop app
+
+Use 64-bit Windows 10/11 with the MSVC toolchain:
+
+1. Install [Rust stable](https://rustup.rs/) and select the MSVC host:
+   `rustup default stable-x86_64-pc-windows-msvc`.
+2. Install Visual Studio 2022 Build Tools with **Desktop development with C++** and the
+   Windows 10/11 SDK. This workload supplies the linker, C++ runtime and SDK.
+3. Install Node.js LTS, then run the following from the repository root in PowerShell:
 
 ```powershell
 cd app\desktop-tauri
-npm install
+npm ci
+```
+
+Build the release executable without an installer:
+
+```powershell
+npm run build:portable
+```
+
+The main artifact is `target\release\probeX.exe`. Run it without arguments to open the
+desktop workbench, or with a CLI subcommand for headless operation. When distributing the
+portable build, keep any runtime files generated next to it; if `WebView2Loader.dll` or a
+similar dependency is present, package it with the executable. Build the NSIS installer
+with:
+
+```powershell
 npm run build
 ```
 
-The built application is written to the Cargo/Tauri output directory. The target machine does
-not need Node.js or Rust, but it does need a working WebView2 Runtime.
+The installer is written under `target\release\bundle\nsis\`. The bundle configuration uses
+a WebView2 bootstrapper when the runtime is absent, so the target machine needs access to
+Microsoft's download service unless the Evergreen Runtime is installed offline in advance. If
+`link.exe` cannot be found, reopen Visual Studio Developer PowerShell or verify that the C++
+workload and Windows SDK are installed.
+
+### Release checks
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked
+cargo test --workspace --locked
+
+cd app/desktop-tauri
+npm ci
+npm test
+```
+
+Check both Linux and Windows artifacts and launch the desktop app on each target system before
+publishing. Generate checksums for any distributed binaries:
+
+```bash
+sha256sum target/release/probeX
+```
+
+On PowerShell, use `Get-FileHash target\release\probeX.exe -Algorithm SHA256`.
 
 ## Data Locations
 

@@ -161,6 +161,9 @@ pub async fn ssh_connect(State(state): State<ApiState>, JsonBody(body): JsonBody
             ..Default::default()
         },
     );
+    // Login and password prompts are output too; only `Ready` (an
+    // authenticated shell) makes an SSH session connected.
+    session.require_explicit_ready();
     if ssh.is_connected() {
         session.update_info(|i| i.state = "connected".into());
     }
