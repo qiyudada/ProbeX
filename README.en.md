@@ -12,7 +12,7 @@ and authorization run in Rust. Python, Node.js and Electron are not required at 
 
 ## Capabilities
 
-- **Multi-session workbench**: serial, SSH, SFTP, Telnet, FTP and RDP sessions in one window.
+- **Multi-session workbench**: serial, SSH, SFTP, Telnet, FTP and RDP sessions in one window, with a side-by-side or stacked split terminal to watch two sessions at once.
 - **Evidence-oriented capture**: raw bytes are written independently with `raw.bin`,
   `lines.jsonl`, `meta.json` and SHA-256. A busy UI may drop display frames, not capture data.
 - **Device discovery**: enumerate serial ports and the USB device tree, including interfaces,

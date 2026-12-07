@@ -11,7 +11,7 @@ Rust 中执行；运行时不需要 Python、Node.js 或 Electron。
 
 ## 主要能力
 
-- **多会话终端**：同时管理多个串口、SSH、SFTP、Telnet、FTP 和 RDP 会话。
+- **多会话终端**：同时管理多个串口、SSH、SFTP、Telnet、FTP 和 RDP 会话；终端可左右或上下分屏，同时查看两个会话。
 - **证据式采集**：原始字节独立落盘，生成 `raw.bin`、`lines.jsonl`、`meta.json` 和
   SHA-256；界面繁忙时只丢失显示帧，不丢失采集数据。
 - **设备识别**：枚举串口与 USB 设备树，识别接口、驱动和可能的设备角色。

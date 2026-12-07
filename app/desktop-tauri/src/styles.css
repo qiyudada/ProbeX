@@ -3736,6 +3736,82 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   height: 100%;
 }
 
+/* ── Split terminal ─────────────────────────────────────────────────── */
+/* Two slots share the host via flex-grow ratios; the handle sits between
+   them by `order`. The line-number gutter follows one terminal only, so it
+   steps aside while two are on screen. */
+.terminal-live-body.is-split {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.terminal-live-body.is-split .xterm-line-numbers {
+  display: none;
+}
+
+.xterm-host.is-split {
+  display: flex;
+  flex-direction: row;
+}
+
+.xterm-host.is-split.is-split-column {
+  flex-direction: column;
+}
+
+.xterm-host.is-split.has-markers {
+  box-sizing: border-box;
+  padding-right: 12px;
+}
+
+.xterm-host.is-split .xterm-slot,
+.xterm-host.is-split.has-markers .xterm-slot {
+  width: auto;
+  height: auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+.xterm-host.is-split .xterm-slot::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 1px solid transparent;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.xterm-host.is-split .xterm-slot.is-split-active::after {
+  border-color: rgba(var(--accent-blue-rgb), 0.45);
+}
+
+.terminal-split-handle {
+  order: 1;
+  flex: 0 0 5px;
+  background: var(--border, rgba(116, 135, 158, 0.24));
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 3;
+}
+
+.xterm-host.is-split-column .terminal-split-handle {
+  cursor: row-resize;
+}
+
+.terminal-split-handle:hover,
+.terminal-split-handle.is-dragging {
+  background: rgba(var(--accent-blue-rgb), 0.55);
+}
+
+.terminal-split-btn.is-active {
+  border-color: rgba(var(--accent-blue-rgb), 0.55);
+  color: var(--theme-accent-text-strong, #e8e0ff);
+}
+
+.terminal-session-badge.is-split-pane:not(.is-active) {
+  box-shadow: inset 0 -2px 0 rgba(var(--accent-blue-rgb), 0.45);
+}
+
 /* The 6/7/7/8 inset has to sit on the terminal element, not on the slot that
    wraps it. FitAddon sizes the grid to the parent's box minus the *terminal's*
    own padding, so padding parked on the slot counts as usable text area: the

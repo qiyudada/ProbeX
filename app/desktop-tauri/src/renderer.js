@@ -805,6 +805,10 @@ const state = {
   // script runs. Connecting a session or picking a mode leaves it, and the
   // rail's Home button (or Navigate → Home) returns.
   activeTab: 'home',
+  // Two session terminals side by side ('row') or stacked ('column'). panes
+  // holds the session ids in screen order; the active session is always one of
+  // them, and ratio is the first pane's share of the host. In memory only.
+  terminalSplit: { enabled: false, orientation: 'row', panes: [], ratio: 0.5 },
   // Which sidebar block owns the column, or '' for the menu of headers. In
   // memory only: boot is always the menu, so there is nothing to restore and
   // nothing to persist (see setBlockExpanded).
@@ -1179,6 +1183,7 @@ const els = {
   scanResult: document.getElementById('scan-result'),
   exportTerminalLogBtn: document.getElementById('export-terminal-log'),
   copyTerminalLogBtn: document.getElementById('copy-terminal-log'),
+  terminalSplitToggle: document.getElementById('terminal-split-toggle'),
   footerRuntime: document.getElementById('footer-runtime'),
   footerSession: document.getElementById('footer-session'),
   footerMarkers: document.getElementById('footer-markers'),
@@ -2072,6 +2077,16 @@ function buildAppMenuModel() {
           shortcut: terminalShortcutLabel('G'),
         }),
         appMenuSeparator(),
+        appMenuItem('terminal-split-right', 'Split Right', () => { setTerminalSplit('row'); }, {
+          checked: state.terminalSplit.enabled && state.terminalSplit.orientation === 'row',
+        }),
+        appMenuItem('terminal-split-down', 'Split Down', () => { setTerminalSplit('column'); }, {
+          checked: state.terminalSplit.enabled && state.terminalSplit.orientation === 'column',
+        }),
+        appMenuItem('terminal-unsplit', 'Close Split', () => { setTerminalSplit(''); }, {
+          disabled: !state.terminalSplit.enabled,
+        }),
+        appMenuSeparator(),
         appMenuItem('terminal-focus-input', 'Focus Command Input', () => { runAppShortcut('focus-input'); }, {
           shortcut: terminalShortcutLabel('K'),
         }),
@@ -2566,6 +2581,7 @@ function bindUi() {
   });
   els.exportTerminalLogBtn?.addEventListener('click', () => void exportTerminalLog());
   els.copyTerminalLogBtn?.addEventListener('click', () => void copyTerminalLog());
+  els.terminalSplitToggle?.addEventListener('click', () => { toggleTerminalSplit(); });
   els.openPaletteBtn?.addEventListener('click', openCommandPalette);
   els.headerPaletteBtn?.addEventListener('click', openCommandPalette);
   els.toggleConsoleBtn?.addEventListener('click', toggleConsolePanel);
@@ -4381,6 +4397,16 @@ function createSessionTerminal(sessionId, port) {
   });
   if (!main) return null;
 
+  // In split view a click or focus inside the other pane makes its session the
+  // active one, so typing there reaches that pane's device.
+  const activatePane = () => {
+    if (state.terminalSplit.enabled && state.sessionId !== sessionId && isTerminalSplitPane(sessionId)) {
+      selectSessionForView(sessionId);
+    }
+  };
+  main.slot.addEventListener('mousedown', activatePane, true);
+  main.slot.addEventListener('focusin', activatePane);
+
   // bind decode selection for this terminal
   if (typeof main.term.onSelectionChange === 'function') {
     main.term.onSelectionChange(() => { tryDecodeSelection(); });
@@ -4407,29 +4433,28 @@ function activateSessionTerminal(sessionId) {
   }
   const currentEntry = currentKey !== undefined ? terminalMap.get(currentKey) : null;
 
+  const entry = terminalMap.get(sessionId);
   if (currentEntry && currentKey !== sessionId) {
     // save only terminalText — logEntries/streamRemainder were removed from state
     currentEntry.text = state.terminalText;
-    currentEntry.slot.style.display = 'none';
-    if (currentEntry.observer) {
-      currentEntry.observer.disconnect();
-      currentEntry.observer = null;
-    }
+    if (!entry) setTerminalSlotVisible(currentEntry, false);
   }
 
-  const entry = terminalMap.get(sessionId);
   if (!entry) return;
   state.activeTerminalKey = sessionId;
 
-  entry.slot.style.display = '';
-
-  // Reconnect ResizeObserver on newly visible slot
-  if (typeof ResizeObserver === 'function' && !entry.observer) {
-    entry.observer = new ResizeObserver(() => {
-      fitAndSnapTerminal(entry.xterm, entry.xtermFit);
-    });
-    entry.observer.observe(entry.slot);
+  const split = state.terminalSplit;
+  if (split.enabled) {
+    if (!sessionId) {
+      split.enabled = false;
+      split.panes = [];
+    } else if (!split.panes.includes(sessionId)) {
+      // A session picked from the tabs takes over the pane that had focus.
+      const index = split.panes.indexOf(currentKey);
+      split.panes[index === -1 ? 0 : index] = sessionId;
+    }
   }
+  applyTerminalSplitLayout();
 
   // Refresh vpEl in case it wasn't available when slot was hidden
   if (!entry.vpEl) {
@@ -4455,6 +4480,211 @@ function activateSessionTerminal(sessionId) {
   scheduleAnalysisRefresh();
   scheduleLiveLineNumberRefresh();
   if (xterm && typeof xterm.focus === 'function') xterm.focus();
+}
+
+// ── Split terminal ─────────────────────────────────────────────────────
+
+const TERMINAL_SPLIT_MIN_RATIO = 0.15;
+let terminalSplitHandle = null;
+
+function setTerminalSlotVisible(entry, visible) {
+  if (!entry?.slot) return;
+  if (visible) {
+    entry.slot.style.display = '';
+    if (typeof ResizeObserver === 'function' && !entry.observer) {
+      entry.observer = new ResizeObserver(() => {
+        fitAndSnapTerminal(entry.xterm, entry.xtermFit);
+      });
+      entry.observer.observe(entry.slot);
+    }
+  } else {
+    entry.slot.style.display = 'none';
+    if (entry.observer) {
+      entry.observer.disconnect();
+      entry.observer = null;
+    }
+  }
+}
+
+function clampTerminalSplitRatio(value) {
+  const ratio = Number(value);
+  if (!Number.isFinite(ratio)) return 0.5;
+  return Math.min(1 - TERMINAL_SPLIT_MIN_RATIO, Math.max(TERMINAL_SPLIT_MIN_RATIO, ratio));
+}
+
+function isTerminalSplitPane(sessionId) {
+  const split = state.terminalSplit;
+  return Boolean(split.enabled && sessionId && split.panes.includes(sessionId));
+}
+
+function ensureTerminalSplitHandle() {
+  if (terminalSplitHandle || !els.xtermHost) return terminalSplitHandle;
+  const handle = document.createElement('div');
+  handle.className = 'terminal-split-handle';
+  handle.setAttribute('role', 'separator');
+  handle.setAttribute('aria-label', 'Resize split terminals');
+  handle.title = 'Drag to resize, double-click to reset';
+  handle.addEventListener('pointerdown', startTerminalSplitDrag);
+  handle.addEventListener('dblclick', () => {
+    state.terminalSplit.ratio = 0.5;
+    applyTerminalSplitSizes();
+  });
+  els.xtermHost.appendChild(handle);
+  terminalSplitHandle = handle;
+  return handle;
+}
+
+function applyTerminalSplitSizes() {
+  const split = state.terminalSplit;
+  split.panes.forEach((key, index) => {
+    const slot = terminalMap.get(key)?.slot;
+    if (!slot) return;
+    const share = index === 0 ? split.ratio : 1 - split.ratio;
+    slot.style.flex = `${share} 1 0px`;
+  });
+}
+
+/**
+ * Shows the terminals that belong on screen and hides the rest.
+ *
+ * Single view shows only the active terminal; split view shows both panes in
+ * their screen order with the handle between them. Every slot is visited, so a
+ * slot left visible by an earlier layout cannot linger behind the panes.
+ */
+function applyTerminalSplitLayout() {
+  const split = state.terminalSplit;
+  const visible = split.enabled ? split.panes : [state.activeTerminalKey];
+  for (const [key, entry] of terminalMap) {
+    const index = visible.indexOf(key);
+    setTerminalSlotVisible(entry, index !== -1);
+    if (!entry.slot) continue;
+    const inSplit = split.enabled && index !== -1;
+    entry.slot.style.order = inSplit ? String(index * 2) : '';
+    if (!inSplit) entry.slot.style.flex = '';
+    entry.slot.classList?.toggle('is-split-active', inSplit && key === state.activeTerminalKey);
+  }
+  if (split.enabled) applyTerminalSplitSizes();
+
+  const host = els.xtermHost;
+  if (host) {
+    host.classList?.toggle('is-split', split.enabled);
+    host.classList?.toggle('is-split-column', split.enabled && split.orientation === 'column');
+    host.parentElement?.classList?.toggle('is-split', split.enabled);
+  }
+  const handle = split.enabled ? ensureTerminalSplitHandle() : terminalSplitHandle;
+  if (handle) {
+    handle.style.display = split.enabled ? '' : 'none';
+    handle.setAttribute('aria-orientation', split.orientation === 'column' ? 'horizontal' : 'vertical');
+  }
+  syncTerminalSplitControls();
+}
+
+function syncTerminalSplitControls() {
+  const btn = els.terminalSplitToggle;
+  if (!btn) return;
+  const enabled = state.terminalSplit.enabled;
+  btn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+  btn.classList?.toggle('is-active', enabled);
+  btn.title = enabled ? 'Close Split' : 'Split Terminal';
+}
+
+function terminalSplitPartner(activeKey) {
+  return terminalSessionTabSessions()
+    .map((session) => session.sessionId)
+    .find((id) => id && id !== activeKey) || '';
+}
+
+/**
+ * Splits the terminal into two panes, changes the direction of an existing
+ * split, or (orientation '') returns to a single terminal.
+ *
+ * The active session keeps the first pane; the second goes to the next open
+ * session in tab order. Returns false when there is nothing to split with.
+ */
+function setTerminalSplit(orientation) {
+  const split = state.terminalSplit;
+  if (!orientation) {
+    if (!split.enabled) return false;
+    split.enabled = false;
+    split.panes = [];
+    applyTerminalSplitLayout();
+    fitAllTerminals();
+    updateTerminalSessionBadge();
+    xterm?.focus?.();
+    return true;
+  }
+
+  const nextOrientation = orientation === 'column' ? 'column' : 'row';
+  if (split.enabled) {
+    split.orientation = nextOrientation;
+    applyTerminalSplitLayout();
+    fitAllTerminals();
+    return true;
+  }
+
+  const activeKey = state.activeTerminalKey;
+  const partner = activeKey ? terminalSplitPartner(activeKey) : '';
+  if (!partner) {
+    writeToTerminals('\r\n\x1b[33m[info] Split terminal needs two open sessions.\x1b[0m\r\n');
+    return false;
+  }
+  if (!terminalMap.has(partner)) {
+    const info = (state.sessionsCache || []).find((s) => s.sessionId === partner);
+    createSessionTerminal(partner, info?.port);
+  }
+  if (!terminalMap.has(partner)) return false;
+
+  split.enabled = true;
+  split.orientation = nextOrientation;
+  split.panes = [activeKey, partner];
+  split.ratio = 0.5;
+  if (state.activeTab !== 'terminal') setActiveTab('terminal');
+  applyTerminalSplitLayout();
+  fitAllTerminals();
+  updateTerminalSessionBadge();
+  xterm?.focus?.();
+  return true;
+}
+
+function toggleTerminalSplit() {
+  return setTerminalSplit(state.terminalSplit.enabled ? '' : 'row');
+}
+
+// Keeps the split consistent when one of its terminals is torn down: the other
+// pane goes back to being the only terminal if it was the active one, and is
+// hidden otherwise so it cannot sit beside an unrelated terminal.
+function releaseTerminalSplitPane(sessionId) {
+  if (!isTerminalSplitPane(sessionId)) return;
+  state.terminalSplit.enabled = false;
+  state.terminalSplit.panes = [];
+}
+
+function startTerminalSplitDrag(event) {
+  if (event.button !== 0 || !els.xtermHost) return;
+  event.preventDefault();
+  const handle = event.currentTarget;
+  handle.setPointerCapture?.(event.pointerId);
+  handle.classList.add('is-dragging');
+
+  const move = (moveEvent) => {
+    const rect = els.xtermHost.getBoundingClientRect();
+    const column = state.terminalSplit.orientation === 'column';
+    const span = column ? rect.height : rect.width;
+    if (!span) return;
+    const offset = column ? moveEvent.clientY - rect.top : moveEvent.clientX - rect.left;
+    state.terminalSplit.ratio = clampTerminalSplitRatio(offset / span);
+    applyTerminalSplitSizes();
+  };
+  const end = () => {
+    handle.classList.remove('is-dragging');
+    handle.removeEventListener('pointermove', move);
+    handle.removeEventListener('pointerup', end);
+    handle.removeEventListener('pointercancel', end);
+    fitAllTerminals();
+  };
+  handle.addEventListener('pointermove', move);
+  handle.addEventListener('pointerup', end);
+  handle.addEventListener('pointercancel', end);
 }
 
 function syncAtPanelButton() {
@@ -11783,6 +12013,8 @@ function destroySessionTerminal(sessionId) {
   try { entry.xterm?.dispose?.(); } catch { /* ignore */ }
   try { entry.slot?.remove?.(); } catch { /* ignore */ }
   terminalMap.delete(sessionId);
+  const wasSplitPane = isTerminalSplitPane(sessionId);
+  releaseTerminalSplitPane(sessionId);
   // The monitor was reading this session's stream and its hits are anchored to
   // this buffer — both are gone, so it must not keep reporting Active, and the
   // hits it captured must stop claiming they can be jumped to.
@@ -11795,6 +12027,9 @@ function destroySessionTerminal(sessionId) {
     if (fallback) {
       activateSessionTerminal('');
     }
+  } else if (wasSplitPane) {
+    applyTerminalSplitLayout();
+    fitAllTerminals();
   }
 }
 
@@ -14133,7 +14368,8 @@ function splitTerminalSessionTabs(sessions) {
 function renderTerminalSessionTab(session, peers) {
   var display = terminalSessionDisplay(session, peers);
   var isActive = display.sessionId === state.sessionId;
-  return `<span class="${display.className}${isActive ? ' is-active' : ''}" data-session-tab="${escapeHtml(display.sessionId)}" role="tab" tabindex="0" aria-selected="${isActive ? 'true' : 'false'}" title="${escapeHtml(display.titleText)}">`
+  var inSplit = isTerminalSplitPane(display.sessionId);
+  return `<span class="${display.className}${isActive ? ' is-active' : ''}${inSplit ? ' is-split-pane' : ''}" data-session-tab="${escapeHtml(display.sessionId)}" role="tab" tabindex="0" aria-selected="${isActive ? 'true' : 'false'}" title="${escapeHtml(display.titleText)}">`
     + `<span class="terminal-session-badge-text">${escapeHtml(display.displayText)}</span>`
     + (display.instanceTag ? `<span class="terminal-session-instance">${escapeHtml(display.instanceTag)}</span>` : '')
     + `<button class="session-close-btn" type="button" data-close-terminal-session="${escapeHtml(display.sessionId)}" title="Disconnect ${escapeHtml(display.displayText)}" aria-label="Disconnect ${escapeHtml(display.displayText)}">${iconMarkup('x')}</button>`
@@ -16587,6 +16823,9 @@ function getPaletteCommands() {
     // ── Terminal / Display ────────────────────────────────────────────────
     { id: 'clear-xterm', title: 'Clear Terminal', description: 'Clear xterm display', shortcut: terminalShortcutLabel('L'), action: () => { runAppShortcut('clear'); } },
     { id: 'clear', title: 'Clear Output Buffer', description: 'Clear terminal log buffer', action: () => { clearTerminalBuffer(); } },
+    { id: 'split-right', title: 'Split Terminal Right', description: 'Show two sessions side by side', action: () => { setTerminalSplit('row'); } },
+    { id: 'split-down', title: 'Split Terminal Down', description: 'Show two sessions stacked', action: () => { setTerminalSplit('column'); } },
+    { id: 'unsplit', title: 'Close Split', description: 'Return to a single terminal', action: () => { setTerminalSplit(''); } },
     { id: 'toggle-at', title: 'Toggle AT Panel', description: 'Show or hide AT command composer', action: () => { setAtPanelVisible(!state.atPanelVisible); void saveProfile(); } },
     { id: 'toggle-sidebar', title: 'Toggle Sidebar', description: 'Collapse or expand the sidebar', action: () => toggleSidebar() },
     { id: 'toggle-ai', title: 'Toggle AI Panel', description: 'Show or hide Neuro Assistant', action: () => toggleConsolePanel() },
