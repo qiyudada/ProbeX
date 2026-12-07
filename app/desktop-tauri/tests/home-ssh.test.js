@@ -26,7 +26,6 @@ async function bootHomeSsh() {
   `);
   probe.sandbox.refreshActiveSessionItemClass = () => {};
   probe.sandbox.updateFooterStatus = () => {};
-  probe.sandbox.updatePortLeds = () => {};
   probe.sandbox.autoReplyFeedRaw = () => {};
   probe.sandbox.scheduleFindRefresh = () => {};
   probe.sandbox.appendTerminal = () => {};

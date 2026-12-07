@@ -9796,7 +9796,6 @@ function activateSessionById(sessionId) {
   activateSessionTerminal(sessionId);
   refreshActiveSessionItemClass();
   updateFooterStatus();
-  updatePortLeds();
 }
 
 // ─────────────────────────────────────────────────────────────────────
