@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>probeX</title>
   <link rel="icon" type="image/png" href="./assets/app-icon.png">
+  <link rel="stylesheet" href="https://cdn-font.hyperos.mi.com/font/css?family=MiSans_VF:VF:Chinese_Simplify,Latin&amp;display=swap">
   <script>
     // The Tauri bridge init script has already run, so this is available before first paint. The
     // frameless Linux window has no OS title bar, so the class both reveals
@@ -196,7 +197,6 @@
           <div class="global-actions" id="global-actions">
             <div class="global-actions-divider"><span>Global Actions</span></div>
             <div class="action-grid action-grid-global">
-              <button id="build-prompt" class="action-btn action-ai"><svg class="icon"><use href="#i-zap"/></svg>Ask AI</button>
               <button id="close-session" class="action-btn action-neutral">Close</button>
             </div>
           </div>
@@ -482,7 +482,7 @@
                   <span class="home-card-title">New session</span>
                   <span class="home-card-sub">Serial · SSH · Telnet · RDP</span>
                 </button>
-                <button type="button" class="home-card" id="home-assistant-card" title="Open the probeX Assistant panel">
+                <button type="button" class="home-card" id="home-assistant-card" title="Open the probeX Assistant panel: authorise external agents and review what they did">
                   <span class="home-card-icon"><svg class="icon"><use href="#i-zap"/></svg></span>
                   <span class="home-card-title">probeX Assistant</span>
                   <span class="home-card-sub"><span class="home-status-dot" id="home-assistant-dot"></span><span id="home-assistant-status">Checking…</span></span>
@@ -1171,6 +1171,7 @@
 
               <div class="usb-split">
                 <div id="usb-tree-list" class="usb-list" role="tree" aria-label="USB device tree"></div>
+                <div id="usb-tree-split-handle" class="usb-split-handle" role="separator" aria-orientation="vertical" aria-label="Resize device list" tabindex="0" title="Drag to resize · double-click to reset"></div>
                 <div id="usb-tree-detail" class="usb-detail">
                   <div class="usb-detail-empty" id="usb-tree-detail-empty">
                     Select a device or interface to see its descriptors, its driver and the evidence behind each label.
@@ -1284,49 +1285,109 @@
              title="Drag to resize assistant panel (double-click to reset)"></div>
         <div class="ai-panel-head">
           <span class="section-label">probeX Assistant</span>
+          <span id="aa-badge" class="assistant-tab-badge hidden" title="Approvals waiting for your confirmation">0</span>
           <div class="ai-panel-head-actions">
-            <select id="ai-tool-select" class="ai-tool-select" title="AI tool">
-              <option value="claude">Claude</option>
-              <option value="codex">Codex</option>
-              <option value="copilot">Copilot</option>
-            </select>
-            <!-- Hands a scoped token to an agent running outside probeX. The
-                 modal is the only place that token is ever shown. -->
-            <button id="mcp-attach-open" class="icon-btn has-label" type="button" title="Attach an external MCP agent to connected serial sessions">MCP</button>
             <button id="toggle-console" class="icon-btn" title="Collapse/Expand AI panel"><svg class="icon"><use href="#i-chevron-right"/></svg></button>
           </div>
         </div>
-        <div id="chat-thread" class="chat-thread" aria-live="polite"></div>
-        <!-- Shown only while an AI task holds the session. The point is that the
-             human can see the port is not theirs right now, and take it back. -->
-        <div id="ai-agent-banner" class="agent-banner hidden" role="status">
-          <span class="agent-banner-dot"></span>
-          <span class="agent-banner-text">AI 操作中 · 串口输入已锁定</span>
-          <button id="ai-agent-stop" class="agent-banner-stop">停止并收回</button>
-        </div>
-        <div class="chat-input-bar">
-          <textarea id="ai-question-input"
-                    placeholder="Ask about the current debug session…"
-                    rows="2"
-                    aria-label="AI question input"></textarea>
-          <div class="chat-input-actions">
-            <div class="ctx-toggles">
-              <label class="ctx-toggle" title="Include hardware info">
-                <input type="checkbox" id="ctx-hw" checked> <span>HW</span>
+
+        <!-- Hands a scoped token to an agent running outside probeX (on this PC
+             or on a Linux host behind an SSH reverse tunnel); what that agent does
+             to the port is written to the AI Trace. The token is only ever shown here,
+             right after it is generated. -->
+        <div id="assistant-access" class="assistant-pane agent-access">
+          <section class="aa-section aa-status" aria-label="Service status">
+            <span class="aa-chip" id="aa-service" title="probeX listens on loopback only; a remote agent reaches it through an SSH reverse tunnel">Service —</span>
+            <span class="aa-chip" id="aa-agents">0 agents</span>
+          </section>
+
+          <section id="aa-approvals-section" class="aa-section aa-approvals hidden" aria-live="assertive">
+            <h4 class="aa-title">Needs your confirmation</h4>
+            <div id="aa-approvals"></div>
+          </section>
+
+          <section class="aa-section">
+            <h4 class="aa-title">Authorise an external agent</h4>
+            <p class="aa-hint">Only the ticked serial ports are shared; ports opened later are not added. With several ports, add a note to each (e.g. which image it runs): the agent sees it and must name the port for every command. Access can be changed or revoked at any time, and dangerous commands still need your confirmation.</p>
+            <div id="mcp-attach-session" class="aa-sessions" aria-label="Serial sessions to authorise"></div>
+            <div class="aa-form">
+              <label class="aa-field">
+                <span>Access</span>
+                <select id="mcp-attach-mode" class="compact-select">
+                  <option value="write" selected>Read + write (can send commands)</option>
+                  <option value="read">Read-only (watch logs)</option>
+                </select>
               </label>
-              <label class="ctx-toggle" title="Include terminal log">
-                <input type="checkbox" id="ctx-log" checked> <span>Log</span>
+              <label class="aa-field">
+                <span>Agent runs on</span>
+                <select id="mcp-attach-where" class="compact-select">
+                  <option value="remote" selected>Linux server (SSH reverse tunnel)</option>
+                  <option value="local">This computer</option>
+                </select>
               </label>
-              <!-- Grants the AI write access to this session. Deliberately not
-                   persisted: a per-session grant that survives a restart is a
-                   grant nobody remembers giving. -->
-              <label class="ctx-toggle ctx-toggle-drive"
-                     title="让 AI 直接操作当前串口（可随时收回；危险命令仍需确认）">
-                <input type="checkbox" id="ai-drive-toggle"> <span>AI 操作</span>
+              <label class="aa-field">
+                <span>Name</span>
+                <input id="mcp-attach-label" class="compact-input" type="text" placeholder="Claude Code · desk" maxlength="80">
+              </label>
+              <label class="aa-field">
+                <span>Expires after (min)</span>
+                <input id="mcp-attach-ttl" class="compact-input" type="number" value="120" min="5" max="1440" step="5">
               </label>
             </div>
-            <button id="ai-send-btn" class="ai-send-btn">Ask</button>
-          </div>
+            <!-- Remote: probeX opens the reverse tunnel itself over an SSH session
+                 it holds to the agent's host. "Manual" keeps the ssh -R route for
+                 hosts probeX has no session to. -->
+            <div id="mcp-attach-remote" class="aa-form aa-remote">
+              <label class="aa-field">
+                <span>Via SSH session (one-click tunnel)</span>
+                <select id="mcp-attach-ssh" class="compact-select"></select>
+              </label>
+              <label class="aa-field">
+                <span>Linux port (loopback)</span>
+                <input id="mcp-attach-remote-port" class="compact-input" type="number" min="1" max="65535" placeholder="Same as here">
+              </label>
+              <label id="mcp-attach-remote-host-field" class="aa-field hidden">
+                <span>SSH host alias</span>
+                <input id="mcp-attach-remote-host" class="compact-input" type="text" placeholder="linux-agent" maxlength="100">
+              </label>
+              <div class="aa-actions aa-remote-hint">
+                <span id="mcp-attach-ssh-hint" class="aa-hint"></span>
+                <button id="mcp-attach-ssh-new" class="action-btn action-small hidden" type="button">Connect to a Linux server…</button>
+              </div>
+            </div>
+            <div class="aa-actions">
+              <button id="mcp-attach-create" class="action-btn action-small" type="button">Authorise and open tunnel</button>
+              <span id="mcp-attach-status" class="editor-test-status"></span>
+            </div>
+          </section>
+
+          <section id="aa-result" class="aa-section hidden">
+            <div class="aa-title-row">
+              <h4 class="aa-title">Hand-over</h4>
+              <button id="mcp-attach-copy-handover" class="action-btn action-small" type="button">Copy hand-over</button>
+            </div>
+            <p class="aa-hint">Paste the hand-over text into the agent: it connects itself, nothing to configure on its side. The text carries an access token that works only for the ticked ports and stops working when revoked or expired. This is cleared when you authorise again or revoke; use “Setup” below to show it again.</p>
+            <div id="aa-steps" class="aa-steps"></div>
+          </section>
+
+          <section class="aa-section">
+            <div class="aa-title-row">
+              <h4 class="aa-title">Authorised agents</h4>
+              <div class="aa-log-actions">
+                <button id="mcp-attach-refresh" class="action-btn action-small" type="button">Refresh</button>
+                <button id="mcp-attach-revoke-all" class="action-btn action-small danger" type="button" title="Revoke every token now; your own terminal input is not affected">Revoke all</button>
+              </div>
+            </div>
+            <div id="mcp-attach-list" class="mcp-attach-list"></div>
+          </section>
+
+          <section class="aa-section">
+            <div class="aa-title-row">
+              <h4 class="aa-title">Activity</h4>
+              <button id="aa-open-trace" class="action-btn action-small" type="button">Open AI Trace</button>
+            </div>
+            <p class="aa-hint">Every step an agent takes (commands, replies, log reads, confirmations) is written to the AI Trace in the bottom panel; every write is also recorded in <code>audit/audit.jsonl</code>.</p>
+          </section>
         </div>
       </aside>
     </div>
@@ -1541,6 +1602,29 @@
                   </div>
                 </div>
               </div>
+
+              <div class="settings-group settings-card" data-settings-group="appearance-language">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-appearance-language">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Language</span>
+                  </button>
+                </div>
+                <div id="settings-group-appearance-language" class="settings-group-body">
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <label for="setting-language" class="settings-row-title">Interface language</label>
+                      <div id="setting-language-description" class="settings-row-desc">Choose the language of the probeX interface. Changes apply immediately and are saved with your profile. Device output, file names and terminal content are never translated.<br>Chinese glyphs use MiSans from Xiaomi HyperOS; English letters and numbers use JetBrains Mono. Font licenses: <a href="https://hyperos.mi.com/font/zh/download" target="_blank" rel="noreferrer">MiSans</a> · <a href="https://github.com/JetBrains/JetBrainsMono/blob/master/OFL.txt" target="_blank" rel="noreferrer">JetBrains Mono</a>.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <select id="setting-language" class="compact-select" aria-describedby="setting-language-description">
+                        <option value="en" data-i18n-skip>English</option>
+                        <option value="zh" data-i18n-skip>简体中文</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </section>
 
             <section class="settings-section" data-settings-section="connection">
@@ -1730,65 +1814,6 @@
             </section>
 
             <section class="settings-section" data-settings-section="ai">
-              <div class="settings-group settings-card" data-settings-group="local-models">
-                <div class="settings-group-head-row">
-                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-local-models">
-                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
-                    <span class="settings-card-title">Local Models · Ollama</span>
-                  </button>
-                </div>
-                <div id="settings-group-local-models" class="settings-group-body">
-                  <div class="settings-row">
-                    <div class="settings-row-text">
-                      <div class="settings-row-title">Local endpoint</div>
-                      <div class="settings-row-desc">Connect a local Ollama runtime. Ollama and model files are installed separately from probeX.</div>
-                    </div>
-                    <div class="settings-row-control">
-                      <input id="setting-local-model-endpoint" class="compact-input settings-wide-input" type="url" value="http://127.0.0.1:11434" spellcheck="false">
-                    </div>
-                  </div>
-                  <div class="settings-row">
-                    <div class="settings-row-text">
-                      <div class="settings-row-title">Ollama status</div>
-                      <div class="settings-row-desc">Reachability of the endpoint above and the models it reports.</div>
-                    </div>
-                    <div class="settings-row-control">
-                      <span id="local-model-status" class="editor-test-status" aria-live="polite">Ollama status not checked.</span>
-                      <button id="local-model-refresh" class="action-btn action-small" type="button">Refresh</button>
-                    </div>
-                  </div>
-                  <div class="settings-row">
-                    <div class="settings-row-text">
-                      <div class="settings-row-title">Downloaded model</div>
-                      <div class="settings-row-desc">Choose which model probeX Assistant uses.</div>
-                    </div>
-                    <div class="settings-row-control">
-                      <select id="setting-local-model-name" class="compact-select">
-                        <option value="">No local models detected</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div class="settings-row">
-                    <div class="settings-row-text">
-                      <div class="settings-row-title">Assistant default</div>
-                      <div class="settings-row-desc">Use the selected local model as the Assistant default.</div>
-                    </div>
-                    <div class="settings-row-control">
-                      <input id="setting-local-model-default" type="checkbox">
-                    </div>
-                  </div>
-                  <div class="settings-block">
-                    <div class="local-model-pull-row">
-                      <input id="local-model-pull-name" class="compact-input" type="text" value="qwen2.5:7b" placeholder="e.g. qwen2.5:7b" spellcheck="false" aria-label="Model to download">
-                      <button id="local-model-pull" class="action-btn action-small" type="button">Download model</button>
-                      <button id="local-model-delete" class="action-btn action-small" type="button" disabled>Delete selected</button>
-                    </div>
-                    <progress id="local-model-progress" class="local-model-progress" max="100" value="0" hidden></progress>
-                    <div id="local-model-progress-label" class="info-copy" aria-live="polite">Model downloads can be several gigabytes. Downloads are started only when you request them.</div>
-                  </div>
-                </div>
-              </div>
-
               <div class="settings-group settings-card" data-settings-group="mcp-server">
                 <div class="settings-group-head-row">
                   <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-mcp-server">
@@ -1892,82 +1917,6 @@
             <div><dt>Core</dt><dd id="about-electron">—</dd></div>
             <div><dt>WebView</dt><dd id="about-chromium">—</dd></div>
           </dl>
-        </div>
-      </div>
-    </div>
-
-    <!-- External MCP agent attach. The scoped token is minted by the server,
-         written to a 0600 config, and shown here once. Read-only by default;
-         switching to write still leaves dangerous commands behind the same
-         approval card the in-app agent uses. -->
-    <div id="mcp-attach-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-label="Attach External MCP Agent">
-      <div class="settings-window mcp-attach-window">
-        <div class="settings-window-head">
-          <div>
-            <span class="section-label">probeX Assistant</span>
-            <div class="settings-window-title">Attach External MCP Agent</div>
-          </div>
-          <button id="mcp-attach-close" class="icon-btn" title="Close"><svg class="icon"><use href="#i-x"/></svg></button>
-        </div>
-        <div class="settings-page-stack">
-          <section class="settings-card">
-            <h3 class="settings-card-title">1 · Session and access</h3>
-            <p class="settings-card-desc">The agent gets its own scoped token — not the app's master token — for all serial sessions currently open in probeX. One MCP server uses the selected port by default; the agent can name another open port without scanning or opening ports itself. Read-only can observe and read logs; read + write can also send commands, with dangerous ones still held for your approval. The token is revoked when detached or when any covered session closes; sessions opened later are not included.</p>
-            <div class="settings-card-body">
-              <div id="mcp-attach-session" class="info-copy">No serial session connected.</div>
-              <div class="mcp-attach-form">
-                <label class="inline-input">
-                  <span>Access</span>
-                  <select id="mcp-attach-mode" class="compact-select">
-                    <option value="read">Read-only</option>
-                    <option value="write">Read + write</option>
-                  </select>
-                </label>
-                <label class="inline-input">
-                  <span>Label</span>
-                  <input id="mcp-attach-label" class="compact-input" type="text" placeholder="Claude Code · desk" maxlength="80">
-                </label>
-                <label class="inline-input">
-                  <span>Valid for (minutes)</span>
-                  <input id="mcp-attach-ttl" class="compact-input" type="number" value="120" min="5" max="1440" step="5">
-                </label>
-                <button id="mcp-attach-create" class="action-btn action-small" type="button">Generate config</button>
-              </div>
-              <span id="mcp-attach-status" class="editor-test-status"></span>
-            </div>
-          </section>
-
-          <section class="settings-card">
-            <div class="settings-card-head-row">
-              <div>
-                <h3 class="settings-card-title">2 · Run the agent</h3>
-                <p class="settings-card-desc">Run this in the external agent's shell. The token travels in the config's environment, never in the command line where <code>ps</code> would show it.</p>
-              </div>
-              <div class="settings-card-head-actions">
-                <button id="mcp-attach-copy-command" class="action-btn action-small" type="button">Copy command</button>
-                <button id="mcp-attach-copy-json" class="action-btn action-small" type="button">Copy JSON</button>
-              </div>
-            </div>
-            <div class="settings-card-body">
-              <textarea id="mcp-attach-command" class="script-input mcp-snippet" readonly spellcheck="false" aria-label="External agent command"></textarea>
-              <textarea id="mcp-attach-config" class="script-input mcp-snippet hidden" readonly spellcheck="false" aria-label="Generated MCP config JSON"></textarea>
-            </div>
-          </section>
-
-          <section class="settings-card">
-            <div class="settings-card-head-row">
-              <div>
-                <h3 class="settings-card-title">Active attachments</h3>
-                <p class="settings-card-desc">Detaching revokes the token immediately and deletes its config file.</p>
-              </div>
-              <div class="settings-card-head-actions">
-                <button id="mcp-attach-refresh" class="action-btn action-small" type="button">Refresh</button>
-              </div>
-            </div>
-            <div class="settings-card-body">
-              <div id="mcp-attach-list" class="mcp-attach-list"></div>
-            </div>
-          </section>
         </div>
       </div>
     </div>
@@ -2360,6 +2309,9 @@
   <script src="./vendor/xterm/addon-fit.js"></script>
   <script src="./tracker-model.js"></script>
   <script src="./analysis-model.js"></script>
+  <script src="./agent-access-model.js"></script>
+  <script src="./i18n-zh.js"></script>
+  <script src="./i18n.js"></script>
   <script src="./renderer.js"></script>
 </body>
 </html>

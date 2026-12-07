@@ -142,7 +142,6 @@ test('reconnect sends the login-shell sentinel even though the row hides it', as
       requests.push({ url, body: options?.body });
       return { sessionId: 'sess_new', state: 'connected' };
     };
-    probe.sandbox.addChatMessage = () => {};
     probe.sandbox.refreshSessions = async () => {};
     probe.sandbox.selectSessionForView = () => {};
     probe.sandbox.setBlockExpanded = () => {};
@@ -181,6 +180,59 @@ test('the New Session modal shows a typed command and leaves the sentinel field 
 
     probe.call('selectModalRecent', 'ssh:g:22:');
     assert.equal(probe.read('nsModal.sshCommand.value'), 'uname -a');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('the SSH tab of New Session offers its recent hosts, and picking one fills the form', async () => {
+  // Recent used to live inside the Serial fields only, so every SSH connection
+  // meant typing host, port and user again.
+  const container = (id) => ({
+    id,
+    classList: recordingClassList(),
+    children: [],
+    get firstChild() { return this.children[0] || null; },
+    insertBefore(node, ref) {
+      if (node.parentNode) node.parentNode.children.splice(node.parentNode.children.indexOf(node), 1);
+      const at = ref ? this.children.indexOf(ref) : -1;
+      this.children.splice(at < 0 ? this.children.length : at, 0, node);
+      node.parentNode = this;
+      return node;
+    },
+  });
+  const serialFields = container('ns-serial-fields');
+  const sshFields = container('ns-ssh-fields');
+  const wrap = { classList: recordingClassList(), parentNode: null };
+  serialFields.insertBefore(wrap, null);
+  const chips = { innerHTML: '', querySelectorAll: () => [] };
+  const probe = bootRenderer({
+    elements: {
+      'ns-serial-fields': () => serialFields,
+      'ns-ssh-fields': () => sshFields,
+      'ns-recent-wrap': () => wrap,
+      'ns-recent-list': () => chips,
+    },
+  });
+  try {
+    await settle(probe);
+    probe.read(`state.recentSessions = [
+      { type: 'serial', port: 'COM3' },
+      { type: 'ssh', host: '10.0.0.5', sshPort: 2222, username: 'root', command: ${JSON.stringify(LOGIN_SHELL)} },
+    ]`);
+    probe.call('switchNsSessionType', 'ssh');
+    assert.equal(wrap.parentNode, sshFields, 'Recent moves to the SSH form');
+    assert.equal(sshFields.firstChild, wrap, 'and sits above the host field');
+    assert.equal(wrap.classList.contains('hidden'), false);
+    assert.match(chips.innerHTML, /root@10\.0\.0\.5:2222/);
+    assert.doesNotMatch(chips.innerHTML, /COM3/, 'only SSH entries on the SSH tab');
+    assert.doesNotMatch(chips.innerHTML, /is-selected/);
+
+    probe.call('selectModalRecent', 'ssh:10.0.0.5:2222:root');
+    assert.equal(probe.read('nsModal.sshHost.value'), '10.0.0.5');
+    assert.equal(probe.read('nsModal.sshPort.value'), '2222');
+    assert.equal(probe.read('nsModal.sshUser.value'), 'root');
+    assert.match(chips.innerHTML, /ns-recent-chip is-selected/, 'the chip that filled the form is marked');
   } finally {
     probe.cleanup();
   }

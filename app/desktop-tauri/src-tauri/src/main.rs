@@ -53,6 +53,11 @@ fn bridge_script(api: &ApiState, port: u16, webview_version: &str) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("default")
         .to_string();
+    let language = profile
+        .pointer("/settings/language")
+        .and_then(|v| v.as_str())
+        .unwrap_or("en")
+        .to_string();
     let base = format!("http://127.0.0.1:{port}");
     let config = serde_json::json!({
         "appVersion": probex_domain::APP_VERSION,
@@ -60,6 +65,7 @@ fn bridge_script(api: &ApiState, port: u16, webview_version: &str) -> String {
         "webviewVersion": webview_version,
         "tauriVersion": tauri::VERSION,
         "initialTheme": theme,
+        "initialLanguage": language,
         "platform": probex_api::node_platform(),
         "hasCustomTitleBar": USE_CUSTOM_TITLE_BAR,
         "apiBaseUrl": base,
@@ -71,7 +77,19 @@ fn bridge_script(api: &ApiState, port: u16, webview_version: &str) -> String {
 }
 
 fn run_desktop() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // A second copy would share the profile and token directory and keep a
+    // second probeX.exe alive, which Windows then refuses to overwrite. It must
+    // be the first plugin; the new launch just brings the running window forward.
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let api = probex_api::app::boot(probex_api::app::BootOptions::desktop())
@@ -166,11 +184,32 @@ fn run_desktop() {
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
             if let Some(core) = handle.try_state::<Arc<Core>>() {
-                // Releases ports, stops agents and SSH sessions, revokes
-                // attachments and flushes captures before the process ends.
-                core.api.service.shutdown();
+                shutdown_bounded(core.inner().clone());
                 let _ = std::fs::remove_dir_all(&core.staging_dir);
             }
         }
     });
+}
+
+/// Release ports, stop agents and SSH sessions, revoke attachments and flush
+/// captures before the process ends -- but never hold the process open for it.
+/// A driver stuck on a vanished USB port must not leave `probeX.exe` running
+/// (and locked) after its window is gone; the OS reclaims whatever is left.
+fn shutdown_bounded(core: Arc<Core>) {
+    const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+    const AGENT_REAP_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = core.clone();
+    std::thread::spawn(move || {
+        worker.api.service.shutdown();
+        let _ = done_tx.send(());
+    });
+    if done_rx.recv_timeout(SHUTDOWN_BUDGET).is_err() {
+        tracing::error!("shutdown did not finish in {SHUTDOWN_BUDGET:?}; exiting anyway");
+    }
+    // An in-app agent task's CLI child is killed by its own task; give it the
+    // moment it needs, or it (and the MCP bridge under it) outlives us.
+    if !core.api.service.agents().wait_idle(AGENT_REAP_BUDGET) {
+        tracing::error!("an agent task did not stop in {AGENT_REAP_BUDGET:?}");
+    }
 }

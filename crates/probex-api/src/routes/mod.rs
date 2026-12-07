@@ -6,6 +6,7 @@ pub mod analysis;
 pub mod core;
 pub mod devices;
 pub mod iperf;
+pub mod link;
 pub mod profile;
 pub mod remote;
 pub mod sessions;
@@ -24,6 +25,14 @@ use crate::{ApiState, MAX_BODY_BYTES};
 pub fn build(state: ApiState) -> Router {
     Router::new()
         .route("/ws", get(crate::ws::upgrade))
+        // agent links (attachment token in the path)
+        .route("/agent/{token}", get(link::guide))
+        .route(
+            "/mcp/{token}",
+            post(link::mcp_post)
+                .get(link::mcp_other)
+                .delete(link::mcp_other),
+        )
         // core
         .route("/api/health", get(core::health))
         .route("/api/capabilities", get(core::capabilities))
@@ -81,9 +90,13 @@ pub fn build(state: ApiState) -> Router {
         .route("/api/mcp/info", get(agent::mcp_info))
         .route("/api/mcp/config", post(agent::mcp_config))
         .route("/api/mcp/attachments", get(agent::attachments))
+        .route("/api/mcp/activity", get(agent::activity))
         .route("/api/mcp/attach", post(agent::attach))
         .route("/api/mcp/attach/{id}/config", get(agent::attach_config))
-        .route("/api/mcp/attach/{id}", delete(agent::detach))
+        .route(
+            "/api/mcp/attach/{id}",
+            delete(agent::detach).patch(agent::set_mode),
+        )
         // analysis
         .route("/api/analysis/build-prompt", post(analysis::build_prompt))
         .route("/api/analysis/scan-log", post(analysis::scan_log))

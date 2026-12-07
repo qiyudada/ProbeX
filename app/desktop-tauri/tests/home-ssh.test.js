@@ -24,7 +24,6 @@ async function bootHomeSsh() {
     nsModal.sshAuthMethod.value = 'prompt';
     nsModal.sshGetPty.checked = true;
   `);
-  probe.sandbox.addChatMessage = () => {};
   probe.sandbox.refreshActiveSessionItemClass = () => {};
   probe.sandbox.updateFooterStatus = () => {};
   probe.sandbox.updatePortLeds = () => {};
@@ -97,7 +96,7 @@ test('invalid SSH input keeps the form available for correction and reports the 
     let closed = false;
     const messages = [];
     probe.sandbox.closeNewSessionModal = () => { closed = true; };
-    probe.sandbox.addChatMessage = (message) => messages.push(message.content);
+    probe.sandbox.appendTerminal = (message) => messages.push(message);
     probe.sandbox.requestJson = async () => { throw new Error('Invalid SSH host. Use an IPv4 address such as 10.77.90.118'); };
     probe.read("nsModal.sshHost.value = '10:77:90:118'");
     await probe.call('connectSshFromModal');
@@ -105,7 +104,7 @@ test('invalid SSH input keeps the form available for correction and reports the 
     assert.equal(probe.read('state.activeTab'), 'home');
     assert.equal(probe.read('nsModal.sshHost.value'), '10:77:90:118');
     assert.equal(probe.read('nsModal.sshPort.value'), '2222');
-    assert.match(messages[0], /Invalid SSH host/);
+    assert.match(messages.join('\n'), /SSH connect failed: Invalid SSH host/);
   } finally {
     probe.cleanup();
   }

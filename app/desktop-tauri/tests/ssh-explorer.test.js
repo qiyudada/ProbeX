@@ -122,7 +122,6 @@ test('a late connect response does not overwrite the authenticated interactive u
       nsModal.sshUser.value = '';
       nsModal.sshAuthMethod.value = 'prompt';
     `);
-    probe.sandbox.addChatMessage = () => {};
     probe.sandbox.activateSessionById = () => {};
     probe.sandbox.requestJson = async () => ({
       sessionId: 'new', type: 'ssh', state: 'connecting', host: 'new-host',

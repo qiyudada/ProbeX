@@ -222,6 +222,7 @@
     appName: 'probeX',
     appVersion: config.appVersion,
     initialTheme: config.initialTheme,
+    initialLanguage: config.initialLanguage,
     platform: config.platform,
     versions: Object.freeze({ core: config.coreVersion, webview: config.webviewVersion, tauri: config.tauriVersion }),
     hasCustomTitleBar: config.hasCustomTitleBar,

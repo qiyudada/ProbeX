@@ -51,6 +51,8 @@ static DIGITS: Lazy<Regex> = Lazy::new(|| Regex::new(r"\d+").expect("regex"));
 
 const HUB_CLASS: i64 = 0x09;
 const ROOT_HUB_PREFIX: &str = "USB\\ROOT_HUB";
+const HUB_SERVICES: [&str; 3] = ["usbhub", "usbhub3", "usbhub20"];
+const HUB_IDS: [&str; 3] = ["USB20_HUB", "USB30_HUB", "ROOT_HUB"];
 
 /// One PnP record, keyed like the PowerShell query: `instance_id`, `status`,
 /// `service`, `friendly`, `bus_reported`, `device_desc`, `manufacturer`,
@@ -187,13 +189,31 @@ pub fn interface_number(item: &PnpItem) -> Option<i64> {
 }
 
 pub fn is_hub(item: &PnpItem) -> bool {
+    if is_host_controller(item) {
+        return false;
+    }
     if instance_id(item)
         .to_uppercase()
         .starts_with(ROOT_HUB_PREFIX)
     {
         return true;
     }
-    hex_of(&CLASS, &ids_text(item)) == Some(HUB_CLASS)
+    // USBHUB3 hubs often publish only `USB\USB20_HUB`-style compatible ids, so the
+    // hub driver and those ids count as much as `Class_09`.
+    let service = text(item, "service").to_lowercase();
+    if HUB_SERVICES.contains(&service.as_str()) {
+        return true;
+    }
+    let ids = ids_text(item).to_uppercase();
+    if HUB_IDS.iter().any(|marker| ids.contains(marker)) {
+        return true;
+    }
+    hex_of(&CLASS, &ids) == Some(HUB_CLASS)
+}
+
+/// A synthetic record for the controller a root hub hangs off (not a USB device).
+pub fn is_host_controller(item: &PnpItem) -> bool {
+    item.get("host_controller").is_some_and(py_truthy)
 }
 
 /// The COM port this node owns, or `""`. The port-name property is authoritative;
@@ -251,16 +271,20 @@ pub fn build_hosts(items: &[PnpItem]) -> Vec<UsbNode> {
 }
 
 pub fn build_hosts_with(items: &[PnpItem], compositions: &CompositionTable) -> Vec<UsbNode> {
+    // Instance ids are case-insensitive, and Windows does not agree with itself on
+    // the case: `SetupDiGetDeviceInstanceId` upper-cases the unique-id part while
+    // `DEVPKEY_Device_Parent` keeps it as stored (`...\5&e8dd70a&0&9`). Matching
+    // them verbatim orphaned every device and flattened the whole tree.
     let mut order: Vec<String> = Vec::new();
     let mut nodes: HashMap<String, UsbNode> = HashMap::new();
     let mut parents: HashMap<String, String> = HashMap::new();
     for item in items {
-        let instance = instance_id(item);
+        let instance = instance_id(item).to_uppercase();
         if nodes.contains_key(&instance) {
             continue;
         }
         nodes.insert(instance.clone(), build_node(item, compositions));
-        parents.insert(instance.clone(), parent_id(item));
+        parents.insert(instance.clone(), parent_id(item).to_uppercase());
         order.push(instance);
     }
 
@@ -286,8 +310,20 @@ pub fn build_hosts_with(items: &[PnpItem], compositions: &CompositionTable) -> V
         let mut node = nodes.remove(instance).unwrap_or_default();
         for child in children.get(instance).into_iter().flatten() {
             if nodes.contains_key(child) {
-                node.children.push(assemble(child, nodes, children));
+                let mut child = assemble(child, nodes, children);
+                // A function the composite driver spawned without an `MI_` id
+                // (`UsbNcm Host Device` under usbccgp) is one of the device's
+                // interfaces, not another device on the bus.
+                if node.kind == m::DEVICE && child.kind == m::DEVICE {
+                    child.kind = m::INTERFACE.to_string();
+                }
+                node.children.push(child);
             }
+        }
+        // A composite device's functions are its interfaces; the device node itself
+        // has none, and classifying it as "interface 0" only produced "unknown".
+        if node.kind == m::DEVICE && node.children.iter().any(|c| c.kind == m::INTERFACE) {
+            node.roles.clear();
         }
         node
     }
@@ -296,7 +332,13 @@ pub fn build_hosts_with(items: &[PnpItem], compositions: &CompositionTable) -> V
     for root in roots {
         let mut node = assemble(&root, &mut nodes, &children);
         aggregate_tty(&mut node);
-        label_root_hub(&mut node);
+        if node.kind == m::HOST {
+            for child in &mut node.children {
+                label_root_hub(child);
+            }
+        } else {
+            label_root_hub(&mut node);
+        }
         hosts.push(node);
     }
     hosts
@@ -310,7 +352,16 @@ fn build_node(item: &PnpItem, compositions: &CompositionTable) -> UsbNode {
     let triple = class_triple(item);
     let name = display_name(item);
 
-    let (kind, label) = if let Some(number) = number {
+    let (kind, label) = if is_host_controller(item) {
+        (
+            m::HOST,
+            if name.is_empty() {
+                instance.clone()
+            } else {
+                name.clone()
+            },
+        )
+    } else if let Some(number) = number {
         let label = if name.is_empty() {
             format!("接口 {number}")
         } else {
@@ -318,25 +369,12 @@ fn build_node(item: &PnpItem, compositions: &CompositionTable) -> UsbNode {
         };
         (m::INTERFACE, label)
     } else if hub {
-        (
-            m::HUB,
-            if name.is_empty() {
-                instance.clone()
-            } else {
-                name.clone()
-            },
-        )
+        (m::HUB, device_label(item, &name, &instance))
     } else {
-        (
-            m::DEVICE,
-            if name.is_empty() {
-                instance.clone()
-            } else {
-                name.clone()
-            },
-        )
+        (m::DEVICE, device_label(item, &name, &instance))
     };
 
+    let host = kind == m::HOST;
     let mut node = UsbNode::new(instance.clone(), kind, label);
     node.usb_path = instance.clone();
     node.bus = digits(&text(item, "bus_number"));
@@ -348,7 +386,13 @@ fn build_node(item: &PnpItem, compositions: &CompositionTable) -> UsbNode {
     node.pid = hex_of(&PID, &instance);
     node.class_triple = triple.clone();
     node.manufacturer = text(item, "manufacturer");
-    node.product = name.clone();
+    node.product = if number.is_none() && !host {
+        Some(text(item, "bus_reported"))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| name.clone())
+    } else {
+        name.clone()
+    };
     node.driver = Some(text(item, "service"))
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| text(item, "driver_desc"));
@@ -360,7 +404,7 @@ fn build_node(item: &PnpItem, compositions: &CompositionTable) -> UsbNode {
 
     // A composite device's own node describes the device, not a function; a device
     // with no `MI_` children *is* its single interface and is classified as one.
-    if number.is_some() || !hub {
+    if !host && (number.is_some() || !hub) {
         let composition = composition(item, compositions);
         node.roles = vec![role_for(
             item,
@@ -371,6 +415,20 @@ fn build_node(item: &PnpItem, compositions: &CompositionTable) -> UsbNode {
         )];
     }
     node
+}
+
+/// A device's or hub's label: the Windows name, plus the product string the device
+/// itself reported when Windows replaced it with a generic one ("USB Composite
+/// Device" says nothing about which module it is).
+fn device_label(item: &PnpItem, name: &str, instance: &str) -> String {
+    if name.is_empty() {
+        return instance.to_string();
+    }
+    let reported = text(item, "bus_reported");
+    if reported.is_empty() || name.to_lowercase().contains(&reported.to_lowercase()) {
+        return name.to_string();
+    }
+    format!("{name}（{reported}）")
 }
 
 fn role_for(
@@ -499,10 +557,11 @@ pub(crate) mod native {
     use windows_sys::core::GUID;
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         CM_Get_DevNode_Status, CM_Get_Device_IDW, CM_Get_Parent, SetupDiClassGuidsFromNameW,
-        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
-        SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW, SetupDiGetDeviceRegistryPropertyW,
-        SetupDiOpenDevRegKey, CR_SUCCESS, DICS_FLAG_GLOBAL, DIGCF_ALLCLASSES, DIGCF_PRESENT,
-        DIREG_DEV, DN_HAS_PROBLEM, HDEVINFO, SP_DEVINFO_DATA,
+        SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
+        SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW,
+        SetupDiGetDeviceRegistryPropertyW, SetupDiOpenDevRegKey, SetupDiOpenDeviceInfoW,
+        CR_SUCCESS, DICS_FLAG_GLOBAL, DIGCF_ALLCLASSES, DIGCF_PRESENT, DIREG_DEV, DN_HAS_PROBLEM,
+        HDEVINFO, SP_DEVINFO_DATA,
     };
     use windows_sys::Win32::Devices::Properties::{
         DEVPKEY_Device_Address, DEVPKEY_Device_BusNumber, DEVPKEY_Device_BusReportedDeviceDesc,
@@ -824,6 +883,66 @@ pub(crate) mod native {
             }
             items.push(item);
         }
+        items.extend(host_controllers(&items));
         Ok(items)
+    }
+
+    /// The controllers the root hubs hang off. They live under `PCI` (or `ACPI`),
+    /// not the `USB` enumerator, so they are opened one by one by instance id.
+    fn host_controllers(items: &[PnpItem]) -> Vec<PnpItem> {
+        let known: std::collections::HashSet<String> = items
+            .iter()
+            .map(|item| super::instance_id(item).to_uppercase())
+            .collect();
+        let mut wanted: Vec<String> = Vec::new();
+        for item in items {
+            let parent = super::text(item, "parent");
+            if !parent.is_empty()
+                && !known.contains(&parent.to_uppercase())
+                && !wanted.iter().any(|seen| seen.eq_ignore_ascii_case(&parent))
+                && super::instance_id(item)
+                    .to_uppercase()
+                    .starts_with(super::ROOT_HUB_PREFIX)
+            {
+                wanted.push(parent);
+            }
+        }
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        // SAFETY: a null class GUID and null window are allowed.
+        let handle = unsafe { SetupDiCreateDeviceInfoList(std::ptr::null(), 0) };
+        if handle == INVALID_HANDLE_VALUE as HDEVINFO {
+            return Vec::new();
+        }
+        let set = DevInfoSet(handle);
+        let mut out = Vec::new();
+        for instance in wanted {
+            let id = wide(&instance);
+            // SAFETY: SP_DEVINFO_DATA is plain data; cbSize is set as the API requires.
+            let mut data: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+            data.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+            // SAFETY: `id` is NUL-terminated and `data` a valid out-parameter.
+            if unsafe { SetupDiOpenDeviceInfoW(set.0, id.as_ptr(), 0, 0, &mut data) } == 0 {
+                continue;
+            }
+            let mut item = PnpItem::new();
+            item.insert("instance_id".into(), json!(instance));
+            item.insert("host_controller".into(), json!(true));
+            item.insert("status".into(), json!(status(data.DevInst)));
+            let props: [(&str, &DEVPROPKEY); 4] = [
+                ("service", &DEVPKEY_Device_Service),
+                ("friendly", &DEVPKEY_Device_FriendlyName),
+                ("device_desc", &DEVPKEY_Device_DeviceDesc),
+                ("manufacturer", &DEVPKEY_Device_Manufacturer),
+            ];
+            for (name, key) in props {
+                if let Some(value) = set.property(&data, key) {
+                    item.insert(name.into(), value);
+                }
+            }
+            out.push(item);
+        }
+        out
     }
 }

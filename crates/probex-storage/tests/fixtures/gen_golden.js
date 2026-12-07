@@ -28,6 +28,17 @@ m._compile(
 const t = m.exports.__t;
 
 const pretty = (v) => JSON.stringify(v, null, 2);
+// The Rust profile gained a UI-language field after this legacy JS snapshot.
+// Keep the original JS output otherwise unchanged when regenerating fixtures.
+function withLanguage(text) {
+  const value = JSON.parse(text);
+  const profile = value.profile && typeof value.profile === 'object' ? value.profile : value;
+  if (profile.settings && typeof profile.settings === 'object') {
+    const { theme, ...rest } = profile.settings;
+    profile.settings = { theme: theme ?? 'default', language: 'en', ...rest };
+  }
+  return pretty(value);
+}
 function attempt(fn) {
   try {
     const value = fn();
@@ -73,7 +84,11 @@ for (const v of ['"http://localhost:11434"', '"http://LOCALHOST:11434/"', '"http
 for (const v of ['"qwen2.5:7b"', '" llama3 "', '"-bad"', `"${'a'.repeat(201)}"`, `"${'a'.repeat(200)}"`, '"x/y:z"', '5', '"a b"']) {
   profileInputs.push(`{"settings":{"localModelName":${v}}}`);
 }
-const profiles = profileInputs.map((inputText) => ({ inputText, ...attempt(() => t.sanitizeProfile(JSON.parse(inputText))) }));
+const profiles = profileInputs.map((inputText) => {
+  const result = attempt(() => t.sanitizeProfile(JSON.parse(inputText)));
+  if (result.ok) result.text = withLanguage(result.text);
+  return { inputText, ...result };
+});
 
 // ── Config bundles ──────────────────────────────────────────────────────
 const rich = t.sanitizeProfile(JSON.parse(profileInputs[10]));
@@ -111,6 +126,7 @@ const applies = bundleCases.map(({ current, bundle }) => {
     const out = t.applyConfigBundle(cur, JSON.parse(bundle));
     return JSON.parse(JSON.stringify(out).replace(/imported-[0-9a-f]{8}/g, 'imported-ID'));
   });
+  if (r.ok) r.text = withLanguage(r.text);
   return { currentText: current, bundleText: bundle, ...r };
 });
 const kinds = ['{"kind":"probex-config"}', '{"kind":"ai-serial-config"}', '{"kind":"other"}', '{}', '[]', 'null', '"probex-config"', '{"kind":["probex-config"]}'].map((inputText) => {
@@ -179,6 +195,6 @@ const reportPaths = [['~/r', 'a.md'], ['/abs', '../../etc/passwd'], ['rel/dir', 
 
 fs.writeFileSync(
   path.join(__dirname, 'golden.json'),
-  pretty({ home, repoRoot: root, profiles, exports: exports_, applies, kinds, keys, endpoints, recentLists, recentOps, tokens, logNames, contextKinds, expand, reportPaths, defaultProfileText: pretty(t.defaultProfile()) }) + '\n',
+  pretty({ home, repoRoot: root, profiles, exports: exports_, applies, kinds, keys, endpoints, recentLists, recentOps, tokens, logNames, contextKinds, expand, reportPaths, defaultProfileText: withLanguage(pretty(t.defaultProfile())) }) + '\n',
 );
 console.log('profiles', profiles.length, 'applies', applies.length, 'recentOps', recentOps.length);

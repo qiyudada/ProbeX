@@ -20,6 +20,13 @@ pub fn presented_token(req: &Request) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The token in `/mcp/<token>` and `/agent/<token>`.
+fn link_token(path: &str) -> Option<&str> {
+    path.strip_prefix("/mcp/")
+        .or_else(|| path.strip_prefix("/agent/"))
+        .filter(|token| !token.is_empty() && !token.contains('/'))
+}
+
 pub async fn gate(State(state): State<ApiState>, mut req: Request, next: Next) -> Response {
     if req.method() == Method::OPTIONS {
         let mut response = Response::builder()
@@ -34,6 +41,25 @@ pub async fn gate(State(state): State<ApiState>, mut req: Request, next: Next) -
     // headers on the handshake); it is checked in the upgrade handler.
     if path == "/ws" {
         return next.run(req).await;
+    }
+    // Agent links carry an attachment token in the path (an agent is handed
+    // one URL). Only attachment tokens are accepted there: a master token in a
+    // URL would end up in logs and history.
+    if let Some(token) = link_token(&path) {
+        return match state.service.authorize(Some(token)) {
+            caller @ Caller::Attachment(_) => {
+                req.extensions_mut().insert(caller);
+                next.run(req).await
+            }
+            _ => json_response(
+                StatusCode::UNAUTHORIZED,
+                &ProbeXError::new(
+                    ErrorCode::Unauthorized,
+                    "This link is not valid: the authorisation was revoked, has expired or never existed.",
+                )
+                .to_payload(),
+            ),
+        };
     }
     let caller = state.service.authorize(presented_token(&req).as_deref());
     if path == "/api/health" {

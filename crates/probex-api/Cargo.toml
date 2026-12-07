@@ -9,6 +9,7 @@ license.workspace = true
 probex-domain.workspace = true
 probex-device.workspace = true
 probex-runtime.workspace = true
+probex-mcp.workspace = true
 probex-storage.workspace = true
 probex-analysis.workspace = true
 probex-iperf.workspace = true
@@ -30,6 +31,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 
 [dev-dependencies]
 tempfile.workspace = true
+russh = { version = "0.65", default-features = false, features = ["ring"] }
 
 [lints]
 workspace = true

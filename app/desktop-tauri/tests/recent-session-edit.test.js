@@ -148,7 +148,7 @@ test('SSH editor restores target and username, clears credentials, and connects 
       return { sessionId: 'new-ssh' };
     };
     for (const name of [
-      'addChatMessage', 'hydrateFileTransferFromSession', 'activateSessionById',
+      'hydrateFileTransferFromSession', 'activateSessionById',
       'setBlockExpanded', 'hydrateExplorerFromActiveSsh',
     ]) probe.sandbox[name] = () => {};
     probe.sandbox.refreshSessions = async () => {};

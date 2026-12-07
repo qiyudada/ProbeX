@@ -188,15 +188,14 @@ const BOUND_CONTROLS = [
   'iperf-parse-json', 'iperf-clear',
   'iperf-copy-report', 'iperf-download-report', 'iperf-save-report', 'iperf-open-exports',
   'iperf-copy-command', 'iperf-copy-peer', 'iperf-chart-table-toggle',
-  // AI drive mode: the grant switch, and the only way to take the port back
-  // from a running task. A dead stop button would strand the composer locked.
-  'ai-drive-toggle', 'ai-agent-stop',
-  // External MCP attach: the modal's controls. A modal that cannot be opened
-  // or closed, or whose Generate button is dead, offers a capability that
-  // silently does nothing.
-  'mcp-attach-open', 'mcp-attach-close', 'mcp-attach-create',
-  'mcp-attach-copy-command', 'mcp-attach-copy-json', 'mcp-attach-refresh',
-  'mcp-attach-list',
+  // Agent access (Assistant panel): the authorisation form, setup steps,
+  // attachment list and activity log. A dead Generate button or a dead Revoke
+  // offers a capability that silently does nothing -- and Revoke is the one
+  // that takes access back.
+  'mcp-attach-create', 'mcp-attach-where', 'mcp-attach-session',
+  'mcp-attach-copy-handover', 'mcp-attach-refresh', 'mcp-attach-revoke-all',
+  'mcp-attach-list', 'aa-steps',
+  'aa-open-trace',
   // Help dialogs opened from the title bar menu. The menu triggers are
   // collection-bound via [data-app-menu] and have no id to check here.
   'shortcuts-modal-close', 'about-modal-close',
@@ -1758,18 +1757,14 @@ test('the menu lists the marks as pills and toggles the one it was opened on', a
   }
 });
 
-// ── AI drive mode ────────────────────────────────────────────────────────
+// ── External agent approvals ─────────────────────────────────────────────
 //
-// The switch hands the agent this session's port. Three things follow that the
-// user cannot check for themselves and that nothing else in the app guards:
-// that every command the agent sends is recorded in the same terminal log the
-// human's own commands go to, that the composer comes back when the task ends,
-// and that a dangerous command waits for a human answer. These drive the real
-// handlers with a `agent.*` frame, which is also the contract the app-server
-// broadcasts on.
+// An outside agent's dangerous command waits for a human answer in the
+// Assistant's access view. These drive the real handlers with `agent.*`
+// frames, which is also the contract the app-server broadcasts on.
 
 /**
- * A node real enough to keep the chat cards and hand back their buttons.
+ * A node real enough to keep the approval cards and hand back their buttons.
  *
  * `registry` is shared by every node in a test's document on purpose: a real
  * `querySelector` searches descendants, so `.agent-confirm-allow` has to resolve
@@ -1778,9 +1773,6 @@ test('the menu lists the marks as pills and toggles the one it was opened on', a
  */
 function fakeNode(tag, registry = new Map()) {
   // A real element keeps `className` and `classList` as two views of one set.
-  // The chat's live bubble is built with a className string and then has
-  // `streaming` removed through classList, so a fake that does not bridge the
-  // two cannot show whether the caret was actually stopped.
   const classes = new Set();
   const node = {
     tagName: String(tag).toUpperCase(),
@@ -1834,72 +1826,17 @@ function fakeNode(tag, registry = new Map()) {
   return node;
 }
 
-function recordingClassList() {
-  const values = new Set();
-  return {
-    values,
-    add(...names) { names.forEach((name) => values.add(name)); },
-    remove(...names) { names.forEach((name) => values.delete(name)); },
-    toggle(name, force) {
-      if (force === false) { values.delete(name); return false; }
-      values.add(name);
-      return true;
-    },
-    contains: (name) => values.has(name),
-  };
-}
-
-function fakeSelect(registry, value = 'claude') {
-  const node = fakeNode('select', registry);
-  const classList = recordingClassList();
-  node.value = value;
-  node.options = [];
-  node.classList = classList;
-  node.appendChild = (child) => {
-    node.options.push(child);
-    if (child.selected || !node.value) {
-      node.value = child.value;
-    }
-    return child;
-  };
-  Object.defineProperty(node, 'innerHTML', {
-    get: () => '',
-    set: () => { node.options.length = 0; },
-  });
-  return node;
-}
-
-function fakeOption() {
-  return {
-    value: '',
-    textContent: '',
-    selected: false,
-    dataset: {},
-  };
-}
-
-function bootDriveRenderer() {
+function bootAccessRenderer() {
   const registry = new Map();
   const nodes = {
-    chatThread: fakeNode('div', registry),
+    aaApprovals: fakeNode('div', registry),
     terminalInput: fakeNode('input', registry),
-    aiQuestionInput: fakeNode('textarea', registry),
-    sendBtn: fakeNode('button', registry),
-    aiSendBtn: fakeNode('button', registry),
-    stopBtn: fakeNode('button', registry),
-    toggle: fakeNode('input', registry),
   };
-  nodes.terminalInput.placeholder = 'Type command… Enter to send, ↑/↓ history';
   const probe = bootRenderer({
     createElement: (tag) => fakeNode(tag, registry),
     elements: {
-      'chat-thread': () => nodes.chatThread,
+      'aa-approvals': () => nodes.aaApprovals,
       'terminal-input': () => nodes.terminalInput,
-      'ai-question-input': () => nodes.aiQuestionInput,
-      'send-command': () => nodes.sendBtn,
-      'ai-send-btn': () => nodes.aiSendBtn,
-      'ai-agent-stop': () => nodes.stopBtn,
-      'ai-drive-toggle': () => nodes.toggle,
     },
   });
   return { probe, ...nodes };
@@ -1909,286 +1846,22 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** The last card appended to the chat, as { bubble, meta, content }. */
+/** The last approval card, as { bubble, meta, content }. */
 function lastCard(nodes) {
-  const card = nodes.chatThread.children[nodes.chatThread.children.length - 1];
+  const card = nodes.aaApprovals.children[nodes.aaApprovals.children.length - 1];
   return card ? { bubble: card, meta: card.children[0], content: card.children[1] } : null;
 }
 
-test('every command the agent sends is recorded in the human log as the AI\'s', async () => {
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.command', agentId: 'agt_1', sessionId: 'sess_1',
-      command: 'cat /etc/config/wireless', origin: 'agent', risk: null,
-    });
-
-    // The terminal log is the shared record, and the prefix is what makes the
-    // agent's commands comparable with the human's `[tx]` lines.
-    assert.match(nodes.probe.read('state.terminalText'), /\[ai\] cat \/etc\/config\/wireless/);
-    // The chat carries the narrative, in a bubble marked as a command.
-    assert.equal(lastCard(nodes).meta.textContent, 'ai command');
-    assert.deepEqual(nodes.probe.read('state.agent'), null, 'a command from no known task must not invent one');
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
-
-test('the port is the AI\'s only while a task holds it, and comes back at handover', async () => {
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    nodes.probe.read('state.sessionId = "sess_1"');
-
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.started', agentId: 'agt_1', sessionId: 'sess_1',
-      question: '找下 wireless 配置路径并查看', maxTurns: 8, wallMs: 60000,
-    });
-    assert.equal(nodes.terminalInput.disabled, true, 'the composer must not stay writable under an agent');
-    assert.equal(nodes.sendBtn.disabled, true);
-    assert.match(nodes.terminalInput.placeholder, /AI 操作中/);
-    assert.equal(nodes.toggle.disabled, true, 'the grant must not be revocable mid-run by a switch that cannot stop it');
-
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.ended', agentId: 'agt_1', sessionId: 'sess_1', reason: 'completed',
-      toolCalls: [{ id: 't1', tool: 'mcp__probex__serial_send', input: { text: 'top' } }],
-      elapsedMs: 12000, summary: 'done',
-    });
-    assert.equal(nodes.terminalInput.disabled, false);
-    assert.equal(nodes.sendBtn.disabled, false);
-    assert.equal(nodes.toggle.disabled, false);
-    assert.equal(nodes.terminalInput.placeholder, 'Type command… Enter to send, ↑/↓ history');
-
-    // The handover card is the fallback for a human who was not watching.
-    const card = lastCard(nodes);
-    assert.match(card.meta.textContent, /AI 已交还/);
-    assert.match(card.meta.textContent, /1 条命令/);
-    assert.match(card.content.innerHTML, /top/);
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
-
-test('a task on another session does not lock the composer', async () => {
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    nodes.probe.read('state.sessionId = "sess_2"');
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.started', agentId: 'agt_1', sessionId: 'sess_1',
-      question: 'q', maxTurns: 8, wallMs: 60000,
-    });
-    // Locking this composer would take away a port nobody asked for.
-    assert.equal(nodes.terminalInput.disabled, false);
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
-
-test('stopping gives the port back even when the request does not land', async () => {
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    nodes.probe.read('state.sessionId = "sess_1"');
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.started', agentId: 'agt_1', sessionId: 'sess_1',
-      question: 'q', maxTurns: 8, wallMs: 60000,
-    });
-    nodes.probe.sandbox.fetch = () => Promise.reject(new Error('ECONNREFUSED'));
-
-    const click = nodes.stopBtn.listeners.click;
-    assert.equal(typeof click?.[0], 'function', 'the stop button was never bound to anything');
-    click[0]();
-    await delay(20);
-
-    assert.equal(nodes.probe.read('state.agent'), null, 'the local hold must drop without the server\'s permission');
-    assert.equal(nodes.terminalInput.disabled, false);
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
-
-test('a dangerous command waits for the human and posts their answer', async () => {
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    const calls = [];
-    nodes.probe.sandbox.fetch = (url, options) => {
-      calls.push({ url, body: options && options.body ? JSON.parse(options.body) : null });
-      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, allowed: true }) });
-    };
-
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.confirm_request', requestId: 'cfm_1', agentId: 'agt_1', sessionId: 'sess_1',
-      command: 'reboot', risk: 'dangerous', hint: '会让设备重启', expiresInMs: 120000,
-    });
-
-    const card = lastCard(nodes);
-    assert.match(card.content.innerHTML, /reboot/);
-    const allow = card.content.querySelector('.agent-confirm-allow');
-    const deny = card.content.querySelector('.agent-confirm-deny');
-    assert.notEqual(allow, deny, 'allow and deny must be separate controls');
-
-    allow.listeners.click[0]();
-    await delay(20);
-    assert.equal(calls.length, 1, 'allowing must report exactly one decision');
-    assert.equal(calls[0].url, 'http://127.0.0.1:1/api/agent/agt_1/confirm');
-    assert.deepEqual(calls[0].body, { requestId: 'cfm_1', allow: true });
-
-    // Denying reports a refusal, not a second approval.
-    deny.listeners.click[0]();
-    await delay(20);
-    assert.deepEqual(calls[1].body, { requestId: 'cfm_1', allow: false });
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
-
-test('the answer is painted as it streams and parsed once when the block settles', async () => {
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    const before = nodes.chatThread.children.length;
-
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_start', agentId: 'agt_1', index: 0 });
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta', agentId: 'agt_1', text: '<b>half a sen' });
-    // Frames never fire in this harness, so the paint is driven by hand.
-    nodes.probe.call('flushAgentDelta', 'agt_1');
-
-    const bubble = nodes.chatThread.children[nodes.chatThread.children.length - 1];
-    assert.equal(bubble.className, 'chat-bubble assistant streaming agent-streaming');
-    assert.equal(bubble.children[1].textContent, '<b>half a sen',
-      'mid-stream text is typed verbatim: a half-received tag must not become markup');
-    assert.equal(bubble.children[1].innerHTML, '', 'nothing is parsed as markdown until the block is whole');
-
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta', agentId: 'agt_1', text: 'tence.' });
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_end', agentId: 'agt_1' });
-
-    assert.equal(nodes.chatThread.children.length, before + 1, 'streaming one block must not add a second bubble');
-    assert.equal(bubble.classList.contains('streaming'), false, 'the caret must stop when the block is done');
-    assert.equal(bubble.classList.contains('agent-streaming'), false);
-    assert.match(bubble.children[1].innerHTML, /^<p>/);
-    assert.match(bubble.children[1].innerHTML, /&lt;b&gt;half a sentence\./);
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
-
-test('a block that typed nothing takes its bubble with it', async () => {
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    const before = nodes.chatThread.children.length;
-
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_start', agentId: 'agt_1', index: 0 });
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta', agentId: 'agt_1', text: '  \n' });
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_end', agentId: 'agt_1' });
-
-    const bubble = nodes.chatThread.children[nodes.chatThread.children.length - 1];
-    assert.equal(bubble.removed, true, 'an empty bubble is a message that never happened');
-    assert.equal(nodes.probe.read('state.agentStreams.size'), 0);
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
-
-test('the whole message fills the live bubble instead of being appended after it', async () => {
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    const before = nodes.chatThread.children.length;
-
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_start', agentId: 'agt_1', index: 0 });
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta', agentId: 'agt_1', text: 'hel' });
-    nodes.probe.call('flushAgentDelta', 'agt_1');
-    nodes.probe.call('handleAgentEvent', { type: 'agent.message', agentId: 'agt_1', text: 'hello **there**' });
-
-    assert.equal(nodes.chatThread.children.length, before + 1, 'the same paragraph must not appear twice');
-    const bubble = nodes.chatThread.children[nodes.chatThread.children.length - 1];
-    assert.match(bubble.children[1].innerHTML, /hello \*\*there\*\*/, 'the settled message is the authoritative one');
-    assert.equal(bubble.classList.contains('agent-streaming'), false);
-    assert.equal(nodes.probe.read('state.agentStreams.size'), 0, 'the consumed stream must not be reused by the next block');
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
-
-test('a late whole-message copy still replaces the text already settled from deltas', async () => {
-  // The block boundary arrives before the CLI's `assistant` event sometimes.
-  // Settling on the boundary first must not strand the buffer as the final
-  // text: the whole-message copy can carry the tail the boundary cut off.
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_start', agentId: 'agt_1', index: 0 });
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta', agentId: 'agt_1', text: 'abc' });
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_end', agentId: 'agt_1' });
-    nodes.probe.call('handleAgentEvent', { type: 'agent.message', agentId: 'agt_1', text: 'abc def' });
-
-    const bubble = nodes.chatThread.children[nodes.chatThread.children.length - 1];
-    assert.match(bubble.children[1].innerHTML, /abc def/);
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
-
-test('an MCP server that never started is reported, not announced as connected', async () => {
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    const before = nodes.chatThread.children.length;
-    const ready = {
-      type: 'agent.ready', agentId: 'agt_1', model: 'claude-sonnet-5-5', toolCount: 0,
-      // Measured shape: a server that fails to connect keeps the run alive and
-      // reports itself here, with no entry in mcpServerErrors at all.
-      mcpServers: [{ name: 'probex', status: 'failed', source: 'dynamic' }],
-      mcpServerErrors: null,
-    };
-
-    nodes.probe.call('handleAgentEvent', ready);
-    assert.equal(nodes.chatThread.children.length, before + 1);
-    const card = lastCard(nodes);
-    assert.equal(card.meta.textContent, 'ai error');
-    assert.match(card.content.innerHTML, /MCP 服务「probex」没能启动（failed）/);
-    assert.match(card.content.innerHTML, /AI 无法操作串口/);
-
-    // The CLI re-sends init on later turns; a second identical warning would
-    // read as a second failure.
-    nodes.probe.call('handleAgentEvent', ready);
-    assert.equal(nodes.chatThread.children.length, before + 1, 'the same broken server must be reported once');
-
-    // A different server state is a different problem, so it does get a line.
-    nodes.probe.call('handleAgentEvent', {
-      ...ready,
-      mcpServers: [{ name: 'probex', status: 'needs-auth', source: 'dynamic' }],
-    });
-    assert.equal(nodes.chatThread.children.length, before + 2);
-    assert.match(lastCard(nodes).content.innerHTML, /需要重新登录/);
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
-
-test('a healthy agent says which model and tools it got', async () => {
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.ready', agentId: 'agt_1', model: 'claude-sonnet-5-5', toolCount: 13,
-      mcpServers: [{ name: 'probex', status: 'connected', source: 'dynamic' }],
-      mcpServerErrors: null,
-    });
-    const card = lastCard(nodes);
-    assert.equal(card.meta.textContent, 'ai ready');
-    assert.match(card.content.innerHTML, /AI 已连接：claude-sonnet-5-5 · 13 个工具。/);
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
+function requestConfirm(nodes, requestId) {
+  nodes.probe.call('handleAgentEvent', {
+    type: 'agent.confirm_request', requestId, agentId: 'atc_1', sessionId: 'sess_1',
+    command: 'reboot', risk: 'dangerous', expiresInMs: 120000,
+  });
+  return lastCard(nodes);
+}
 
 test('a refused confirmation says which refusal it was', async () => {
-  const nodes = bootDriveRenderer();
+  const nodes = bootAccessRenderer();
   try {
     await delay(60);
     nodes.probe.sandbox.fetch = () => Promise.resolve({
@@ -2196,19 +1869,15 @@ test('a refused confirmation says which refusal it was', async () => {
       json: () => Promise.resolve({ ok: false, reason: 'agent_mismatch' }),
     });
 
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.confirm_request', requestId: 'cfm_1', agentId: 'agt_1', sessionId: 'sess_1',
-      command: 'reboot', risk: 'dangerous', expiresInMs: 120000,
-    });
-    const card = lastCard(nodes);
+    const card = requestConfirm(nodes, 'cfm_1');
     const note = card.content.querySelector('.agent-confirm-note');
     const allow = card.content.querySelector('.agent-confirm-allow');
 
     allow.listeners.click[0]();
     await delay(20);
 
-    assert.match(note.textContent, /不属于当前任务/);
-    assert.doesNotMatch(note.textContent, /超时/, 'a request from another task is a bug, not the human\'s clock running out');
+    assert.match(note.textContent, /does not belong to that agent/);
+    assert.doesNotMatch(note.textContent, /timed out/, 'a request from another agent is a bug, not the human\'s clock running out');
     assert.equal(allow.disabled, true);
     assert.equal(nodes.probe.read('state.agentConfirms.size'), 0, 'a settled prompt must not stay clickable');
   } finally {
@@ -2217,7 +1886,7 @@ test('a refused confirmation says which refusal it was', async () => {
 });
 
 test('an allow the server settled another way names what stopped the command', async () => {
-  const nodes = bootDriveRenderer();
+  const nodes = bootAccessRenderer();
   try {
     await delay(60);
     nodes.probe.sandbox.fetch = () => Promise.resolve({
@@ -2225,46 +1894,38 @@ test('an allow the server settled another way names what stopped the command', a
       json: () => Promise.resolve({ ok: true, allowed: false, reason: 'timeout' }),
     });
 
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.confirm_request', requestId: 'cfm_2', agentId: 'agt_1', sessionId: 'sess_1',
-      command: 'reboot', risk: 'dangerous', expiresInMs: 120000,
-    });
-    const card = lastCard(nodes);
+    const card = requestConfirm(nodes, 'cfm_2');
     const note = card.content.querySelector('.agent-confirm-note');
 
     card.content.querySelector('.agent-confirm-allow').listeners.click[0]();
     await delay(20);
 
-    assert.match(note.textContent, /已确认，但等待确认超时/);
+    assert.match(note.textContent, /^Confirmed, but: Confirmation timed out/);
   } finally {
     nodes.probe.cleanup();
   }
 });
 
 test('a prompt the server closes is retired by its own request id', async () => {
-  const nodes = bootDriveRenderer();
+  const nodes = bootAccessRenderer();
   try {
     await delay(60);
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.confirm_request', requestId: 'cfm_live', agentId: 'agt_1', sessionId: 'sess_1',
-      command: 'reboot', risk: 'dangerous', expiresInMs: 120000,
-    });
-    const card = lastCard(nodes);
+    const card = requestConfirm(nodes, 'cfm_live');
     const note = card.content.querySelector('.agent-confirm-note');
     const allow = card.content.querySelector('.agent-confirm-allow');
     assert.equal(nodes.probe.read('state.agentConfirms.size'), 1);
 
     // A close for someone else's prompt must leave this card alone.
     nodes.probe.call('handleAgentEvent', {
-      type: 'agent.confirm_closed', requestId: 'cfm_other', agentId: 'agt_2', reason: 'timeout',
+      type: 'agent.confirm_closed', requestId: 'cfm_other', agentId: 'atc_2', reason: 'timeout',
     });
-    assert.equal(allow.disabled, false, 'another task\'s teardown must not kill this prompt');
+    assert.equal(allow.disabled, false, 'another agent\'s teardown must not kill this prompt');
     assert.equal(nodes.probe.read('state.agentConfirms.size'), 1);
 
     nodes.probe.call('handleAgentEvent', {
-      type: 'agent.confirm_closed', requestId: 'cfm_live', agentId: 'agt_1', reason: 'stopped_by_user',
+      type: 'agent.confirm_closed', requestId: 'cfm_live', agentId: 'atc_1', reason: 'attachment_detached',
     });
-    assert.match(note.textContent, /确认已关闭：任务已停止，这条命令没有发到设备。/);
+    assert.equal(note.textContent, 'Confirmation closed: Access was revoked; the command was not sent to the device.');
     assert.equal(allow.disabled, true, 'the buttons must not stay live on a request the server has forgotten');
     assert.equal(nodes.probe.read('state.agentConfirms.size'), 0);
   } finally {
@@ -2272,276 +1933,59 @@ test('a prompt the server closes is retired by its own request id', async () => 
   }
 });
 
-test('what the agent read from the device is summarised, not dumped as JSON', async () => {
-  const nodes = bootDriveRenderer();
+test('an external agent\'s approval lands in the access view and opens the panel', async () => {
+  const nodes = bootAccessRenderer();
   try {
     await delay(60);
-    const before = nodes.chatThread.children.length;
-
+    const posted = [];
+    nodes.probe.sandbox.fetch = (url, options) => {
+      posted.push({ url: String(url), body: options && options.body ? JSON.parse(options.body) : null });
+      return Promise.resolve({
+        ok: true, status: 200,
+        json: () => Promise.resolve({ ok: true, allowed: true, reason: 'allowed' }),
+      });
+    };
+    const ts = '2026-01-01T00:00:00.000Z';
     nodes.probe.call('handleAgentEvent', {
-      type: 'agent.tool_result', agentId: 'agt_1', toolUseId: 'tu_1',
-      tool: 'mcp__probex__serial_capture', isError: false,
-      content: JSON.stringify({
-        capture_id: 'cap_1',
-        provenance: {
-          source: { kind: 'live', port: '/dev/ttyUSB0' },
-          stopped_by: 'duration', raw_bytes: 1234, lines_total: 42,
-          trust_warnings: ['串口在窗口内断开'],
-        },
-        body: 'modem boot\nretry\nkernel panic',
-      }),
+      type: 'agent.attached', attachId: 'atc_1', label: 'Claude · desk', mode: 'write',
+      sessionId: 'sess_1', ports: ['COM3'], seq: 1, ts,
+    });
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.command', agentId: 'atc_1', sessionId: 'sess_1', port: 'COM3',
+      command: 'AT', seq: 2, ts,
+    });
+    nodes.probe.call('handleAgentEvent', {
+      type: 'agent.confirm_request', requestId: 'cfm_x', agentId: 'atc_1', sessionId: 'sess_1',
+      command: 'reboot', risk: 'reboot', expiresInMs: 120000, seq: 3, ts,
     });
 
-    assert.equal(nodes.chatThread.children.length, before + 1);
+    assert.equal(nodes.probe.read('state.aiPanelCollapsed'), false, 'a pending approval has to be on screen');
+    const trace = nodes.probe.read('state.aiTraceText');
+    assert.match(trace, /\[agent [0-9:]+\] · Claude · desk · Authorised · read \+ write/);
+    assert.match(trace, /Claude · desk · Sent · COM3\n {4}AT/, 'what the agent sent is in the AI Trace');
+    assert.match(trace, /Asked to confirm · COM3/);
+    // The initial fetch overlaps the live stream: a replayed entry is not written twice.
+    nodes.probe.call('ingestAgentActivity', [{
+      type: 'agent.command', agentId: 'atc_1', sessionId: 'sess_1', port: 'COM3', command: 'AT', seq: 2, ts,
+    }]);
+    assert.equal(nodes.probe.read('state.aiTraceText').split('Sent · COM3').length, 2);
+    assert.equal(nodes.probe.read('state.agentLabels.atc_1'), 'Claude · desk');
+    assert.match(nodes.probe.read('state.terminalText'), /\[ai\] AT/, 'the terminal still records what the agent sent');
+
     const card = lastCard(nodes);
-    assert.equal(card.meta.textContent, 'ai 读取 · serial_capture');
-    assert.match(card.bubble.className, /agent-result/);
-    assert.match(card.content.innerHTML, /capture cap_1/);
-    assert.match(card.content.innerHTML, /\/dev\/ttyUSB0/);
-    assert.match(card.content.innerHTML, /1234 B/);
-    assert.match(card.content.innerHTML, /⚠ 串口在窗口内断开/);
-    assert.match(card.content.innerHTML, /kernel panic/);
-    assert.doesNotMatch(card.content.innerHTML, /capture_id/, 'the card is a summary, not the JSON');
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
-
-test('a write result adds no card, and a failed tool names itself', async () => {
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    const before = nodes.chatThread.children.length;
-
-    // The write is already in the terminal and in its command bubble.
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.tool_result', agentId: 'agt_1', toolUseId: 'tu_2',
-      tool: 'mcp__probex__serial_send', isError: false, content: '{"written_bytes":5}',
-    });
-    assert.equal(nodes.chatThread.children.length, before, 'a successful write needs no third announcement');
-
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.tool_result', agentId: 'agt_1', toolUseId: 'tu_3',
-      tool: 'mcp__probex__log_grep', isError: true, content: 'invalid pattern',
-    });
-    const card = lastCard(nodes);
-    assert.equal(card.meta.textContent, 'ai 操作失败');
-    assert.match(card.content.innerHTML, /log_grep：invalid pattern/);
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
-
-test('the task ending settles the live text and retires its open prompts', async () => {
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    nodes.probe.read('state.sessionId = "sess_1"');
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.started', agentId: 'agt_1', sessionId: 'sess_1', question: 'q', maxTurns: 8, wallMs: 60000,
-    });
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.confirm_request', requestId: 'cfm_end', agentId: 'agt_1', sessionId: 'sess_1',
-      command: 'reboot', risk: 'dangerous', expiresInMs: 120000,
-    });
-    const note = lastCard(nodes).content.querySelector('.agent-confirm-note');
-
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta_start', agentId: 'agt_1', index: 0 });
-    nodes.probe.call('handleAgentEvent', { type: 'agent.delta', agentId: 'agt_1', text: 'stopped mid-sen' });
-    const stream = nodes.chatThread.children[nodes.chatThread.children.length - 1];
-
-    nodes.probe.call('handleAgentEvent', {
-      type: 'agent.ended', agentId: 'agt_1', sessionId: 'sess_1', reason: 'stopped_by_user',
-      toolCalls: [], elapsedMs: 3000, summary: 'stopped',
-    });
-
-    // What the human watched being typed stays, and stops blinking over a run
-    // that is over.
-    assert.match(stream.children[1].innerHTML, /stopped mid-sen/);
-    assert.equal(stream.classList.contains('agent-streaming'), false);
-    assert.equal(note.textContent, '确认已关闭：任务已经结束，这条命令没有发到设备。');
+    assert.match(card.meta.textContent, /Claude · desk needs your confirmation/);
+    assert.match(card.content.innerHTML, /reboot/);
+    assert.match(card.content.innerHTML, /send to <strong class="agent-confirm-port">COM3<\/strong>/, 'the card names the target port');
+    assert.equal(nodes.probe.read('state.agentConfirms.size'), 1);
+    assert.equal(nodes.probe.read('els.aaBadge.textContent'), '1', 'the panel head must show the pending approval');
+    card.content.querySelector('.agent-confirm-allow').listeners.click[0]();
+    await delay(20);
+    const answer = posted.find((call) => /\/api\/agent\/atc_1\/confirm$/.test(call.url));
+    assert.ok(answer, `answered under the attachment id: ${posted.map((call) => call.url)}`);
+    assert.deepEqual(answer.body, { requestId: 'cfm_x', allow: true });
     assert.equal(nodes.probe.read('state.agentConfirms.size'), 0);
   } finally {
     nodes.probe.cleanup();
-  }
-});
-
-test('the switch decides where the question goes, and only the switch', async () => {
-  const nodes = bootDriveRenderer();
-  try {
-    await delay(60);
-    nodes.probe.read('state.sessionId = "sess_1"');
-    const calls = [];
-    nodes.probe.sandbox.fetch = (url, options) => {
-      calls.push({ url, body: options && options.body ? JSON.parse(options.body) : null });
-      return Promise.resolve({
-        ok: true, status: 200,
-        json: () => Promise.resolve({ ok: true, agentId: 'agt_1', sessionId: 'sess_1', wallMs: 60000, maxToolCalls: 32 }),
-      });
-    };
-
-    // Off: the same box asks about the session, it does not drive it.
-    nodes.aiQuestionInput.value = '40 秒内的 cpu 情况';
-    await nodes.probe.call('askAi');
-    assert.ok(calls[0].url.endsWith('/api/ai/ask'), `with the switch off the question went to ${calls[0].url}`);
-    assert.deepEqual(nodes.probe.read('state.agent'), null);
-
-    // On: the question becomes a task, and the button says so.
-    nodes.toggle.checked = true;
-    nodes.toggle.listeners.change[0]();
-    assert.equal(nodes.probe.read('state.aiAuthorized'), true);
-    assert.equal(nodes.aiSendBtn.textContent, '执行');
-
-    nodes.aiQuestionInput.value = '找下 wireless 配置路径并查看';
-    await nodes.probe.call('askAi');
-    assert.ok(calls[1].url.endsWith('/api/agent/run'), `with the switch on the question went to ${calls[1].url}`);
-    assert.deepEqual(calls[1].body, { sessionId: 'sess_1', question: '找下 wireless 配置路径并查看' });
-
-    // The grant is per-session: closing the session must not leave it standing.
-    nodes.probe.read('state.sessionId = ""');
-    nodes.probe.call('resetAgentDriveAuthorization');
-    assert.equal(nodes.probe.read('state.aiAuthorized'), false);
-    assert.equal(nodes.toggle.checked, false);
-    assert.equal(nodes.aiSendBtn.textContent, 'Ask');
-  } finally {
-    nodes.probe.cleanup();
-  }
-});
-
-test('the assistant tool selector turns green for a ready agent', async () => {
-  const registry = new Map();
-  const select = fakeSelect(registry, 'claude');
-  const probe = bootRenderer({
-    createElement: (tag) => (tag === 'option' ? fakeOption() : fakeNode(tag, registry)),
-    elements: { 'ai-tool-select': () => select },
-  });
-  try {
-    await delay(60);
-    probe.sandbox.fetch = () => Promise.resolve({
-      ok: true,
-      status: 200,
-      json: () => Promise.resolve({
-        available: ['claude'],
-        default: 'claude',
-        tools: [{ name: 'claude', version: '2.1.284', ready: true, error: null }],
-      }),
-    });
-
-    await probe.call('loadAiTools');
-
-    assert.equal(select.classList.contains('ai-tool-ready'), true);
-    assert.equal(select.classList.contains('ai-tool-unavailable'), false);
-    assert.match(select.title, /Claude 可用/);
-  } finally {
-    probe.cleanup();
-  }
-});
-
-test('the assistant tool selector turns red for an unavailable agent', async () => {
-  const registry = new Map();
-  const select = fakeSelect(registry, 'claude');
-  const probe = bootRenderer({
-    createElement: (tag) => (tag === 'option' ? fakeOption() : fakeNode(tag, registry)),
-    elements: { 'ai-tool-select': () => select },
-  });
-  try {
-    await delay(60);
-    probe.sandbox.fetch = () => Promise.resolve({
-      ok: true,
-      status: 200,
-      json: () => Promise.resolve({
-        available: [],
-        default: 'claude',
-        tools: [{ name: 'claude', version: '2.1.284', ready: false, error: 'Not logged in · Please run /login' }],
-      }),
-    });
-
-    await probe.call('loadAiTools');
-
-    assert.equal(select.classList.contains('ai-tool-ready'), false);
-    assert.equal(select.classList.contains('ai-tool-unavailable'), true);
-    assert.match(select.title, /Claude 不可用/);
-    assert.match(select.title, /\/login/);
-    assert.equal(select.options[0].textContent, 'Claude (unavailable)');
-  } finally {
-    probe.cleanup();
-  }
-});
-
-test('the Assistant honors Ollama as the configured default provider', async () => {
-  const registry = new Map();
-  const select = fakeSelect(registry, 'claude');
-  const probe = bootRenderer({
-    createElement: (tag) => (tag === 'option' ? fakeOption() : fakeNode(tag, registry)),
-    elements: { 'ai-tool-select': () => select },
-  });
-  try {
-    await delay(60);
-    probe.sandbox.fetch = () => Promise.resolve({
-      ok: true,
-      status: 200,
-      json: () => Promise.resolve({
-        available: ['ollama'],
-        default: 'ollama',
-        tools: [
-          { name: 'claude', ready: false, error: 'not installed' },
-          { name: 'ollama', version: '0.6.0', ready: true, error: null },
-        ],
-      }),
-    });
-
-    await probe.call('loadAiTools', { honorDefault: true });
-
-    assert.equal(select.value, 'ollama');
-    assert.equal(select.classList.contains('ai-tool-ready'), true);
-    assert.equal(select.options.find((option) => option.value === 'ollama').textContent, 'Ollama · Local');
-  } finally {
-    probe.cleanup();
-  }
-});
-
-test('an agent login failure refreshes the assistant tool selector state', async () => {
-  const registry = new Map();
-  const select = fakeSelect(registry, 'claude');
-  const chatThread = fakeNode('div', registry);
-  const urls = [];
-  const probe = bootRenderer({
-    createElement: (tag) => (tag === 'option' ? fakeOption() : fakeNode(tag, registry)),
-    elements: {
-      'ai-tool-select': () => select,
-      'chat-thread': () => chatThread,
-    },
-  });
-  try {
-    await delay(60);
-    probe.sandbox.fetch = (url) => {
-      urls.push(url);
-      return Promise.resolve({
-        ok: true,
-        status: 200,
-        json: () => Promise.resolve({
-          available: [],
-          default: 'claude',
-          tools: [{ name: 'claude', version: '2.1.284', ready: false, error: 'Not logged in · Please run /login' }],
-        }),
-      });
-    };
-
-    probe.call('handleAgentEvent', {
-      type: 'agent.ended',
-      agentId: 'agt_login',
-      sessionId: 'sess_1',
-      reason: 'failed',
-      message: 'Claude Code 未登录，本地 AI agent 无法启动。请执行 /login。',
-      toolCalls: [],
-    });
-    await delay(20);
-
-    assert.ok(urls.some((url) => String(url).endsWith('/api/ai/status?force=1')));
-    assert.equal(select.classList.contains('ai-tool-unavailable'), true);
-    assert.match(select.title, /\/login/);
-  } finally {
-    probe.cleanup();
   }
 });
 
@@ -3096,6 +2540,33 @@ test('opening a port in the foreground shows its terminal; an unattended reconne
       'an automatic reconnect must not pull the view out from under the user');
 
     assert.deepEqual(probe.failures, [], `connect reported:\n${probe.failures.join('\n')}`);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('the terminal reports a serial connection success only after the port opens', async () => {
+  const probe = bootRenderer();
+  try {
+    let fail = false;
+    probe.sandbox.requestJson = async (url) => {
+      if (url === '/api/serial/connect') {
+        if (fail) throw new Error('access denied');
+        return { sessionId: 'sess_ok', type: 'serial', port: 'COM299', baudrate: 921600, state: 'connected' };
+      }
+      return {};
+    };
+    const written = [];
+    probe.sandbox.writeToTerminals = (text) => { if (text.includes('[connect]')) written.push(text); };
+
+    await probe.call('connectPort', { portOverride: 'COM299' });
+    assert.equal(written.length, 1);
+    assert.match(written[0], /\[connect\] COM299 @ 921600 connected successfully/);
+
+    fail = true;
+    written.length = 0;
+    await probe.call('connectPort', { portOverride: 'COM300' });
+    assert.deepEqual(written, [], 'a failed open must not claim success');
   } finally {
     probe.cleanup();
   }

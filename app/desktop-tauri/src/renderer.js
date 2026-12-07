@@ -830,41 +830,29 @@ const state = {
     height: DEFAULT_ANALYSIS_DOCK_HEIGHT,
   },
   aiPanelCollapsed: true,
-  // AI drive mode. `aiAuthorized` is the switch the user flips; `agent` is the
-  // task currently holding the port. Both are per-session and in memory only:
-  // the grant dies with the session and with the app, so it can never be a
-  // standing permission the user forgot they gave.
-  aiAuthorized: false,
-  agent: null,
-  // The composer's placeholder as index.html wrote it, captured before the
-  // first lock replaces it so restoring cannot drift from the markup.
-  aiDrivePlaceholder: null,
-  // Last line of agent narration, so the run's final `result` text -- usually
-  // the same paragraph -- is not printed twice under two labels.
-  agentLastMessage: '',
-  // Handovers already announced. The exit handler is the only emitter today,
-  // but a duplicate "AI 已交还" card would read as a second handover that never
-  // happened, so the guarantee is made here rather than assumed.
-  agentHandovers: new Set(),
-  // Live text of a running task, by agentId: the deltas that make the agent
-  // look like it is working instead of frozen while a tool runs. A Map rather
-  // than a single slot because two sessions can each have a task, and deltas
-  // from different tasks must never land in one another's bubble.
-  agentStreams: new Map(),
   // Approval cards still on screen, by requestId. `agent.confirm_closed` names
   // the request that died, so the card has to be findable by that name -- once
   // the server has forgotten the request there is nothing else to look it up
   // by.
   agentConfirms: new Map(),
-  // Tasks whose readiness has been announced. The CLI can re-send `init` on a
-  // later turn, and a second "AI 已连接" line reads as a second agent.
-  agentReadyAnnounced: new Set(),
   // External MCP attachments, as last reported by the server. Kept here rather
-  // than fetched per render so the modal and the WS events agree on what is
-  // live. `mcpAttachDraft` is the config generated in this modal session; its
-  // token is shown once and is never re-derived from the attachment list.
+  // than fetched per render so the panel and the WS events agree on what is
+  // live. `mcpAttachDraft` is the setup generated in this panel; its token is
+  // shown once and is never re-derived from the attachment list.
   mcpAttachments: [],
   mcpAttachDraft: null,
+  // What agents did to ports: server entries (ordered by seq), the names the
+  // panel has learnt for agent ids, and whether the log follows the newest row.
+  agentLabels: {},
+  agentTraceSeq: 0,
+  agentPortNotes: {},
+  agentSessionPorts: {},
+  agentServicePort: 0,
+  // Serial sessions ticked for authorisation (sessionId -> boolean). An id
+  // without an entry follows its default: only the current session is ticked.
+  agentSelection: new Map(),
+  agentNotes: new Map(),
+  agentTunnelSsh: '',
   atPanelVisible: false,
   paletteOpen: false,
   paletteIndex: 0,
@@ -994,8 +982,6 @@ const state = {
     pending: null,
   },
   // AI Assistant conversation history
-  aiHistory: [],
-  aiTools: { tools: [], available: [], default: 'claude' },
   // Remote file editor
   editor: {
     open: false,
@@ -1070,40 +1056,32 @@ const els = {
   lineContextMenu: document.getElementById('line-context-menu'),
   clearLineSelectionHeadBtn: document.getElementById('clear-line-selection-head'),
   aiPanel: document.getElementById('ai-assistant-panel'),
-  chatThread: document.getElementById('chat-thread'),
-  aiToolSelect: document.getElementById('ai-tool-select'),
-  aiQuestionInput: document.getElementById('ai-question-input'),
-  aiSendBtn: document.getElementById('ai-send-btn'),
-  ctxHw: document.getElementById('ctx-hw'),
-  ctxLog: document.getElementById('ctx-log'),
-  aiDriveToggle: document.getElementById('ai-drive-toggle'),
-  aiAgentBanner: document.getElementById('ai-agent-banner'),
-  aiAgentStop: document.getElementById('ai-agent-stop'),
-  mcpAttachOpen: document.getElementById('mcp-attach-open'),
-  mcpAttachModal: document.getElementById('mcp-attach-modal'),
-  mcpAttachClose: document.getElementById('mcp-attach-close'),
+  aaBadge: document.getElementById('aa-badge'),
+  aaService: document.getElementById('aa-service'),
+  aaAgents: document.getElementById('aa-agents'),
+  aaApprovalsSection: document.getElementById('aa-approvals-section'),
+  aaApprovals: document.getElementById('aa-approvals'),
+  aaResult: document.getElementById('aa-result'),
+  aaSteps: document.getElementById('aa-steps'),
+  aaOpenTrace: document.getElementById('aa-open-trace'),
   mcpAttachSession: document.getElementById('mcp-attach-session'),
   mcpAttachMode: document.getElementById('mcp-attach-mode'),
+  mcpAttachWhere: document.getElementById('mcp-attach-where'),
+  mcpAttachRemote: document.getElementById('mcp-attach-remote'),
+  mcpAttachRemotePort: document.getElementById('mcp-attach-remote-port'),
+  mcpAttachRemoteHost: document.getElementById('mcp-attach-remote-host'),
+  mcpAttachRemoteHostField: document.getElementById('mcp-attach-remote-host-field'),
+  mcpAttachSsh: document.getElementById('mcp-attach-ssh'),
+  mcpAttachSshHint: document.getElementById('mcp-attach-ssh-hint'),
+  mcpAttachSshNew: document.getElementById('mcp-attach-ssh-new'),
   mcpAttachLabel: document.getElementById('mcp-attach-label'),
   mcpAttachTtl: document.getElementById('mcp-attach-ttl'),
   mcpAttachCreate: document.getElementById('mcp-attach-create'),
   mcpAttachStatus: document.getElementById('mcp-attach-status'),
-  mcpAttachCommand: document.getElementById('mcp-attach-command'),
-  mcpAttachConfig: document.getElementById('mcp-attach-config'),
-  mcpAttachCopyCommand: document.getElementById('mcp-attach-copy-command'),
-  mcpAttachCopyJson: document.getElementById('mcp-attach-copy-json'),
+  mcpAttachCopyHandover: document.getElementById('mcp-attach-copy-handover'),
   mcpAttachRefresh: document.getElementById('mcp-attach-refresh'),
+  mcpAttachRevokeAll: document.getElementById('mcp-attach-revoke-all'),
   mcpAttachList: document.getElementById('mcp-attach-list'),
-  settingLocalModelEndpoint: document.getElementById('setting-local-model-endpoint'),
-  settingLocalModelName: document.getElementById('setting-local-model-name'),
-  settingLocalModelDefault: document.getElementById('setting-local-model-default'),
-  localModelStatus: document.getElementById('local-model-status'),
-  localModelRefresh: document.getElementById('local-model-refresh'),
-  localModelPullName: document.getElementById('local-model-pull-name'),
-  localModelPull: document.getElementById('local-model-pull'),
-  localModelDelete: document.getElementById('local-model-delete'),
-  localModelProgress: document.getElementById('local-model-progress'),
-  localModelProgressLabel: document.getElementById('local-model-progress-label'),
   sendCommandBtn: document.getElementById('send-command'),
   consoleTabs: Array.from(document.querySelectorAll('[data-console-tab]')),
   analysisDockBody: document.getElementById('analysis-dock-body'),
@@ -1397,6 +1375,7 @@ const els = {
   usbTreeNote: document.getElementById('usb-tree-note'),
   usbTreeList: document.getElementById('usb-tree-list'),
   usbTreeDetail: document.getElementById('usb-tree-detail'),
+  usbTreeSplitHandle: document.getElementById('usb-tree-split-handle'),
   usbTreeDetailEmpty: document.getElementById('usb-tree-detail-empty'),
   usbTreeDetailBody: document.getElementById('usb-tree-detail-body'),
   usbTreeFilter: document.getElementById('usb-tree-filter'),
@@ -1545,6 +1524,7 @@ boot();
 async function boot() {
   refreshSettingsElementRefs();
   setAppTheme(window.probexDesktop?.initialTheme, { persist: false });
+  setAppLanguage(window.probexDesktop?.initialLanguage, { persist: false });
   bindUi();
   bindSidebarAccordion();
   // The sidebar opens as the menu, and that has to be true of the tree itself,
@@ -1589,18 +1569,11 @@ async function boot() {
   } catch (error) {
     const errMsg = `API server unreachable at ${apiBaseUrl}: ${error.message}`;
     appendTerminal(`[app] WARNING: ${errMsg}`);
-    appendTerminal('[app] Capture and Ask AI will not work until the API server is running.');
-    addChatMessage({ role: 'system', meta: 'error', content: errMsg });
+    appendTerminal('[app] Capture and analysis will not work until the API server is running.');
     console.error('[boot] API health check failed:', error.message);
   }
 
   appendTerminal('[app] Refreshing serial ports...');
-  addChatMessage({
-    role: 'system',
-    meta: 'runtime',
-    markdown: false,
-    content: 'probeX desktop initialized. Connect a serial port and start with an AT command.',
-  });
 
   connectSocket();
 
@@ -1628,6 +1601,7 @@ async function boot() {
 
 function refreshSettingsElementRefs() {
   els.settingThemeChoices = document.getElementById('setting-theme-choices');
+  els.settingLanguage = document.getElementById('setting-language');
   els.settingsNav = document.getElementById('settings-nav');
   els.settingsContent = document.getElementById('settings-content');
   els.settingsSearchInput = document.getElementById('settings-search-input');
@@ -1638,16 +1612,6 @@ function refreshSettingsElementRefs() {
   els.settingAutoReconnect = document.getElementById('setting-auto-reconnect');
   els.settingReconnectDelay = document.getElementById('setting-reconnect-delay');
   els.settingExplorerDragStageMb = document.getElementById('setting-explorer-drag-stage-mb');
-  els.settingLocalModelEndpoint = document.getElementById('setting-local-model-endpoint');
-  els.settingLocalModelName = document.getElementById('setting-local-model-name');
-  els.settingLocalModelDefault = document.getElementById('setting-local-model-default');
-  els.localModelStatus = document.getElementById('local-model-status');
-  els.localModelRefresh = document.getElementById('local-model-refresh');
-  els.localModelPullName = document.getElementById('local-model-pull-name');
-  els.localModelPull = document.getElementById('local-model-pull');
-  els.localModelDelete = document.getElementById('local-model-delete');
-  els.localModelProgress = document.getElementById('local-model-progress');
-  els.localModelProgressLabel = document.getElementById('local-model-progress-label');
   els.settingReconnectAttempts = document.getElementById('setting-reconnect-attempts');
   els.highlightRulesCard = document.getElementById('highlight-rules-card');
   els.highlightRulesHead = document.getElementById('highlight-rules-head');
@@ -2472,10 +2436,6 @@ function bindUi() {
   // Session control card actions delegated via els.sessionCtrlCards
   bindSessionCtrlCardDelegation();
   document.getElementById('send-command')?.addEventListener('click', sendCommand);
-  // "Ask AI" button now focuses the AI input for natural-language questions
-  document.getElementById('build-prompt')?.addEventListener('click', () => {
-    focusAiInput();
-  });
   // Quick Commands: management modal
   els.qcManageBtn?.addEventListener('click', openQcManageModal);
   els.qcAddNewBtn?.addEventListener('click', () => openQcEditor(null));
@@ -2517,6 +2477,9 @@ function bindUi() {
     if (event.target?.name === 'app-theme' && event.target.checked) {
       setAppTheme(event.target.value);
     }
+  });
+  els.settingLanguage?.addEventListener('change', () => {
+    setAppLanguage(els.settingLanguage.value);
   });
   els.terminalFontMinusBtn?.addEventListener('click', () => applyTerminalZoomAction('out'));
   els.terminalFontPlusBtn?.addEventListener('click', () => applyTerminalZoomAction('in'));
@@ -2612,83 +2575,57 @@ function bindUi() {
     }
   });
 
-  // AI Assistant input handling
-  els.aiQuestionInput?.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey) {
-      event.preventDefault();
-      void askAi();
-    }
-  });
-  els.aiSendBtn?.addEventListener('click', () => void askAi());
-  els.aiToolSelect?.addEventListener('change', () => {
-    updateAiToolSelectState();
-    updateAgentDriveUi();
-  });
-
-  els.settingLocalModelEndpoint?.addEventListener('change', async () => {
-    await saveProfile();
-    await refreshLocalModelStatus();
-    await loadAiTools({ force: true, honorDefault: true });
-  });
-  els.settingLocalModelName?.addEventListener('change', async () => {
-    await saveProfile();
-    await loadAiTools({ force: true, honorDefault: true });
-    updateAgentDriveUi();
-  });
-  els.settingLocalModelDefault?.addEventListener('change', async () => {
-    await saveProfile();
-    await loadAiTools({ force: true, honorDefault: true });
-  });
-  els.localModelRefresh?.addEventListener('click', async () => {
-    await refreshLocalModelStatus();
-    await loadAiTools({ force: true, honorDefault: true });
-  });
-  els.localModelPull?.addEventListener('click', () => void pullLocalModel());
-  els.localModelDelete?.addEventListener('click', () => void deleteLocalModel());
-
-  // AI drive mode: the switch, and the only way back out of a running task.
-  els.aiDriveToggle?.addEventListener('change', () => {
-    state.aiAuthorized = Boolean(els.aiDriveToggle.checked);
-    updateAgentDriveUi();
-    appendAiTrace(`[ai] drive mode ${state.aiAuthorized ? 'on' : 'off'}`);
-    if (state.aiAuthorized && !state.sessionId) {
-      addChatMessage({
-        role: 'system',
-        meta: 'warning',
-        content: '还没有串口会话：AI 现在可以接管，但要先连上串口才能操作。',
-      });
-    }
-  });
-  els.aiAgentStop?.addEventListener('click', () => void stopAgentTask());
-  updateAgentDriveUi();
-
-  // External MCP attach: one scoped token per session, shown once.
-  els.mcpAttachOpen?.addEventListener('click', openMcpAttachModal);
-  els.mcpAttachClose?.addEventListener('click', closeMcpAttachModal);
-  els.mcpAttachModal?.addEventListener('click', (event) => {
-    if (event.target === els.mcpAttachModal) {
-      closeMcpAttachModal();
-    }
-  });
+  // Agent access: authorise ports for an outside agent and watch what it does.
   els.mcpAttachCreate?.addEventListener('click', () => void createMcpAttachment());
-  els.mcpAttachRefresh?.addEventListener('click', () => void loadMcpAttachments());
-  els.mcpAttachCopyCommand?.addEventListener('click', () => void copyMcpAttachCommand());
-  els.mcpAttachCopyJson?.addEventListener('click', () => void copyMcpAttachDraftJson());
+  els.mcpAttachRefresh?.addEventListener('click', () => void refreshAgentAccess());
+  els.mcpAttachRevokeAll?.addEventListener('click', () => void revokeAllMcpAttachments());
+  els.mcpAttachCopyHandover?.addEventListener('click', copyMcpAttachHandover);
+  els.mcpAttachWhere?.addEventListener('change', () => {
+    renderMcpAttachForm();
+    if (els.mcpAttachWhere.value === 'remote') void refreshAgentAccess();
+  });
+  els.mcpAttachSsh?.addEventListener('change', () => {
+    state.agentTunnelSsh = els.mcpAttachSsh.value;
+    renderMcpAttachForm();
+  });
+  els.mcpAttachSshNew?.addEventListener('click', () => void openNewSessionModal('ssh'));
+  els.mcpAttachSession?.addEventListener('change', renderMcpAttachForm);
+  els.mcpAttachList?.addEventListener('change', (event) => {
+    const select = event.target.closest?.('[data-mcp-attach-action="mode"]');
+    if (!select) return;
+    const attachId = String(select.dataset.attachId || '');
+    const mode = select.value === 'write' ? 'write' : 'read';
+    if (mode === 'write' && !confirm('Give this agent read + write access? It will be able to send bytes to its serial ports.')) {
+      select.value = 'read';
+      return;
+    }
+    void setMcpAttachmentMode(attachId, mode);
+  });
   els.mcpAttachList?.addEventListener('click', (event) => {
     const button = event.target.closest?.('[data-mcp-attach-action]');
     if (!button) {
       return;
     }
     const attachId = String(button.dataset.attachId || '');
+    if (button.dataset.mcpAttachAction === 'mode') return;
     if (button.dataset.mcpAttachAction === 'detach') {
       void detachMcpAttachment(attachId);
     } else if (button.dataset.mcpAttachAction === 'copy') {
-      void copyMcpAttachmentConfig(attachId);
+      void copyMcpAttachmentHandover(attachId);
+    } else if (button.dataset.mcpAttachAction === 'extend') {
+      void extendMcpAttachment(attachId);
     }
   });
+  els.aaSteps?.addEventListener('click', (event) => {
+    const button = event.target.closest?.('[data-aa-copy]');
+    if (button) copyAgentSetupStep(button.dataset.aaCopy);
+  });
+  els.aaOpenTrace?.addEventListener('click', () => openAnalysisDock('ai'));
+  setInterval(() => {
+    if (!state.aiPanelCollapsed) renderMcpAttachments();
+  }, 15000);
 
-  // Load available AI tools
-  loadAiTools();
+  void refreshAgentAccess();
 
   // Hide quick command context menu on outside click
   document.addEventListener('click', () => hideQcContextMenu());
@@ -3144,7 +3081,6 @@ function bindPanelWheelBoundaries() {
   [
     els.xtermHost,
     els.analysisConsole,
-    els.chatThread,
     els.leftSidebar,
   ].forEach(bindBoundedWheel);
 }
@@ -4736,7 +4672,6 @@ async function connectPort(options = {}) {
     });
     state.sessionId = payload.sessionId;
     state.reconnectAttempt = 0;
-    resetAgentDriveAuthorization();
     // Save the config used for reconnect
     state.serialConfig = { ...cfg, ...config };
     state.lastSerialConfig = { ...state.serialConfig };
@@ -4758,8 +4693,7 @@ async function connectPort(options = {}) {
       setActiveTab('terminal');
     }
     appendTerminal(`[app] opening ${port} @ ${payload.baudrate}`);
-    writeToTerminals(`\r\n${appTerminalNotice(`[connect] ${port} @ ${payload.baudrate}`, { connected: true })}\r\n`);
-    addChatMessage({ role: 'system', meta: 'session', content: `Connected to ${port} @ ${payload.baudrate}` });
+    writeToTerminals(`\r\n${appTerminalNotice(`[connect] ${port} @ ${payload.baudrate} connected successfully`, { connected: true })}\r\n`);
     rememberRecentPort(port);
     await saveProfile();
     await refreshSessions();
@@ -4801,7 +4735,6 @@ async function disconnectSession(sessionId) {
       state.sessionId = '';
       updateFooterStatus();
       writeToTerminals('\r\n\x1b[33m[disconnect] session disconnected\x1b[0m\r\n');
-      addChatMessage({ role: 'system', meta: 'session', content: 'Session disconnected.' });
     }
     await refreshSessions();
     if (wasActive && state.sessionId && state.sessionId !== sessionId) {
@@ -4820,7 +4753,7 @@ async function disconnectPort() {
 /**
  * Sends the text currently in the composer to the active session.
  *
- * The chat log, the `[tx]` line and the busy state all describe this one
+ * The `[tx]` line and the busy state both describe this one
  * session, so they ride along with the send rather than being the caller's job.
  */
 async function sendCommand() {
@@ -4828,12 +4761,6 @@ async function sendCommand() {
   const sessionId = state.sessionId;
   if (!sessionId) {
     appendTerminal('[app] connect a serial session before sending.');
-    return;
-  }
-  // Checked on the send path and not only in the composer: a locked input is an
-  // affordance, not a guarantee.
-  if (agentTaskRunning()) {
-    appendTerminal('[app] AI 正在操作这个会话，先停止再手动发送。');
     return;
   }
   const text = input?.value || '';
@@ -4847,7 +4774,6 @@ async function sendCommand() {
   const body = state.sendMode === 'hex' && !isRemote
     ? { hex: text }
     : { text: isRemote ? text + '\n' : text, lineEnding: state.serialConfig.lineEnding };
-  addChatMessage({ role: 'user', meta: state.sendMode === 'hex' ? 'hex command' : 'command', content: text });
   state.commandHistory = [text, ...state.commandHistory.filter((item) => item !== text)].slice(0, 120);
   state.historyCursor = -1;
   // Clear input after sending so old text doesn't linger
@@ -4859,10 +4785,8 @@ async function sendCommand() {
     const protocol = isRemote ? activeSession.type : 'serial';
     await requestJson(`/api/${protocol}/${encodeURIComponent(sessionId)}/${endpoint}`, { method: 'POST', body });
     appendTerminal(`[tx] ${text}`);
-    addChatMessage({ role: 'system', meta: 'tx', content: `Sent via ${endpoint}` });
   } catch (error) {
     appendTerminal(`[app] send failed: ${error.message}`);
-    addChatMessage({ role: 'system', meta: 'error', content: `Send failed: ${error.message}` });
   } finally {
     setBusy(false);
   }
@@ -4884,626 +4808,18 @@ function navigateCommandHistory(direction) {
   try { input.setSelectionRange(len, len); } catch (_) { /* ignore */ }
 }
 
-async function buildPrompt() {
-  const buildPromptBtn = document.getElementById('build-prompt');
-  appendTerminal('[app] Building AI prompt…');
-  setBusy(true, 'Generating AI response');
-  appendAiTrace('[ai] build-prompt requested');
-  if (buildPromptBtn) {
-    buildPromptBtn.disabled = true;
-    buildPromptBtn.textContent = 'Thinking…';
-  }
-  const context = getEffectiveTerminalContext();
-  console.log('[buildPrompt] context.text length:', context.text ? context.text.length : 0, 'apiBaseUrl:', apiBaseUrl);
-  try {
-    const payload = await requestJson('/api/analysis/build-prompt', {
-      method: 'POST',
-      body: {
-        sessionId: state.sessionId || 'adhoc',
-        logText: context.text,
-        metadata: {
-          port: resolveSerialNameForExport(),
-          baudrate: state.serialConfig.baudrate,
-          range: context.range || undefined,
-          ranges: context.ranges || undefined,
-        },
-      },
-    });
-    console.log('[buildPrompt] payload received, lineCount:', payload.lineCount);
-    updateSummary('Prompt', `${payload.lineCount} lines`, payload.promptPath || 'Generated in memory');
-    appendTerminal(`[app] AI prompt ready (${payload.lineCount} lines) -> ${payload.promptPath || 'rendered in assistant'}`);
-    await streamAssistantMarkdown(payload.prompt || 'No prompt output returned by backend.');
-    appendAiTrace(`[ai] prompt generated (${payload.lineCount} lines)`);
-  } catch (error) {
-    console.error('[buildPrompt] error:', error.message);
-    appendTerminal(`[app] build prompt failed: ${error.message}`);
-    addChatMessage({ role: 'system', meta: 'error', content: `AI build failed: ${error.message}` });
-    appendAiTrace(`[ai] build failed: ${error.message}`);
-  } finally {
-    setBusy(false);
-    if (buildPromptBtn) {
-      buildPromptBtn.disabled = false;
-      buildPromptBtn.textContent = 'Ask AI';
-    }
-  }
-}
-
 // ═══════════════════════════════════════════════════════════════════════════
-// AI Assistant — ask, stream, render, send commands
+// External agents — approval cards and the agent.* event stream
 // ═══════════════════════════════════════════════════════════════════════════
 
-function setLocalModelStatus(text, tone = '') {
-  if (!els.localModelStatus) return;
-  els.localModelStatus.textContent = text;
-  els.localModelStatus.classList.remove('ok', 'err');
-  if (tone === 'ok') els.localModelStatus.classList.add('ok');
-  if (tone === 'error') els.localModelStatus.classList.add('err');
-}
-
-function formatLocalModelSize(size) {
-  const bytes = Number(size) || 0;
-  if (bytes <= 0) return '';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  return `${(bytes / (1024 ** index)).toFixed(index > 1 ? 1 : 0)} ${units[index]}`;
-}
-
-async function refreshLocalModelStatus() {
-  if (els.localModelRefresh) els.localModelRefresh.disabled = true;
-  try {
-    const status = await requestJson('/api/ai/local/status');
-    if (els.settingLocalModelEndpoint && status.endpoint) {
-      els.settingLocalModelEndpoint.value = status.endpoint;
-    }
-    const select = els.settingLocalModelName;
-    if (select) {
-      const selectedName = String(state.profile?.settings?.localModelName || select.value || '');
-      const previousName = selectedName;
-      select.innerHTML = '';
-      const models = Array.isArray(status.models) ? status.models : [];
-      if (!models.length) {
-        const option = document.createElement('option');
-        option.value = status.connected ? '' : selectedName;
-        option.textContent = status.connected
-          ? 'No models downloaded yet'
-          : (selectedName || 'No local models detected');
-        select.appendChild(option);
-        if (status.connected && state.profile?.settings) {
-          state.profile.settings.localModelName = '';
-          if (selectedName) await saveProfile();
-        }
-      } else {
-        for (const model of models) {
-          const option = document.createElement('option');
-          option.value = model.name;
-          const size = formatLocalModelSize(model.size);
-          option.textContent = size ? `${model.name} · ${size}` : model.name;
-          select.appendChild(option);
-        }
-        select.value = models.some((model) => model.name === selectedName)
-          ? selectedName
-          : models[0].name;
-        if (state.profile?.settings) {
-          state.profile.settings.localModelName = select.value;
-        }
-        if (previousName !== select.value) await saveProfile();
-      }
-      if (els.localModelDelete) els.localModelDelete.disabled = !models.length;
-    }
-    if (status.connected) {
-      const count = Array.isArray(status.models) ? status.models.length : 0;
-      setLocalModelStatus(`Ollama connected${status.version ? ` · v${status.version}` : ''} · ${count} model${count === 1 ? '' : 's'}`, 'ok');
-    } else {
-      setLocalModelStatus(status.availabilityError || 'Ollama is not available.', 'error');
-    }
-    return status;
-  } catch (error) {
-    setLocalModelStatus(`Ollama status check failed: ${error.message}`, 'error');
-    return null;
-  } finally {
-    if (els.localModelRefresh) els.localModelRefresh.disabled = false;
-  }
-}
-
-async function pullLocalModel() {
-  const name = String(els.localModelPullName?.value || '').trim();
-  if (!name) {
-    setLocalModelStatus('Enter a model name to download, for example qwen2.5:7b.', 'error');
-    return;
-  }
-  await saveProfile();
-  if (els.localModelPull) els.localModelPull.disabled = true;
-  if (els.localModelProgress) {
-    els.localModelProgress.hidden = false;
-    els.localModelProgress.removeAttribute('value');
-  }
-  if (els.localModelProgressLabel) els.localModelProgressLabel.textContent = `Starting download: ${name}`;
-
-  let currentEvent = '';
-  let buffer = '';
-  let pullSucceeded = false;
-  try {
-    const response = await fetch(`${apiBaseUrl}/api/ai/local/pull`, {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ name }),
-    });
-    if (!response.ok) {
-      let detail = `Server returned ${response.status}`;
-      try {
-        const payload = await response.json();
-        detail = payload.error?.message || payload.message || detail;
-      } catch { /* retain HTTP status */ }
-      throw new Error(detail);
-    }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    const consumeLines = (lines) => {
-      for (const line of lines) {
-        if (line.startsWith('event: ')) {
-          currentEvent = line.slice(7).trim();
-        } else if (line.startsWith('data: ') && currentEvent) {
-          const payload = JSON.parse(line.slice(6));
-          if (currentEvent === 'progress') {
-            const total = Number(payload.total) || 0;
-            const completed = Number(payload.completed) || 0;
-            if (total > 0 && els.localModelProgress) {
-              els.localModelProgress.value = Math.min(100, Math.floor(completed * 100 / total));
-              els.localModelProgress.setAttribute('value', String(els.localModelProgress.value));
-            }
-            const percent = total > 0 ? ` · ${Math.floor(completed * 100 / total)}%` : '';
-            const size = total > 0 ? ` (${formatLocalModelSize(completed)} / ${formatLocalModelSize(total)})` : '';
-            if (els.localModelProgressLabel) {
-              els.localModelProgressLabel.textContent = `${payload.status || 'Downloading'}${percent}${size}`;
-            }
-          } else if (currentEvent === 'error') {
-            throw new Error(payload.message || 'Ollama model download failed.');
-          } else if (currentEvent === 'done') {
-            pullSucceeded = payload.ok === true;
-          }
-          currentEvent = '';
-        }
-      }
-    };
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      consumeLines(lines);
-    }
-    buffer += decoder.decode();
-    if (buffer) consumeLines(buffer.split('\n'));
-    if (!pullSucceeded) throw new Error('Model download did not complete.');
-
-    if (els.settingLocalModelName) {
-      if (!Array.from(els.settingLocalModelName.options || []).some((option) => option.value === name)) {
-        const option = document.createElement('option');
-        option.value = name;
-        option.textContent = name;
-        els.settingLocalModelName.appendChild(option);
-      }
-      els.settingLocalModelName.value = name;
-    }
-    if (state.profile?.settings) state.profile.settings.localModelName = name;
-    await saveProfile();
-    if (els.localModelProgress) els.localModelProgress.value = 100;
-    if (els.localModelProgressLabel) els.localModelProgressLabel.textContent = `${name} downloaded.`;
-    setLocalModelStatus(`${name} is ready to use.`, 'ok');
-  } catch (error) {
-    if (els.localModelProgressLabel) els.localModelProgressLabel.textContent = `Download failed: ${error.message}`;
-    setLocalModelStatus(`Model download failed: ${error.message}`, 'error');
-  } finally {
-    if (els.localModelPull) els.localModelPull.disabled = false;
-    await refreshLocalModelStatus();
-    await loadAiTools({ force: true, honorDefault: true });
-  }
-}
-
-async function deleteLocalModel() {
-  const name = String(els.settingLocalModelName?.value || '').trim();
-  if (!name || !confirm(`Delete local model “${name}” from Ollama? This cannot be undone.`)) return;
-  if (els.localModelDelete) els.localModelDelete.disabled = true;
-  try {
-    await requestJson('/api/ai/local/models', { method: 'DELETE', body: { name } });
-    if (state.profile?.settings?.localModelName === name) state.profile.settings.localModelName = '';
-    if (els.settingLocalModelName) els.settingLocalModelName.value = '';
-    await saveProfile();
-    setLocalModelStatus(`${name} deleted.`, 'ok');
-  } catch (error) {
-    setLocalModelStatus(`Could not delete ${name}: ${error.message}`, 'error');
-  } finally {
-    await refreshLocalModelStatus();
-    await loadAiTools({ force: true, honorDefault: true });
-  }
-}
-
-async function loadAiTools({ force = false, honorDefault = false } = {}) {
-  try {
-    const status = await requestJson(force ? '/api/ai/status?force=1' : '/api/ai/status');
-    const sel = els.aiToolSelect;
-    if (!sel) return;
-    state.aiTools = {
-      tools: Array.isArray(status.tools) ? status.tools : [],
-      available: Array.isArray(status.available) ? status.available : [],
-      default: status.default || 'claude',
-    };
-    const tools = state.aiTools.tools.length
-      ? state.aiTools.tools
-      : (state.aiTools.available.length
-        ? state.aiTools.available.map((name) => ({ name, ready: true }))
-        : [{ name: 'claude', ready: false, error: 'Claude Code not found or not logged in.' }]);
-    const previous = honorDefault
-      ? (state.aiTools.default || 'claude')
-      : (sel.value || state.aiTools.default || 'claude');
-    sel.innerHTML = '';
-    for (const tool of tools) {
-      const name = String(tool.name || '').trim() || 'claude';
-      const opt = document.createElement('option');
-      opt.value = name;
-      opt.textContent = `${aiToolLabel(name)}${tool.ready === false ? ' (unavailable)' : ''}`;
-      opt.dataset.ready = tool.ready === false ? '0' : '1';
-      if (tool.version) { opt.dataset.version = String(tool.version); }
-      if (tool.error) { opt.dataset.error = String(tool.error); }
-      if (name === previous || (!previous && name === state.aiTools.default)) opt.selected = true;
-      sel.appendChild(opt);
-    }
-    const names = tools.map((tool) => String(tool.name || ''));
-    if (!names.includes(sel.value)) {
-      sel.value = names.includes(previous) ? previous : (names.includes(state.aiTools.default) ? state.aiTools.default : names[0] || 'claude');
-    }
-    updateAiToolSelectState();
-    updateAgentDriveUi();
-  } catch {
-    state.aiTools = { tools: [{ name: 'claude', ready: false, error: 'AI status unavailable.' }], available: [], default: 'claude' };
-    updateAiToolSelectState();
-    updateAgentDriveUi();
-  }
-}
-
-function textLooksLikeAiLoginRequired(text) {
-  return /not logged in|please run\s+\/login|Claude Code 未登录|还没有完成登录|login required/i.test(String(text || ''));
-}
-
-function aiToolLabel(name) {
-  if (name === 'claude') return 'Claude';
-  if (name === 'codex') return 'Codex';
-  if (name === 'copilot') return 'Copilot';
-  if (name === 'ollama') return 'Ollama · Local';
-  return name;
-}
-
-function selectedAiToolRecord() {
-  const name = els.aiToolSelect?.value || state.aiTools?.default || 'claude';
-  const tools = Array.isArray(state.aiTools?.tools) ? state.aiTools.tools : [];
-  return tools.find((tool) => tool && tool.name === name) || { name, ready: false, error: 'AI tool status unknown.' };
-}
-
-function updateAiToolSelectState() {
-  const sel = els.aiToolSelect;
-  if (!sel) return;
-  const tool = selectedAiToolRecord();
-  const ready = tool.ready === true;
-  sel.classList.remove('ai-tool-ready', 'ai-tool-unavailable', 'ai-tool-unknown');
-  sel.classList.add(ready ? 'ai-tool-ready' : (tool.ready === false ? 'ai-tool-unavailable' : 'ai-tool-unknown'));
-  const version = tool.version ? ` · ${tool.version}` : '';
-  const reason = tool.error ? ` · ${tool.error}` : '';
-  sel.title = ready
-    ? `${aiToolLabel(tool.name)} 可用${version}`
-    : `${aiToolLabel(tool.name)} 不可用${reason || ' · 请检查安装/登录状态'}`;
-}
-
-async function askAi() {
-  const question = (els.aiQuestionInput?.value || '').trim();
-  if (!question) return;
-  const tool = els.aiToolSelect?.value || 'claude';
-
-  if (!state.sessionId && tool !== 'ollama') {
-    addChatMessage({ role: 'system', meta: 'warning', content: 'Connect a serial session before asking AI questions.' });
-    return;
-  }
-
-  // With the switch on, the same box hands the question to an agent that can
-  // actually drive the port -- the difference between "tell me what to type"
-  // and "go find out". Everything else about the panel stays the same.
-  if (state.aiAuthorized) {
-    if (els.aiToolSelect?.value === 'ollama') {
-      addChatMessage({ role: 'system', meta: 'local model', content: 'Ollama is currently available for local analysis only. Switch off AI 操作 or select a CLI agent to control the serial session.' });
-      return;
-    }
-    if (els.aiQuestionInput) els.aiQuestionInput.value = '';
-    await runAgentTask(question);
-    return;
-  }
-
-  // Clear input
-  if (els.aiQuestionInput) els.aiQuestionInput.value = '';
-
-  // Show user question
-  addChatMessage({ role: 'user', meta: 'question', content: question });
-
-  // Create streaming answer bubble
-  const streamEntry = addChatMessage({ role: 'assistant', meta: 'thinking', content: '…', markdown: false });
-  const streamBubble = streamEntry?.bubble;
-  const streamContent = streamEntry?.contentEl;
-  if (streamBubble) streamBubble.classList.add('streaming');
-
-  setBusy(true, 'Asking AI…');
-
-  try {
-    const response = await fetch(`${apiBaseUrl}/api/ai/ask`, {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        question,
-        sessionId: state.sessionId,
-        tool,
-        includeHwinfo: els.ctxHw?.checked ?? true,
-        includeLog: els.ctxLog?.checked ?? true,
-        logLines: 200,
-        workspacePaths: (state.profile && state.profile.workspacePaths) || [],
-        previousHistory: state.aiHistory ? state.aiHistory.slice(-10) : [],
-      }),
-    });
-
-    if (!response.ok) {
-      throw new Error(`Server returned ${response.status}`);
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let currentEvent = '';
-    let answerText = '';
-    let result = null;
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-
-      for (const line of lines) {
-        if (line.startsWith('event: ')) {
-          currentEvent = line.slice(7).trim();
-        } else if (line.startsWith('data: ') && currentEvent) {
-          let data;
-          try { data = JSON.parse(line.slice(6)); } catch { continue; }
-
-          if (currentEvent === 'status') {
-            // Update the bubble's meta label to show current phase
-            if (streamBubble) {
-              const metaEl = streamBubble.querySelector('.bubble-meta');
-              if (metaEl) metaEl.textContent = data.message || data.phase;
-            }
-          } else if (currentEvent === 'answer_chunk' && streamContent) {
-            answerText += (data.text || '');
-            streamContent.innerHTML = renderRichMarkdown(answerText);
-            scrollChatToEnd();
-          } else if (currentEvent === 'result') {
-            result = data;
-          } else if (currentEvent === 'error') {
-            addChatMessage({ role: 'system', meta: 'ai error', content: data.message || 'Unknown error' });
-          }
-          currentEvent = '';
-        }
-      }
-    }
-
-    // Replace streaming bubble with final result
-    if (streamBubble && result) {
-      streamBubble.classList.remove('streaming');
-      const metaEl = streamBubble.querySelector('.bubble-meta');
-      if (metaEl) metaEl.textContent = 'ai response';
-
-      // Build final HTML
-      streamBubble.querySelector('.bubble-content').innerHTML = renderAiResult(result);
-      scrollChatToEnd();
-      bindCommandCardButtons(streamBubble);
-      if (textLooksLikeAiLoginRequired(`${result.answer || ''}\n${result.notes || ''}`)) {
-        void loadAiTools({ force: true });
-      }
-
-      // Save to conversation history
-      if (!state.aiHistory) state.aiHistory = [];
-      state.aiHistory.push({ question, answer: result.answer, commands: result.commands, ts: Date.now() });
-      if (state.aiHistory.length > 20) state.aiHistory.shift();
-    }
-  } catch (error) {
-    if (streamBubble) {
-      streamBubble.classList.remove('streaming');
-      streamBubble.classList.add('chat-bubble-error');
-      if (streamContent) streamContent.innerHTML = `<p style="color:#ef4444;">AI request failed: ${escapeHtml(error.message)}</p>`;
-    }
-    appendAiTrace(`[ai] ask failed: ${error.message}`);
-  } finally {
-    setBusy(false);
-  }
-}
-
-// ── AI drive mode ────────────────────────────────────────────────────────
-//
-// With the switch on, a question goes to a local agent that drives this
-// session's own port instead of answering about it. Every write it makes is
-// announced back over the same WebSocket the human's commands travel on, so the
-// terminal stays the single record of what was done to the device -- the agent
-// is not a second channel that only shows up in the chat.
-//
-// Two separate things are easy to conflate here, so they are kept apart:
-//   · `state.aiAuthorized` -- the switch. It changes where the *next* question
-//     goes and nothing else. With it on and no task running, the port is still
-//     entirely the human's.
-//   · `state.agent` -- a task that is holding the port right now. Only this
-//     locks the composer.
-
-/** How a run ended, in the words the server sends. */
-const AGENT_END_REASONS = {
-  completed: '完成',
-  budget: '达到预算上限',
-  stopped_by_user: '手动停止',
-  failed: '失败',
-  spawn_failed: '启动失败',
-};
-
 /**
- * Whether a task is holding the port the composer writes to.
+ * A card whose content is markup this file built.
  *
- * The hold belongs to one session and the composer writes to whichever session
- * is active, so a task on another session leaves the composer alone. Saying
- * otherwise would lock the human out of a port nobody took.
+ * A card needs real elements (buttons, a command list), so every value that
+ * came from the agent or the device is escaped at the point it is interpolated.
  */
-function agentTaskRunning() {
-  return Boolean(state.agent && state.agent.agentId && state.agent.sessionId === state.sessionId);
-}
-
-/** Reflects the switch and any running task in the controls that depend on them. */
-function updateAgentDriveUi() {
-  const locked = agentTaskRunning();
-  const localChatOnly = els.aiToolSelect?.value === 'ollama';
-  if (localChatOnly && state.aiAuthorized && !locked) {
-    state.aiAuthorized = false;
-    if (els.aiDriveToggle) els.aiDriveToggle.checked = false;
-  }
-
-  if (els.aiSendBtn) {
-    els.aiSendBtn.textContent = state.aiAuthorized ? '执行' : 'Ask';
-    els.aiSendBtn.title = state.aiAuthorized
-      ? '让 AI 接管串口完成这个任务'
-      : '只回答，不碰串口';
-  }
-
-  if (els.terminalInput) {
-    if (state.aiDrivePlaceholder === null && els.terminalInput.placeholder) {
-      state.aiDrivePlaceholder = els.terminalInput.placeholder;
-    }
-    // Only the write side is disabled. Scrolling, searching and copying stay
-    // live: when the AI wedges the module, watching it happen is the whole
-    // point, and a frozen log would take that away exactly when it matters.
-    els.terminalInput.disabled = locked;
-    els.terminalInput.placeholder = locked
-      ? 'AI 操作中：串口输入已锁定，停止后可继续'
-      : (state.aiDrivePlaceholder || 'Type command… Enter to send, ↑/↓ history');
-  }
-  if (els.sendCommandBtn) {
-    els.sendCommandBtn.disabled = locked;
-  }
-  if (els.aiAgentBanner) {
-    els.aiAgentBanner.classList.toggle('hidden', !locked);
-  }
-  // The switch is not a kill switch: flipping it off mid-run would leave a live
-  // agent holding a grant the UI no longer shows. Stopping is the banner's job.
-  if (els.aiDriveToggle) {
-    els.aiDriveToggle.disabled = locked || localChatOnly;
-    els.aiDriveToggle.title = localChatOnly
-      ? 'Ollama currently supports local analysis only.'
-      : 'Allow a CLI agent to operate the current serial session.';
-  }
-  if (els.aiToolSelect) {
-    els.aiToolSelect.disabled = locked;
-  }
-}
-
-/**
- * Drops the drive grant itself.
- *
- * Called wherever the session it was granted for goes away. The switch is a
- * grant to one port for as long as that port is open here, so carrying it into
- * the next session would be a standing permission the user never gave.
- */
-function resetAgentDriveAuthorization() {
-  state.aiAuthorized = false;
-  if (els.aiDriveToggle) {
-    els.aiDriveToggle.checked = false;
-  }
-  updateAgentDriveUi();
-}
-
-/** Drops the local hold on the port. Safe to call more than once. */
-function releaseAgentTask() {
-  state.agent = null;
-  state.agentLastMessage = '';
-  if (els.aiAgentStop) {
-    els.aiAgentStop.disabled = false;
-  }
-  updateAgentDriveUi();
-}
-
-async function runAgentTask(question) {
-  if (!state.sessionId) {
-    addChatMessage({ role: 'system', meta: 'warning', content: '先连接一个串口会话，再让 AI 操作。' });
-    return;
-  }
-  if (agentTaskRunning()) {
-    addChatMessage({ role: 'system', meta: 'warning', content: '已有一个 AI 任务在这个会话上运行，先停止它。' });
-    return;
-  }
-
-  addChatMessage({ role: 'user', meta: 'question', content: question });
-
-  let payload;
-  try {
-    payload = await requestJson('/api/agent/run', {
-      method: 'POST',
-      body: { sessionId: state.sessionId, question },
-    });
-  } catch (error) {
-    // The server's own words: SESSION_BUSY names the task that holds the port,
-    // and a missing `claude` binary says so. Both are things the human acts on.
-    addChatMessage({ role: 'system', meta: 'ai error', content: `AI 任务没能启动：${error.message}` });
-    appendAiTrace(`[ai] agent run failed: ${error.message}`);
-    return;
-  }
-
-  // `agent.started` may already have arrived -- the broadcast goes out inside
-  // the request, before this response. Setting it here too is what makes the
-  // ordering irrelevant.
-  state.agent = {
-    agentId: payload.agentId,
-    sessionId: payload.sessionId || state.sessionId,
-    question,
-    commands: [],
-    startedAt: Date.now(),
-  };
-  updateAgentDriveUi();
-  setBusy(true, 'AI 操作中');
-  addChatMessage({
-    role: 'system',
-    meta: 'ai run',
-    content: `AI 已接管串口，最多 ${payload.wallMs ? Math.round(payload.wallMs / 1000) : '?'} 秒 / ${payload.maxToolCalls || '?'} 次工具调用。期间输入框锁定，随时可以停止收回。`,
-  });
-}
-
-async function stopAgentTask() {
-  const agent = state.agent;
-  if (!agent) {
-    return;
-  }
-  if (els.aiAgentStop) {
-    els.aiAgentStop.disabled = true;
-  }
-  try {
-    await requestJson(`/api/agent/${encodeURIComponent(agent.agentId)}/stop`, { method: 'POST' });
-  } catch (error) {
-    // Releasing the composer is not contingent on the request landing. A stop
-    // button that only works when the server agrees is not a stop button.
-    appendTerminal(`[app] 停止 AI 任务时出错：${error.message}`);
-  }
-  releaseAgentTask();
-}
-
-/**
- * A chat bubble whose content is markup this file built.
- *
- * `addChatMessage` cannot serve these: it escapes content in both markdown and
- * plain mode, and a card needs real elements (buttons, a command list). So the
- * elements are built here instead -- which means every value that came from the
- * model or the device is escaped at the point it is interpolated.
- */
-function addAgentCard(meta, extraClass = '') {
-  if (!els.chatThread) {
+function addAgentCard(meta, extraClass, host) {
+  if (!host) {
     return null;
   }
   const bubble = document.createElement('article');
@@ -5514,368 +4830,51 @@ function addAgentCard(meta, extraClass = '') {
   const contentEl = document.createElement('div');
   contentEl.className = 'bubble-content';
   bubble.append(metaEl, contentEl);
-  els.chatThread.appendChild(bubble);
-  scrollChatToEnd();
+  host.appendChild(bubble);
   return { bubble, contentEl };
 }
 
-/** One line summarising a tool call's arguments, for the chat. */
-function describeToolInput(input) {
-  if (!input || typeof input !== 'object') {
-    return '';
-  }
-  const parts = [];
-  if (input.text) { parts.push(String(input.text)); }
-  if (input.hex) { parts.push(`hex ${String(input.hex)}`); }
-  if (input.capture) { parts.push(`capture ${String(input.capture)}`); }
-  if (input.pattern) { parts.push(`/${String(input.pattern)}/`); }
-  if (input.duration_s) { parts.push(`${String(input.duration_s)}s`); }
-  if (input.port) { parts.push(String(input.port)); }
-  const text = parts.join(' · ');
-  return text.length > 200 ? `${text.slice(0, 197)}…` : text;
-}
-
-/** A tool name without the `mcp__server__` prefix the CLI adds. */
-function shortToolName(tool) {
-  return String(tool || '').replace(/^mcp__[^_]+__/, '');
-}
-
-// ── live agent text ─────────────────────────────────────────────────────
-//
-// The CLI streams an answer token by token. Painting each delta is what makes
-// the agent look alive while it works; re-parsing the whole partial answer as
-// markdown on every token is what makes it feel janky, and a half-received
-// code fence renders as scaffolding before turning into a block. So deltas are
-// painted as plain escaped text at most once a frame, and the markdown pass
-// runs exactly once, when the block is complete.
-
-/** Whether the chat is at (or near) its bottom, so following new text is wanted. */
-function chatPinnedToBottom() {
-  const thread = els.chatThread;
-  if (!thread) {
-    return true;
-  }
-  const top = Number(thread.scrollTop);
-  const height = Number(thread.scrollHeight);
-  const view = Number(thread.clientHeight);
-  if (!Number.isFinite(top) || !Number.isFinite(height) || !Number.isFinite(view)) {
-    // A node that does not report geometry (the boot harness) has no reading
-    // position to disturb, so following the text is the safe default.
-    return true;
-  }
-  return height - top - view <= 48;
-}
-
-/** The bubble a task's current text block is being typed into, if it is live. */
-function liveAgentStream(agentId) {
-  const stream = state.agentStreams.get(String(agentId || ''));
-  return stream && !stream.finalised ? stream : null;
-}
-
-/** Opens the bubble the task's next text block will be typed into. */
-function openAgentStream(agentId) {
-  if (!els.chatThread) {
-    return null;
-  }
-  // A new block starts a new paragraph. Anything still live belongs to the
-  // previous block and is settled first, so two blocks never share a bubble
-  // whose text keeps growing from the wrong place.
-  const previous = state.agentStreams.get(String(agentId || ''));
-  if (previous && !previous.finalised) {
-    finaliseAgentStream(previous.agentId);
-  }
-  const pinned = chatPinnedToBottom();
-  const bubble = document.createElement('article');
-  bubble.className = 'chat-bubble assistant streaming agent-streaming';
-  const metaEl = document.createElement('div');
-  metaEl.className = 'bubble-meta';
-  metaEl.textContent = 'ai';
-  const contentEl = document.createElement('div');
-  contentEl.className = 'bubble-content';
-  bubble.append(metaEl, contentEl);
-  els.chatThread.appendChild(bubble);
-  if (pinned) {
-    scrollChatToEnd();
-  }
-  const stream = {
-    agentId: String(agentId || ''),
-    bubble,
-    contentEl,
-    text: '',
-    finalised: false,
-    scheduled: false,
-  };
-  state.agentStreams.set(stream.agentId, stream);
-  return stream;
-}
-
-/**
- * Paints the buffered text as plain text.
- *
- * Exported by name rather than left to a private timer callback because the
- * renderer test harness never fires frames or timers: a test that asserts what
- * the human sees mid-stream has to be able to drive the paint itself.
- */
-function flushAgentDelta(agentId) {
-  const stream = state.agentStreams.get(String(agentId || ''));
-  if (!stream || stream.finalised) {
-    return;
-  }
-  stream.scheduled = false;
-  if (!stream.contentEl) {
-    return;
-  }
-  const pinned = chatPinnedToBottom();
-  stream.contentEl.textContent = stream.text;
-  if (pinned) {
-    scrollChatToEnd();
-  }
-}
-
-function scheduleAgentDeltaFlush(agentId) {
-  const stream = liveAgentStream(agentId);
-  if (!stream || stream.scheduled) {
-    return;
-  }
-  stream.scheduled = true;
-  const run = () => flushAgentDelta(stream.agentId);
-  if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(run);
-  } else {
-    setTimeout(run, 60);
-  }
-}
-
-function appendAgentDelta(agentId, text) {
-  const chunk = String(text || '');
-  if (!chunk) {
-    return;
-  }
-  const stream = liveAgentStream(agentId) || openAgentStream(agentId);
-  if (!stream) {
-    return;
-  }
-  stream.text += chunk;
-  scheduleAgentDeltaFlush(stream.agentId);
-}
-
-/**
- * Closes the live bubble and paints `finalText` as markdown.
- *
- * `finalText` comes from the CLI's own `assistant` event when there is one --
- * at that point the deltas are known to concatenate to exactly that text, but
- * the whole-message copy is the authoritative one. Without it (the block
- * produced only whitespace, or the run was stopped mid-sentence) the buffered
- * deltas are all there is.
- *
- * A block that produced nothing visible takes its bubble with it: an empty
- * bubble is a message that never happened, left blinking in the transcript.
- */
-function finaliseAgentStream(agentId, finalText) {
-  const key = String(agentId || '');
-  const stream = state.agentStreams.get(key);
-  if (!stream) {
-    return null;
-  }
-  const hasFinal = typeof finalText === 'string' && finalText.trim().length > 0;
-  if (stream.finalised) {
-    // Already settled by the block boundary. The CLI's whole-message copy is
-    // still the authoritative text, so a later `assistant` event replaces the
-    // typed text rather than being dropped as a duplicate.
-    if (hasFinal && finalText !== stream.text) {
-      stream.text = finalText;
-      stream.contentEl.innerHTML = renderRichMarkdown(finalText);
-    }
-    return { bubble: stream.bubble, contentEl: stream.contentEl, text: stream.text };
-  }
-  stream.finalised = true;
-  stream.scheduled = false;
-  const text = hasFinal ? finalText : stream.text;
-  stream.text = text;
-  if (!text.trim()) {
-    stream.bubble.remove();
-    state.agentStreams.delete(key);
-    return null;
-  }
-  const pinned = chatPinnedToBottom();
-  stream.bubble.classList.remove('streaming');
-  stream.bubble.classList.remove('agent-streaming');
-  stream.contentEl.innerHTML = renderRichMarkdown(text);
-  if (pinned) {
-    scrollChatToEnd();
-  }
-  return { bubble: stream.bubble, contentEl: stream.contentEl, text };
-}
-
-// ── tool results ────────────────────────────────────────────────────────
-//
-// The device's bytes are already in the terminal, so what the chat adds for a
-// capture or a log read is the shape of what the agent got: which window it
-// covers, whether it is trustworthy, and the first few lines. Dumping the raw
-// JSON would be a wall of braces that says less than the summary does.
-
-const AGENT_RESULT_PREVIEW_TOOLS = new Set([
-  'serial_capture', 'serial_read', 'log_digest', 'log_slice', 'log_grep', 'observe_run', 'session_info',
-]);
-
-const AGENT_RESULT_MAX_LINES = 10;
-const AGENT_RESULT_MAX_CHARS = 600;
-
-/** Keeps a preview readable; the full result is in the AI trace. */
-function clampPreviewText(text) {
-  const lines = String(text || '').split('\n');
-  let body = lines.slice(0, AGENT_RESULT_MAX_LINES).join('\n');
-  if (body.length > AGENT_RESULT_MAX_CHARS) {
-    body = `${body.slice(0, AGENT_RESULT_MAX_CHARS)}…`;
-  }
-  if (lines.length > AGENT_RESULT_MAX_LINES) {
-    body += `\n… 共 ${lines.length} 行，完整内容见 AI 日志`;
-  }
-  return body;
-}
-
-/** The provenance facts a human needs to judge a capture. */
-function describeCaptureProvenance(provenance) {
-  if (!provenance || typeof provenance !== 'object') {
-    return [];
-  }
-  const facts = [];
-  const source = provenance.source && typeof provenance.source === 'object' ? provenance.source : {};
-  if (source.kind === 'live') {
-    facts.push(`来源 ${source.port || '串口'}`);
-  } else if (source.kind) {
-    facts.push('来源 文件导入');
-  }
-  if (provenance.stopped_by) {
-    facts.push(`停止：${provenance.stopped_by}`);
-  }
-  if (Number.isFinite(Number(provenance.raw_bytes))) {
-    facts.push(`${Number(provenance.raw_bytes)} B`);
-  }
-  if (Number.isFinite(Number(provenance.lines_total))) {
-    facts.push(`${Number(provenance.lines_total)} 行`);
-  }
-  if (provenance.truncated === true) {
-    facts.push('窗口未跑完');
-  }
-  return facts;
-}
-
-/** Renders one tool result as a compact card, or nothing for tools not copied. */
-function renderAgentToolResult(tool, content) {
-  let data = null;
-  try {
-    data = JSON.parse(String(content || ''));
-  } catch {
-    data = null;
-  }
-  const facts = [];
-  const warnings = [];
-  let body = '';
-  if (data && typeof data === 'object' && !Array.isArray(data)) {
-    if (data.capture_id) { facts.push(`capture ${data.capture_id}`); }
-    if (data.state) { facts.push(`会话 ${data.state}`); }
-    if (data.port) { facts.push(String(data.port)); }
-    if (Number.isFinite(Number(data.baudrate)) && data.baudrate) { facts.push(`${data.baudrate} baud`); }
-    if (Number.isFinite(Number(data.log_bytes))) { facts.push(`日志 ${data.log_bytes} B`); }
-    if (Number.isFinite(Number(data.tail_lines)) && data.tail_lines) { facts.push(`尾部 ${data.tail_lines} 行`); }
-    if (Number.isFinite(Number(data.response_bytes))) { facts.push(`${data.response_bytes} B`); }
-    if (Number.isFinite(Number(data.elapsed_ms)) && data.elapsed_ms) { facts.push(`${data.elapsed_ms} ms`); }
-    if (data.stopped_by) { facts.push(`停止：${data.stopped_by}`); }
-    if (data.truncated === true) { facts.push('已截断'); }
-    if (data.module_hint) { facts.push(String(data.module_hint)); }
-    const stats = data.stats && typeof data.stats === 'object' ? data.stats : null;
-    if (stats) {
-      if (Number.isFinite(Number(stats.hits_total))) {
-        facts.push(`命中 ${stats.hits_total}${stats.truncated ? '+' : ''}`);
-      }
-      if (Number.isFinite(Number(stats.lines_total)) && stats.lines_total) {
-        facts.push(`${stats.lines_total} 行`);
-      }
-      if (Number.isFinite(Number(stats.body_lines)) && stats.body_lines) {
-        facts.push(`正文 ${stats.body_lines} 行`);
-      }
-    }
-    if (Array.isArray(data.events) && data.events.length) {
-      facts.push(`${data.events.length} 个事件`);
-    }
-    facts.push(...describeCaptureProvenance(data.provenance));
-    const provenanceWarnings = data.provenance && Array.isArray(data.provenance.trust_warnings)
-      ? data.provenance.trust_warnings
-      : [];
-    warnings.push(...provenanceWarnings.map((warning) => String(warning)));
-    if (typeof data.body === 'string') {
-      body = data.body;
-    } else if (typeof data.tail === 'string') {
-      body = data.tail;
-    } else if (Array.isArray(data.hits)) {
-      body = data.hits.map((hit) => `${hit && hit.line !== undefined ? hit.line : '?'}: ${hit && hit.text ? hit.text : ''}`).join('\n');
-    } else if (Array.isArray(data.events)) {
-      body = data.events
-        .map((event) => `[${event && event.severity ? event.severity : '?'}] ${event && event.name ? event.name : ''}: ${event && event.text ? event.text : ''}`)
-        .join('\n');
-    } else if (typeof data.response === 'string') {
-      body = data.response;
-    }
-  } else if (typeof content === 'string') {
-    body = content;
-  }
-
-  const preview = clampPreviewText(body);
-  if (!facts.length && !preview && !warnings.length) {
-    return;
-  }
-  const card = addAgentCard(`ai 读取 · ${tool}`, 'agent-result');
-  if (!card) {
-    return;
-  }
-  card.contentEl.innerHTML = [
-    facts.length ? `<p class="agent-result-facts">${escapeHtml(facts.join(' · '))}</p>` : '',
-    ...warnings.slice(0, 4).map((warning) => `<p class="agent-result-warn">⚠ ${escapeHtml(warning)}</p>`),
-    preview ? `<pre class="agent-result-body">${escapeHtml(preview)}</pre>` : '',
-  ].join('');
-  scrollChatToEnd();
-}
-
 /** How a refused or abandoned approval reads on the card that carried it. */
-const AGENT_CONFIRM_REASONS = {
-  allowed: '命令已发出。',
-  user_denied: '你拒绝了这条命令，它没有发到设备。',
-  timeout: '等待确认超时，这条命令没有发到设备。',
-  stopped_by_user: '任务已停止，这条命令没有发到设备。',
-  agent_stopped: '任务已结束，这条命令没有发到设备。',
-  agent_ended: '任务已结束，这条命令没有发到设备。',
-  budget: '任务已到预算上限，这条命令没有发到设备。',
-  wall_clock: '任务已到时间预算，这条命令没有发到设备。',
-  tool_calls: '任务已到工具调用预算，这条命令没有发到设备。',
-  attachment_detached: '外部接入已断开，这条命令没有发到设备。',
-  attachment_expired: '外部接入已过期，这条命令没有发到设备。',
-  server_stopped: 'probeX 服务已关闭，这条命令没有发到设备。',
-  spawn_failed: 'AI 任务没能启动，这条命令没有发到设备。',
+const EXTERNAL_CONFIRM_REASONS = {
+  allowed: 'The command was sent.',
+  user_denied: 'You denied this command; it was not sent to the device.',
+  timeout: 'Confirmation timed out; the command was not sent to the device.',
+  attachment_detached: 'Access was revoked; the command was not sent to the device.',
+  attachment_expired: 'Access expired; the command was not sent to the device.',
+  mode_changed: 'Access is now read-only; the command was not sent to the device.',
+  server_stopped: 'probeX is closing; the command was not sent to the device.',
 };
 
-function renderAgentConfirmCard(payload) {
-  const card = addAgentCard('ai 需要你确认', 'agent-confirm');
+function confirmReasonText(reason) {
+  return EXTERNAL_CONFIRM_REASONS[reason] || 'The command was not sent to the device.';
+}
+
+function renderAgentConfirmCard(payload, options = {}) {
+  const who = options.who || 'External agent';
+  const card = addAgentCard(`${who} needs your confirmation`, 'agent-confirm', options.host);
   if (!card) {
     return;
   }
   const hint = payload.hint ? escapeHtml(String(payload.hint)) : '';
   // From the server's own number, never a copy of it: a duplicated timeout is a
   // promise that goes wrong silently the day the server changes its mind.
-  const window_ = Number(payload.expiresInMs) > 0
-    ? `${Math.round(Number(payload.expiresInMs) / 60000)} 分钟内`
-    : '超时前';
+  const minutes = Number(payload.expiresInMs) > 0
+    ? Math.round(Number(payload.expiresInMs) / 60000)
+    : null;
+  const risk = escapeHtml(String(payload.risk || 'dangerous'));
+  // With several ports authorised the target is the first thing to check.
+  const target = payload.sessionId ? agentPortLabel(payload.sessionId) : '';
+  const onPort = target ? ` to <strong class="agent-confirm-port">${escapeHtml(target)}</strong>` : '';
   card.contentEl.innerHTML = [
-    `<p class="agent-confirm-line">AI 想发送一条被判定为「${escapeHtml(String(payload.risk || 'dangerous'))}」的命令：</p>`,
+    `<p class="agent-confirm-line">External agent “${escapeHtml(String(options.who || ''))}” wants to send${onPort} a command classified as “${risk}”:</p>`,
     `<pre class="agent-confirm-cmd">${escapeHtml(String(payload.command || ''))}</pre>`,
     hint ? `<p class="agent-confirm-hint">${hint}</p>` : '',
     '<div class="agent-confirm-actions">',
-    '<button type="button" class="agent-confirm-allow">允许发送</button>',
-    '<button type="button" class="agent-confirm-deny">拒绝</button>',
+    '<button type="button" class="agent-confirm-allow">Allow</button>',
+    '<button type="button" class="agent-confirm-deny">Deny</button>',
     '</div>',
-    `<p class="agent-confirm-note">${window_}没有回答就当作拒绝，命令不会发到设备。</p>`,
+    `<p class="agent-confirm-note">No answer ${minutes == null ? 'before the timeout' : `within ${minutes} min`} counts as deny; the command will not be sent.</p>`,
   ].join('');
-  scrollChatToEnd();
 
   const actions = card.contentEl.querySelector('.agent-confirm-actions');
   const note = card.contentEl.querySelector('.agent-confirm-note');
@@ -5883,19 +4882,16 @@ function renderAgentConfirmCard(payload) {
   /**
    * Why the server would not take an answer, in the human's terms.
    *
-   * The three refusals are not the same event and must not read as one: a
-   * prompt that timed out while the human was reading is their miss, a card
-   * answered after the task ended is nobody's, and a request id from another
-   * task is a bug. The blanket "timed out or already answered" told the human
-   * to check a clock when the run had actually ended.
+   * A prompt that closed while the human was reading and a request id from
+   * another agent are not the same event and must not read as one.
    */
   const refusalText = (reason) => {
     switch (reason) {
       case 'agent_mismatch':
-        return '这张确认不属于当前任务，没有生效。命令不会发到设备。';
+        return 'This confirmation does not belong to that agent; nothing was sent.';
       case 'unknown_or_expired_request':
       default:
-        return '这个确认已经结束（任务停止、超时或已被回答），这条命令没有发到设备。';
+        return 'This confirmation is already closed (revoked, timed out or answered); the command was not sent.';
     }
   };
 
@@ -5907,6 +4903,9 @@ function renderAgentConfirmCard(payload) {
     actions.remove();
     note.textContent = verdict;
     state.agentConfirms.delete(payload.requestId);
+    // The verdict stays readable for a moment, then the card clears itself.
+    setTimeout(() => card.bubble.remove(), 8000);
+    options.onClose?.();
   };
 
   const allowBtn = actions.querySelector('.agent-confirm-allow');
@@ -5928,18 +4927,17 @@ function renderAgentConfirmCard(payload) {
         // click asked for.
         verdict = refusalText(response.reason);
       } else if (response.allowed === true) {
-        verdict = '已允许，命令已发出。';
+        verdict = 'Allowed; the command was sent.';
       } else {
-        // An answer that let the write through is not the only "allowed"
-        // outcome: the task can end in the same tick, and then the truthful
+        // Access can end in the same tick as the answer, and then the truthful
         // sentence names what stopped it rather than blaming the human.
-        const because = AGENT_CONFIRM_REASONS[response.reason] || '命令没有发到设备。';
+        const because = confirmReasonText(response.reason);
         verdict = allow
-          ? `已确认，但${because}`
-          : (response.reason === 'user_denied' ? '已拒绝，命令没有发到设备。' : because);
+          ? `Confirmed, but: ${because}`
+          : (response.reason === 'user_denied' ? 'Denied; the command was not sent.' : because);
       }
     } catch (error) {
-      verdict = `确认没有送达：${error.message}。按拒绝处理。`;
+      verdict = `The answer did not reach probeX: ${error.message}. Treated as deny.`;
     }
     closeCard(verdict);
   };
@@ -5949,437 +4947,31 @@ function renderAgentConfirmCard(payload) {
   // Registered so a card whose prompt dies on the server side can be retired
   // without the human clicking a button that would then do nothing.
   state.agentConfirms.set(payload.requestId, { closeCard, agentId: payload.agentId });
-  focusAiInput();
-}
-
-/** The card that says the port is yours again. */
-function renderAgentHandoverCard(payload) {
-  const reason = AGENT_END_REASONS[payload.reason] || payload.reason || '未知';
-  const sent = (payload.toolCalls || [])
-    .filter((call) => typeof call.tool === 'string' && call.tool.endsWith('serial_send'))
-    .map((call) => (call.input && (call.input.text || call.input.hex)) || '')
-    .filter(Boolean);
-  const commands = sent.length ? sent : ((state.agent && state.agent.commands) || []);
-
-  const card = addAgentCard(`AI 已交还 · ${commands.length} 条命令 · ${reason}`);
-  if (!card) {
-    return;
-  }
-  const parts = [];
-  if (payload.message) {
-    parts.push(`<p>${escapeHtml(String(payload.message))}</p>`);
-  }
-  parts.push('<ul class="agent-handover-list">');
-  if (commands.length) {
-    for (const command of commands) {
-      parts.push(`<li><code>${escapeHtml(String(command))}</code></li>`);
-    }
-  } else {
-    parts.push('<li class="agent-handover-empty">这一轮没有向设备发送任何命令</li>');
-  }
-  parts.push('</ul>');
-  const elapsed = payload.elapsedMs ? `${Math.round(payload.elapsedMs / 1000)} 秒` : '';
-  const turns = payload.turns ? `${payload.turns} 轮` : '';
-  const cost = typeof payload.costUsd === 'number' ? `$${payload.costUsd.toFixed(4)}` : '';
-  const footer = [elapsed, turns, cost].filter(Boolean).join(' · ');
-  if (footer) {
-    parts.push(`<p class="agent-handover-foot">${escapeHtml(footer)}</p>`);
-  }
-  card.contentEl.innerHTML = parts.join('');
-  scrollChatToEnd();
 }
 
 function handleAgentEvent(payload) {
-  switch (payload.type) {
-    case 'agent.started': {
-      // Also arrives when this renderer did not start the task -- a reload
-      // mid-run. Adopting it here is what keeps the composer locked after the
-      // page comes back, instead of offering a port the agent still holds.
-      if (!agentTaskRunning()) {
-        state.agent = {
-          agentId: payload.agentId,
-          sessionId: payload.sessionId || state.sessionId,
-          question: String(payload.question || ''),
-          commands: [],
-          startedAt: Date.now(),
-        };
-        updateAgentDriveUi();
-        setBusy(true, 'AI 操作中');
-      }
-      return;
-    }
-
-    case 'agent.ready': {
-      // The CLI skips a broken MCP entry without failing the run. Measured
-      // shape: a server that never came up is reported as
-      // `mcp_servers: [{status: 'failed'}]` with `mcp_server_errors: null`, so
-      // the error list alone never catches the case that matters -- the agent
-      // runs, answers politely, and refuses to touch the port.
-      const broken = (Array.isArray(payload.mcpServers) ? payload.mcpServers : [])
-        .filter((server) => server && (server.status === 'failed' || server.status === 'needs-auth'));
-      // One line per distinct problem set per task. The CLI re-sends `init` on
-      // later turns, and a second identical warning reads as a second failure.
-      const key = `${payload.agentId}|${broken.map((server) => `${server.name}:${server.status}`).sort().join(',')}`;
-      if (state.agentReadyAnnounced.has(key)) {
-        return;
-      }
-      state.agentReadyAnnounced.add(key);
-      if (broken.length) {
-        for (const server of broken) {
-          const why = server.status === 'needs-auth'
-            ? '需要重新登录'
-            : '没能启动';
-          addChatMessage({
-            role: 'system',
-            meta: 'ai error',
-            content: `MCP 服务「${server.name}」${why}（${server.status}），AI 无法操作串口。本地 AI agent 仍在运行，但它看不到设备。`,
-          });
-        }
-        appendAiTrace(`[agent] mcp servers not ready: ${JSON.stringify(broken)}`);
-        if (payload.mcpServerErrors) {
-          appendAiTrace(`[agent] mcp errors: ${JSON.stringify(payload.mcpServerErrors)}`);
-        }
-        return;
-      }
-      if (payload.mcpServerErrors) {
-        addChatMessage({
-          role: 'system',
-          meta: 'ai error',
-          content: `MCP 服务报告了错误，AI 可能无法操作串口：${JSON.stringify(payload.mcpServerErrors)}`,
-        });
-        return;
-      }
-      const model = payload.model ? String(payload.model) : '';
-      const toolCount = Number(payload.toolCount);
-      const detail = [model, Number.isFinite(toolCount) && toolCount > 0 ? `${toolCount} 个工具` : '']
-        .filter(Boolean).join(' · ');
-      addChatMessage({
-        role: 'system',
-        meta: 'ai ready',
-        content: detail ? `AI 已连接：${detail}。` : 'AI 已连接。',
-      });
-      return;
-    }
-
-    case 'agent.delta_start': {
-      // A text block is opening. Whatever the previous block left is settled
-      // first: a block that ends without an `assistant` event (whitespace only,
-      // or a run stopped mid-sentence) never gets a chance to close itself.
-      finaliseAgentStream(payload.agentId);
-      openAgentStream(payload.agentId);
-      return;
-    }
-
-    case 'agent.delta': {
-      // Token-by-token text. Painted as it arrives so the agent looks alive
-      // while it works; the markdown pass waits for the settled message.
-      appendAgentDelta(payload.agentId, payload.text);
-      return;
-    }
-
-    case 'agent.delta_end': {
-      // The block is complete as a stream, even if the CLI never sent an
-      // `assistant` text event for it (a whitespace-only answer is filtered
-      // server-side). Whatever was typed stays; nothing is left blinking.
-      finaliseAgentStream(payload.agentId);
-      return;
-    }
-
-    case 'agent.message': {
-      const text = String(payload.text || '');
-      // A live bubble is the same paragraph the deltas were typed into. Filling
-      // it in place is what keeps the text from appearing twice, and the
-      // message copy is authoritative: it is the complete block.
-      const finished = finaliseAgentStream(payload.agentId, text);
-      // Consumed: the next block opens a fresh bubble rather than replacing
-      // this one's text with its own.
-      state.agentStreams.delete(String(payload.agentId || ''));
-      if (!text.trim()) {
-        return;
-      }
-      state.agentLastMessage = text.trim();
-      if (!finished) {
-        addChatMessage({ role: 'assistant', meta: 'ai', content: text, markdown: true });
-      }
-      return;
-    }
-
-    case 'agent.tool_call': {
-      const tool = shortToolName(payload.tool);
-      // serial_send is already announced twice over -- as the `[ai]` line in the
-      // terminal and as the command bubble below. A third line would be noise.
-      if (tool === 'serial_send') {
-        return;
-      }
-      const detail = describeToolInput(payload.input);
-      addChatMessage({
-        role: 'assistant',
-        meta: 'ai 操作',
-        content: detail ? `${tool}：${detail}` : tool,
-      });
-      return;
-    }
-
-    case 'agent.tool_result': {
-      const tool = shortToolName(payload.tool);
-      if (payload.isError) {
-        // A failure changes what the previous line meant, so it is said in
-        // full. The tool's name is included: with a dozen tools the agent can
-        // call, "failed" alone does not say what failed.
-        addChatMessage({
-          role: 'system',
-          meta: 'ai 操作失败',
-          content: tool
-            ? `${tool}：${String(payload.content || '工具调用失败')}`
-            : String(payload.content || '工具调用失败'),
-        });
-        return;
-      }
-      // Device bytes are already in the terminal. What the chat adds for a read
-      // is the shape of what the agent received -- window, provenance, trust
-      // warnings -- not a wall of JSON.
-      if (!AGENT_RESULT_PREVIEW_TOOLS.has(tool)) {
-        return;
-      }
-      renderAgentToolResult(tool, payload.content);
-      return;
-    }
-
-    case 'agent.command': {
-      const command = String(payload.command || '');
-      if (!command) {
-        return;
-      }
-      if (state.agent && Array.isArray(state.agent.commands)) {
-        state.agent.commands.push(command);
-      }
-      // Terminal: the record. Prefixed like `[tx]`, but marked as the AI's, so
-      // the human's own commands and the agent's stay comparable in one log.
-      appendTerminal(`[ai] ${command}`);
-      const entry = addChatMessage({ role: 'assistant', meta: 'ai command', content: command });
-      entry?.bubble.classList.add('agent-command-bubble');
-      return;
-    }
-
-    case 'agent.command_failed': {
-      appendTerminal(`[app] AI 命令写入失败：${payload.command || ''}`);
-      addChatMessage({
-        role: 'system',
-        meta: 'ai 操作失败',
-        content: `「${String(payload.command || '')}」没有写进串口：${String(payload.message || '')}`,
-      });
-      return;
-    }
-
-    case 'agent.command_denied': {
-      appendTerminal(`[app] AI 命令被拒绝：${payload.command || ''}`);
-      // The terminal line is the record; the chat has to say who refused and
-      // why. "The human said no" and "the task ended before anyone could
-      // answer" look identical from the wire but mean different things to the
-      // person reading, and only one of them is their decision.
-      const because = AGENT_CONFIRM_REASONS[payload.reason] || '这条命令没有发到设备。';
-      addChatMessage({
-        role: 'system',
-        meta: 'ai 未执行',
-        content: `${payload.command ? `「${String(payload.command)}」没有执行：` : ''}${because}`,
-      });
-      return;
-    }
-
-    case 'agent.confirm_request': {
-      renderAgentConfirmCard(payload);
-      return;
-    }
-
-    case 'agent.confirm_closed': {
-      // The server settled this prompt without the human answering -- the task
-      // stopped, the budget ran out, the server is going away. The card has to
-      // say so: leaving live buttons on a request the server has forgotten
-      // means the human clicks "allow" and nothing happens, with no way to
-      // tell that from a failure.
-      const card = state.agentConfirms.get(payload.requestId);
-      if (!card) {
-        return;
-      }
-      state.agentConfirms.delete(payload.requestId);
-      const because = AGENT_CONFIRM_REASONS[payload.reason] || '这条命令没有发到设备。';
-      card.closeCard(`确认已关闭：${because}`);
-      return;
-    }
-
-    case 'agent.result': {
-      const text = String(payload.text || '');
-      if (!text.trim() || text.trim() === state.agentLastMessage) {
-        return;
-      }
-      addChatMessage({ role: 'assistant', meta: 'ai 结论', content: text, markdown: true });
-      return;
-    }
-
-    case 'agent.stderr': {
-      // The CLI's own chatter, not the device's. It belongs in the AI trace,
-      // not in the terminal log that stands as the record of the wire.
-      appendAiTrace(`[agent] ${String(payload.message || '').trim()}`);
-      return;
-    }
-
-    case 'agent.ended': {
-      const agentId = String(payload.agentId || '');
-      if (state.agentHandovers.has(agentId)) {
-        return;
-      }
-      state.agentHandovers.add(agentId);
-      // A run that was stopped mid-sentence still has a live bubble. Settling
-      // it here keeps the text the human watched being typed instead of
-      // deleting it, and stops the caret blinking over a run that is over.
-      finaliseAgentStream(agentId);
-      state.agentStreams.delete(agentId);
-      // Any prompt this task still had open died with it; the server broadcasts
-      // `agent.confirm_closed` for those, but a client that reconnects later
-      // only sees this event, so the cards are retired here too.
-      for (const [requestId, card] of [...state.agentConfirms.entries()]) {
-        if (card.agentId === agentId) {
-          state.agentConfirms.delete(requestId);
-          card.closeCard('确认已关闭：任务已经结束，这条命令没有发到设备。');
-        }
-      }
-      renderAgentHandoverCard(payload);
-      if (textLooksLikeAiLoginRequired(`${payload.message || ''}\n${payload.summary || ''}`)) {
-        void loadAiTools({ force: true });
-      }
-      releaseAgentTask();
-      setBusy(false);
-      return;
-    }
-
-    case 'agent.attached': {
-      // External attachment created. The in-app composer is not locked: the
-      // attachment is read-only by default, and even a write attachment is
-      // visible in the terminal as `[ai]` lines plus the approval card. The
-      // modal is offered the fresh list so a token that just went live is not
-      // missing until the next manual refresh.
-      appendAiTrace(`[ai] external MCP attach ${payload.attachId} (${payload.mode || 'read'}) on ${payload.sessionId}`);
-      if (payload.sessionId === state.sessionId) {
-        addChatMessage({
-          role: 'system',
-          meta: 'mcp attach',
-          content: `外部 MCP agent 已接入（${payload.mode === 'write' ? '可读写' : '只读'}，${payload.label || payload.attachId}）。`,
-        });
-      }
-      if (isMcpAttachModalOpen()) {
-        void loadMcpAttachments();
-      }
-      return;
-    }
-
-    case 'agent.detached': {
-      appendAiTrace(`[ai] external MCP attach ${payload.attachId} detached (${payload.reason || 'detached'})`);
-      if (isMcpAttachModalOpen()) {
-        void loadMcpAttachments();
-      }
-      return;
-    }
-
-    default:
-      return;
+  if (typeof payload.seq === 'number') {
+    ingestAgentActivity([payload]);
   }
-}
-
-function renderAiResult(result) {
-  const parts = [];
-
-  // Answer text
-  if (result.answer) {
-    parts.push('<div class="ai-answer">');
-    parts.push(renderRichMarkdown(result.answer));
-    parts.push('</div>');
-  }
-
-  // Command cards
-  if (result.commands && result.commands.length) {
-    parts.push('<div class="cmd-cards">');
-    for (const c of result.commands) {
-      const cmd = escapeHtml(c.cmd || '');
-      const desc = escapeHtml(c.desc || '');
-      const risk = escapeHtml(c.risk || 'caution');
-      parts.push('<div class="cmd-card risk-' + risk + '">');
-      parts.push('<div class="cmd-card-body">');
-      parts.push('<span class="cmd-risk-badge risk-' + risk + '">' + risk + '</span>');
-      parts.push('<span class="cmd-desc">' + desc + '</span>');
-      parts.push('<code class="cmd-text">' + cmd + '</code>');
-      parts.push('</div>');
-      parts.push('<div class="cmd-card-actions">');
-      parts.push('<button class="cmd-send-btn" data-cmd="' + cmd + '" data-risk="' + risk + '">⏎ Send</button>');
-      parts.push('<button class="cmd-copy-btn" data-cmd="' + cmd + '">' + iconMarkup('copy') + 'Copy</button>');
-      parts.push('</div>');
-      parts.push('</div>');
+  if (ProbexAgentAccess.isExternalAgentId(payload.agentId || payload.attachId)) {
+    if (['agent.attached', 'agent.detached', 'agent.mode_changed', 'agent.extended'].includes(payload.type)) {
+      void loadMcpAttachments();
     }
-    parts.push('</div>');
-  }
-
-  // Code references
-  if (result.codeRefs && result.codeRefs.length) {
-    parts.push('<div class="code-refs"><div class="code-refs-title">📁 Related Code</div>');
-    for (const r of result.codeRefs) {
-      const file = escapeHtml(r.file || '');
-      const line = r.line || 0;
-      const snippet = escapeHtml(r.snippet || '');
-      parts.push('<div class="code-ref">');
-      parts.push('<span class="code-ref-loc">' + file + (line ? ':' + line : '') + '</span>');
-      if (snippet) parts.push('<code class="code-ref-snippet">' + snippet + '</code>');
-      parts.push('</div>');
+    if (handleExternalAgentEvent(payload)) {
+      return;
     }
-    parts.push('</div>');
   }
-
-  // Notes
-  if (result.notes) {
-    parts.push('<div class="ai-notes">💡 ' + escapeHtml(result.notes) + '</div>');
-  }
-
-  return parts.join('');
-}
-
-function bindCommandCardButtons(container) {
-  if (!container) return;
-
-  // Send buttons
-  container.querySelectorAll('.cmd-send-btn').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var cmd = btn.getAttribute('data-cmd') || '';
-      var risk = btn.getAttribute('data-risk') || 'caution';
-
-      if (risk === 'dangerous') {
-        if (!confirm('⚠️ Dangerous command:\n\n' + cmd + '\n\nSend anyway?')) return;
-      }
-
-      // Fill terminal input and send
-      if (els.terminalInput) {
-        els.terminalInput.value = cmd;
-      }
-      void sendCommand();
-    });
-  });
-
-  // Copy buttons
-  container.querySelectorAll('.cmd-copy-btn').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var cmd = btn.getAttribute('data-cmd') || '';
-      navigator.clipboard.writeText(cmd).catch(function () {
-        // Clipboard write failed — silently ignore
-      });
-    });
-  });
-}
-
-// ── Existing "Ask AI" button now opens the Assistant input ──────────────
-function focusAiInput() {
-  if (els.aiQuestionInput) {
-    els.aiQuestionInput.focus();
-  }
-  // Scroll to assistant panel
-  if (els.chatThread) {
-    scrollChatToEnd();
+  if (payload.type === 'agent.confirm_closed') {
+    // The server settled this prompt without the human answering -- access was
+    // revoked or expired, the server is going away. Leaving live buttons on a
+    // request the server has forgotten means the human clicks "allow" and
+    // nothing happens, with no way to tell that from a failure.
+    const card = state.agentConfirms.get(payload.requestId);
+    if (!card) {
+      return;
+    }
+    state.agentConfirms.delete(payload.requestId);
+    card.closeCard(`Confirmation closed: ${confirmReasonText(payload.reason)}`);
   }
 }
 
@@ -6405,10 +4997,8 @@ async function sendScript() {
     });
     appendTerminal(`[app] script sent: ${payload.lines} lines (${payload.bytes} bytes)`);
     updateSummary('Script', `${payload.lines} lines`, `delay ${payload.delayMs}ms`);
-    addChatMessage({ role: 'system', meta: 'script', content: `Script executed: ${payload.lines} lines.` });
   } catch (error) {
     appendTerminal(`[app] send script failed: ${error.message}`);
-    addChatMessage({ role: 'system', meta: 'error', content: `Script failed: ${error.message}` });
   }
 }
 
@@ -6529,13 +5119,13 @@ async function writeMcpConfig() {
   }
 }
 
-// ── External MCP attach ────────────────────────────────────────────────
+// ── Agent access (external MCP agents) ─────────────────────────────────
 //
-// The in-app agent and an outside agent share one write primitive, but not one
-// credential: an attachment gets a token bound to the connected serial-session
-// snapshot and to the access level the user picked here. This section keeps
-// that distinction visible -- what exists, what it may do, and how to revoke
-// it -- rather than describing the protocol itself.
+// An outside agent -- on this PC or on a Linux host behind an SSH reverse
+// tunnel -- never owns a port. It gets a scoped token for exactly the serial
+// sessions ticked here, at the access level picked here, revocable at any
+// time. This section keeps what exists, what it may do and what it has done
+// in view; the protocol itself lives in the core.
 
 function setMcpAttachStatus(text, tone) {
   if (!els.mcpAttachStatus) return;
@@ -6544,73 +5134,207 @@ function setMcpAttachStatus(text, tone) {
   els.mcpAttachStatus.classList.toggle('ok', tone === 'ok');
 }
 
-function isMcpAttachModalOpen() {
-  return Boolean(els.mcpAttachModal && !els.mcpAttachModal.classList.contains('hidden'));
+/** Open the panel: approvals must never wait unseen. Expanding it refreshes the view. */
+function revealAgentAccess() {
+  if (state.aiPanelCollapsed) toggleConsolePanel();
 }
 
-function currentMcpAttachSession() {
-  const session = (state.sessionsCache || []).find((item) => item.sessionId === state.sessionId);
-  if (!session || session.type !== 'serial') {
-    return null;
-  }
-  return session;
+function agentActivityContext() {
+  return {
+    labels: state.agentLabels,
+    portOf: (sessionId) => (
+      (state.sessionsCache || []).find((item) => item.sessionId === sessionId)?.port
+      || state.agentSessionPorts[sessionId] || ''
+    ),
+    noteOf: (sessionId) => {
+      if (state.agentPortNotes[sessionId]) return state.agentPortNotes[sessionId];
+      for (const attachment of state.mcpAttachments || []) {
+        const note = attachment.notes?.[sessionId];
+        if (note) return note;
+      }
+      return '';
+    },
+  };
+}
+
+/** `COM5 (image A)`: the port an event is about, as the user named it. */
+function agentPortLabel(sessionId) {
+  const context = agentActivityContext();
+  const port = context.portOf(sessionId) || sessionId || '';
+  const note = context.noteOf(sessionId);
+  return note ? `${port} (${note})` : port;
+}
+
+function plural(count, word) {
+  const n = Number(count) || 0;
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
+
+function authorizableSessions() {
+  return ProbexAgentAccess.sessionChoices(state.sessionsCache, state.sessionId);
+}
+
+/** The serial sessions ticked in the form, current one first. */
+function selectedAgentSessionIds() {
+  return authorizableSessions()
+    .filter((choice) => state.agentSelection.get(choice.sessionId) ?? choice.isCurrent)
+    .map((choice) => choice.sessionId);
 }
 
 function renderMcpAttachSession() {
-  if (!els.mcpAttachSession) return;
-  const session = currentMcpAttachSession();
-  const connectedSerials = (state.sessionsCache || []).filter((item) => (
-    item.type === 'serial' && item.state === 'connected'
-  ));
-  if (!state.sessionId) {
-    els.mcpAttachSession.textContent = 'No session selected. Open and select a connected serial session first.';
-  } else if (!session) {
-    els.mcpAttachSession.textContent = `Session ${state.sessionId} is not a serial session. Phase 1 attaches serial sessions only.`;
-  } else {
-    const ports = connectedSerials.map((item) => item.port || item.sessionId);
-    els.mcpAttachSession.textContent = connectedSerials.length
-      ? `Selected: ${session.port || '(port unknown)'} · ${session.baudrate || 'baud unknown'} baud. Agent access covers all connected serial sessions: ${ports.join(', ')}.`
-      : `${session.port || '(port unknown)'} · ${session.state}`;
+  const host = els.mcpAttachSession;
+  if (!host) return;
+  const choices = authorizableSessions();
+  const known = new Set(choices.map((choice) => choice.sessionId));
+  for (const id of [...state.agentSelection.keys()]) {
+    if (!known.has(id)) state.agentSelection.delete(id);
   }
-  const usable = Boolean(session && session.state === 'connected');
+  for (const id of [...state.agentNotes.keys()]) {
+    if (!known.has(id)) state.agentNotes.delete(id);
+  }
+  host.textContent = '';
+  if (!choices.length) {
+    const empty = document.createElement('div');
+    empty.className = 'aa-empty';
+    empty.textContent = 'No connected serial session. Connect a serial port first, then authorise an agent.';
+    host.appendChild(empty);
+  }
+  for (const choice of choices) {
+    const row = document.createElement('div');
+    row.className = `aa-session${choice.isCurrent ? ' is-current' : ''}`;
+    const pick = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.value = choice.sessionId;
+    box.checked = state.agentSelection.get(choice.sessionId) ?? choice.isCurrent;
+    box.addEventListener('change', () => {
+      state.agentSelection.set(choice.sessionId, box.checked);
+    });
+    const name = document.createElement('span');
+    name.textContent = choice.port;
+    pick.append(box, name);
+    // Tells the agent which device this is when two ports look alike.
+    const noteInput = document.createElement('input');
+    noteInput.type = 'text';
+    noteInput.className = 'compact-input aa-session-note';
+    noteInput.maxLength = 60;
+    noteInput.placeholder = 'Note for the agent, e.g. image A';
+    noteInput.setAttribute('aria-label', `Note for ${choice.port}`);
+    noteInput.value = state.agentNotes.get(choice.sessionId) || '';
+    noteInput.addEventListener('input', () => {
+      state.agentNotes.set(choice.sessionId, noteInput.value);
+    });
+    const meta = document.createElement('small');
+    meta.textContent = [choice.baudrate ? `${choice.baudrate} baud` : '', choice.isCurrent ? 'current' : '']
+      .filter(Boolean).join(' · ');
+    row.append(pick, noteInput, meta);
+    host.appendChild(row);
+  }
+  renderMcpAttachForm();
+}
+
+const MANUAL_TUNNEL = 'manual';
+
+/**
+ * The SSH sessions that can carry the tunnel, current choice kept. The only
+ * connected one is preselected: that is the one-click case.
+ */
+function renderMcpAttachSsh() {
+  const select = els.mcpAttachSsh;
+  if (!select) return '';
+  const choices = ProbexAgentAccess.sshChoices(state.sessionsCache);
+  const wanted = state.agentTunnelSsh;
+  select.textContent = '';
+  for (const choice of choices) {
+    select.appendChild(new Option(choice.label, choice.sessionId));
+  }
+  select.appendChild(new Option('Manual (run ssh -R yourself)', MANUAL_TUNNEL));
+  const known = wanted && [...select.options].some((option) => option.value === wanted);
+  select.value = known ? wanted : (choices[0]?.sessionId || MANUAL_TUNNEL);
+  const manual = select.value === MANUAL_TUNNEL;
+  els.mcpAttachRemoteHostField?.classList.toggle('hidden', !manual);
+  els.mcpAttachSshNew?.classList.toggle('hidden', choices.length > 0);
+  if (els.mcpAttachSshHint) {
+    els.mcpAttachSshHint.textContent = manual
+      ? (choices.length
+        ? 'Manual: after authorising, run the ssh -R step on Windows.'
+        : 'Connect to the agent\'s Linux server over SSH in probeX first; the tunnel is then one click.')
+      : 'probeX opens the reverse tunnel over this SSH session. Keep it connected; closing it revokes access.';
+  }
+  return manual ? '' : select.value;
+}
+
+function renderMcpAttachForm() {
+  const remote = els.mcpAttachWhere?.value === 'remote';
+  els.mcpAttachRemote?.classList.toggle('hidden', !remote);
+  const viaSsh = remote ? renderMcpAttachSsh() : '';
   if (els.mcpAttachCreate) {
-    els.mcpAttachCreate.disabled = !usable;
+    els.mcpAttachCreate.textContent = viaSsh ? 'Authorise and open tunnel' : 'Authorise';
+  }
+  if (els.mcpAttachRemotePort && state.agentServicePort) {
+    els.mcpAttachRemotePort.placeholder = `Same as here (${state.agentServicePort})`;
+  }
+  if (els.mcpAttachCreate) {
+    els.mcpAttachCreate.disabled = selectedAgentSessionIds().length === 0;
   }
 }
 
-async function refreshMcpAttachSessions() {
-  const result = await requestJson('/api/sessions');
-  state.sessionsCache = Array.isArray(result.sessions) ? result.sessions : [];
-  ensureActiveSessionSelection(state.sessionsCache);
-  renderMcpAttachSession();
-}
-
-function openMcpAttachModal() {
-  if (!els.mcpAttachModal) {
-    return;
+async function refreshAgentAccess() {
+  try {
+    const result = await requestJson('/api/sessions');
+    state.sessionsCache = Array.isArray(result.sessions) ? result.sessions : [];
+    ensureActiveSessionSelection(state.sessionsCache);
+  } catch (error) {
+    setMcpAttachStatus(`Cannot read sessions: ${error.message}`, 'error');
   }
-  els.mcpAttachModal.classList.remove('hidden');
   renderMcpAttachSession();
-  setMcpAttachStatus('', '');
-  void refreshMcpAttachSessions().catch((error) => {
-    setMcpAttachStatus(`Could not refresh serial sessions: ${error.message}`, 'error');
-  });
-  void loadMcpAttachments();
-}
-
-function closeMcpAttachModal() {
-  els.mcpAttachModal?.classList.add('hidden');
+  if (!state.agentServicePort) {
+    try {
+      const health = await requestJson('/api/health');
+      state.agentServicePort = Number(health.apiPort) || 0;
+    } catch (_) { /* the chip simply stays blank */ }
+  }
+  await loadMcpAttachments();
+  await loadAgentActivity();
+  renderMcpAttachForm();
 }
 
 async function loadMcpAttachments() {
   try {
     const result = await requestJson('/api/mcp/attachments');
     state.mcpAttachments = Array.isArray(result.attachments) ? result.attachments : [];
-    renderMcpAttachments();
+    for (const attachment of state.mcpAttachments) {
+      if (attachment.label) state.agentLabels[attachment.attachId] = attachment.label;
+    }
   } catch (error) {
     state.mcpAttachments = [];
-    renderMcpAttachments();
-    setMcpAttachStatus(`Could not list attachments: ${error.message}`, 'error');
+    setMcpAttachStatus(`Cannot read authorised agents: ${error.message}`, 'error');
+  }
+  renderMcpAttachments();
+  renderAgentStatus();
+  renderHomeAssistantCard();
+}
+
+function renderAgentStatus() {
+  const attachments = Array.isArray(state.mcpAttachments) ? state.mcpAttachments : [];
+  if (els.aaService) {
+    els.aaService.textContent = state.agentServicePort
+      ? `Service 127.0.0.1:${state.agentServicePort}`
+      : 'Service —';
+    els.aaService.classList.toggle('is-ok', Boolean(state.agentServicePort));
+  }
+  if (els.aaAgents) {
+    const writers = attachments.filter((item) => item.mode === 'write').length;
+    els.aaAgents.textContent = writers
+      ? `${plural(attachments.length, 'agent')} · ${writers} can write`
+      : plural(attachments.length, 'agent');
+    els.aaAgents.classList.toggle('is-ok', attachments.length > 0);
+  }
+  const pending = state.agentConfirms.size;
+  els.aaApprovalsSection?.classList.toggle('hidden', pending === 0);
+  if (els.aaBadge) {
+    els.aaBadge.textContent = String(pending);
+    els.aaBadge.classList.toggle('hidden', pending === 0);
   }
 }
 
@@ -6624,7 +5348,7 @@ function renderMcpAttachments() {
   if (!attachments.length) {
     const empty = document.createElement('div');
     empty.className = 'mcp-attach-empty';
-    empty.textContent = 'No active attachments.';
+    empty.textContent = 'No authorised agents.';
     list.appendChild(empty);
     return;
   }
@@ -6639,23 +5363,43 @@ function renderMcpAttachments() {
     title.className = 'mcp-attach-item-title';
     const name = document.createElement('span');
     name.textContent = attachment.label || attachment.attachId;
-    const badge = document.createElement('span');
-    badge.className = `mcp-attach-badge${attachment.mode === 'write' ? ' is-write' : ''}`;
-    badge.textContent = attachment.mode === 'write' ? 'read + write' : 'read-only';
-    title.append(name, badge);
+    // Access can change at any time; the agent keeps its link.
+    const access = document.createElement('select');
+    access.className = `compact-select mcp-attach-mode${attachment.mode === 'write' ? ' is-write' : ''}`;
+    access.dataset.mcpAttachAction = 'mode';
+    access.dataset.attachId = attachment.attachId;
+    access.title = 'Change access; the agent keeps the same link';
+    access.setAttribute('aria-label', `Access for ${attachment.label || attachment.attachId}`);
+    access.append(new Option('Read + write', 'write'), new Option('Read-only', 'read'));
+    access.value = attachment.mode === 'write' ? 'write' : 'read';
+    title.append(name, access);
+    if (attachment.remote) {
+      const remote = document.createElement('span');
+      remote.className = 'mcp-attach-badge';
+      remote.textContent = attachment.tunnel ? 'Remote · tunnel' : 'Remote';
+      if (attachment.tunnel) {
+        remote.title = `Tunnel over SSH: 127.0.0.1:${attachment.tunnel.port} on ${attachment.tunnel.host}`;
+      }
+      title.appendChild(remote);
+    }
 
+    const life = ProbexAgentAccess.describeAttachment(attachment);
     const meta = document.createElement('div');
     meta.className = 'mcp-attach-item-meta';
-    const calls = Number(attachment.toolCalls || 0);
-    const expires = attachment.expiresAt
-      ? new Date(attachment.expiresAt).toLocaleString()
-      : '—';
     const ports = (attachment.sessions || [])
       .map((session) => session.port || session.sessionId)
       .join(', ');
-    meta.textContent = `${ports || attachment.sessionId} · ${calls} calls · expires ${expires}`;
+    meta.textContent = [
+      ports || attachment.sessionId,
+      plural(life.calls, 'call'),
+      life.remainingMinutes == null ? '' : `${life.remainingMinutes} min left`,
+    ].filter(Boolean).join(' · ');
 
-    main.append(title, meta);
+    const status = document.createElement('div');
+    status.className = `mcp-attach-state is-${life.state}`;
+    status.textContent = life.text;
+
+    main.append(title, meta, status);
 
     const actions = document.createElement('div');
     actions.className = 'mcp-attach-item-actions';
@@ -6664,84 +5408,148 @@ function renderMcpAttachments() {
     copy.className = 'action-btn action-small';
     copy.dataset.mcpAttachAction = 'copy';
     copy.dataset.attachId = attachment.attachId;
-    copy.textContent = 'Copy JSON';
+    copy.textContent = 'Setup';
+    copy.title = 'Show the setup steps and copy the hand-over text again';
+    const extend = document.createElement('button');
+    extend.type = 'button';
+    extend.className = `action-btn action-small${life.remainingMinutes != null && life.remainingMinutes <= 10 ? ' is-expiring' : ''}`;
+    extend.dataset.mcpAttachAction = 'extend';
+    extend.dataset.attachId = attachment.attachId;
+    extend.textContent = 'Extend';
+    extend.title = 'Renew for the "Expires after" minutes from now; the agent keeps the same link and needs no new hand-over';
     const detach = document.createElement('button');
     detach.type = 'button';
     detach.className = 'action-btn action-small danger';
     detach.dataset.mcpAttachAction = 'detach';
     detach.dataset.attachId = attachment.attachId;
-    detach.textContent = 'Detach';
-    actions.append(copy, detach);
+    detach.textContent = 'Revoke';
+    actions.append(copy, extend, detach);
 
     item.append(main, actions);
     list.appendChild(item);
   }
 }
 
+/** Show the setup text for a generated (or re-opened) attachment. */
 function showMcpAttachDraft(draft) {
   state.mcpAttachDraft = draft;
-  if (els.mcpAttachCommand) {
-    els.mcpAttachCommand.value = draft?.command || '';
+  const host = els.aaSteps;
+  els.aaResult?.classList.toggle('hidden', !draft);
+  if (!host) return;
+  host.textContent = '';
+  if (!draft) return;
+  for (const step of draft.steps) {
+    const block = document.createElement('div');
+    if (step.primary) block.className = 'aa-step is-primary';
+    const head = document.createElement('div');
+    head.className = 'aa-step-head';
+    const title = document.createElement('span');
+    title.textContent = step.title;
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'action-btn action-small';
+    copy.dataset.aaCopy = step.id;
+    copy.textContent = 'Copy';
+    head.append(title, copy);
+    const text = document.createElement('textarea');
+    text.className = 'script-input aa-step-text';
+    text.readOnly = true;
+    text.spellcheck = false;
+    text.value = step.text;
+    block.append(head, text);
+    host.appendChild(block);
   }
-  if (els.mcpAttachConfig) {
-    els.mcpAttachConfig.value = draft?.config ? JSON.stringify(draft.config, null, 2) : '';
+}
+
+function handoverStep(draft) {
+  return draft?.steps.find((step) => step.primary) || null;
+}
+
+/** Copy the text the user pastes into the agent; the rest of the setup is the agent's job. */
+function copyMcpAttachHandover() {
+  const step = handoverStep(state.mcpAttachDraft);
+  if (!step) {
+    setMcpAttachStatus('Authorise an agent first.', 'error');
+    return;
   }
+  writeClipboardText(step.text);
+  setMcpAttachStatus('Hand-over copied: paste it into the agent.', 'ok');
+}
+
+function copyAgentSetupStep(stepId) {
+  const step = state.mcpAttachDraft?.steps.find((item) => item.id === stepId);
+  if (!step) return;
+  writeClipboardText(step.text);
+  setMcpAttachStatus('Copied.', 'ok');
 }
 
 async function createMcpAttachment() {
   try {
-    await refreshMcpAttachSessions();
+    const result = await requestJson('/api/sessions');
+    state.sessionsCache = Array.isArray(result.sessions) ? result.sessions : [];
+    ensureActiveSessionSelection(state.sessionsCache);
   } catch (error) {
-    setMcpAttachStatus(`Could not refresh serial sessions: ${error.message}`, 'error');
+    setMcpAttachStatus(`Cannot read sessions: ${error.message}`, 'error');
     return;
   }
-  const session = currentMcpAttachSession();
-  if (!session || session.state !== 'connected') {
-    setMcpAttachStatus('Attach needs a connected serial session.', 'error');
+  renderMcpAttachSession();
+  const sessionIds = selectedAgentSessionIds();
+  if (!sessionIds.length) {
+    setMcpAttachStatus('Tick at least one connected serial port.', 'error');
     return;
   }
   const mode = els.mcpAttachMode?.value === 'write' ? 'write' : 'read';
+  const choices = new Map(authorizableSessions().map((choice) => [choice.sessionId, choice.port]));
   if (mode === 'write') {
-    const ports = (state.sessionsCache || [])
-      .filter((item) => item.type === 'serial' && item.state === 'connected')
-      .map((item) => item.port || item.sessionId);
-    if (!confirm(`Read + write lets the external agent send bytes to these open serial sessions: ${ports.join(', ')}. Dangerous commands still come back here for approval. Continue?`)) {
+    const ports = sessionIds.map((id) => choices.get(id) || id);
+    if (!confirm(`Read + write lets the external agent send bytes to: ${ports.join(', ')}. Dangerous commands still come back here for your confirmation. Continue?`)) {
       return;
     }
   }
-  const label = String(els.mcpAttachLabel?.value || '').trim();
-  const ttlMinutes = Number(els.mcpAttachTtl?.value || 120);
+  const body = ProbexAgentAccess.buildAttachRequest({
+    sessionIds,
+    mode,
+    label: els.mcpAttachLabel?.value,
+    ttlMinutes: els.mcpAttachTtl?.value,
+    where: els.mcpAttachWhere?.value,
+    remotePort: els.mcpAttachRemotePort?.value,
+    remoteHost: els.mcpAttachRemoteHost?.value,
+    sshSessionId: els.mcpAttachSsh?.value === MANUAL_TUNNEL ? '' : els.mcpAttachSsh?.value,
+    notes: Object.fromEntries(state.agentNotes),
+  });
   if (els.mcpAttachCreate) {
     els.mcpAttachCreate.disabled = true;
   }
-  setMcpAttachStatus('Generating config…', '');
+  setMcpAttachStatus(body.remote?.sshSessionId ? 'Opening and checking the tunnel…' : 'Authorising…', '');
   try {
-    const result = await requestJson('/api/mcp/attach', {
-      method: 'POST',
-      body: {
-        sessionId: state.sessionId,
-        mode,
-        label,
-        ttlMinutes,
-      },
-    });
+    const result = await requestJson('/api/mcp/attach', { method: 'POST', body });
     showMcpAttachDraft({
       attachId: result.attachment?.attachId || '',
       config: result.config,
-      command: result.command || '',
+      steps: ProbexAgentAccess.setupSteps(result),
     });
     const expires = result.attachment?.expiresAt
       ? new Date(result.attachment.expiresAt).toLocaleString()
       : '—';
     const targetCount = result.attachment?.sessionIds?.length || 1;
-    setMcpAttachStatus(`Attachment ${result.attachment?.attachId || ''} covers ${targetCount} connected serial session(s); expires ${expires}. Copy the command into the external agent.`, 'ok');
-    appendAiTrace(`[ai] external MCP attach ${result.attachment?.attachId || ''} (${mode})`);
+    const tunnel = ProbexAgentAccess.tunnelStatus(result);
+    // The hand-over goes straight to the clipboard: pasting it into the agent
+    // is the only step left.
+    const handover = handoverStep(state.mcpAttachDraft);
+    if (handover) writeClipboardText(handover.text);
+    const next = handover ? 'Hand-over copied: paste it into the agent.' : 'Follow the steps below.';
+    if (tunnel) {
+      setMcpAttachStatus(`${tunnel.text} ${next}`, tunnel.tone);
+      appendTerminal(`[app] ${tunnel.text}`);
+    } else {
+      setMcpAttachStatus(`Authorised ${plural(targetCount, 'serial port')} until ${expires}. ${next}`, 'ok');
+    }
     await loadMcpAttachments();
   } catch (error) {
-    setMcpAttachStatus(`Attach failed: ${error.message}`, 'error');
+    setMcpAttachStatus(`Authorisation failed: ${error.message}`, 'error');
     appendAiTrace(`[ai] external MCP attach failed: ${error.message}`);
   } finally {
-    renderMcpAttachSession();
+    renderMcpAttachForm();
   }
 }
 
@@ -6754,12 +5562,40 @@ async function detachMcpAttachment(attachId) {
     if (state.mcpAttachDraft?.attachId === attachId) {
       showMcpAttachDraft(null);
     }
-    setMcpAttachStatus(`Detached ${attachId}. Its token no longer authorizes anything.`, 'ok');
-    appendAiTrace(`[ai] external MCP attach ${attachId} detached`);
+    setMcpAttachStatus(`Revoked ${state.agentLabels[attachId] || attachId}; its token no longer works.`, 'ok');
     await loadMcpAttachments();
   } catch (error) {
-    setMcpAttachStatus(`Detach failed: ${error.message}`, 'error');
+    setMcpAttachStatus(`Revoke failed: ${error.message}`, 'error');
   }
+}
+
+/** Change an agent's access in place: same token, re-checked on its next call. */
+async function setMcpAttachmentMode(attachId, mode) {
+  const name = state.agentLabels[attachId] || attachId;
+  try {
+    await requestJson(`/api/mcp/attach/${encodeURIComponent(attachId)}`, { method: 'PATCH', body: { mode } });
+    setMcpAttachStatus(`${name} is now ${mode === 'write' ? 'read + write' : 'read-only'}.`, 'ok');
+  } catch (error) {
+    setMcpAttachStatus(`Cannot change access: ${error.message}`, 'error');
+  }
+  await loadMcpAttachments();
+}
+
+/** Renew a live agent from now; it keeps its token, tunnel and MCP registration. */
+async function extendMcpAttachment(attachId) {
+  const name = state.agentLabels[attachId] || attachId;
+  const minutes = Number(els.mcpAttachTtl?.value) || 120;
+  try {
+    const result = await requestJson(`/api/mcp/attach/${encodeURIComponent(attachId)}`, {
+      method: 'PATCH',
+      body: { ttlMinutes: minutes },
+    });
+    const until = result.attachment?.expiresAt ? new Date(result.attachment.expiresAt).toLocaleString() : '';
+    setMcpAttachStatus(`${name} extended${until ? ` until ${until}` : ''}; the agent keeps its link, no new hand-over needed.`, 'ok');
+  } catch (error) {
+    setMcpAttachStatus(`Cannot extend: ${error.message}`, 'error');
+  }
+  await loadMcpAttachments();
 }
 
 async function fetchMcpAttachmentConfig(attachId) {
@@ -6767,53 +5603,100 @@ async function fetchMcpAttachmentConfig(attachId) {
   showMcpAttachDraft({
     attachId,
     config: result.config,
-    command: result.command || '',
+    steps: ProbexAgentAccess.setupSteps(result),
   });
   return result;
 }
 
-async function copyMcpAttachDraftJson() {
-  if (!state.mcpAttachDraft?.config) {
-    const first = (state.mcpAttachments || [])[0];
-    if (!first) {
-      setMcpAttachStatus('Generate a config first.', 'error');
-      return;
-    }
-    try {
-      await fetchMcpAttachmentConfig(first.attachId);
-    } catch (error) {
-      setMcpAttachStatus(`Could not read config: ${error.message}`, 'error');
-      return;
-    }
-  }
-  writeClipboardText(JSON.stringify(state.mcpAttachDraft.config, null, 2));
-  setMcpAttachStatus('Config JSON copied.', 'ok');
-}
-
-function copyMcpAttachCommand() {
-  let command = state.mcpAttachDraft?.command || '';
-  if (!command) {
-    const first = (state.mcpAttachments || [])[0];
-    command = first?.command || '';
-  }
-  if (!command) {
-    setMcpAttachStatus('Generate a config first.', 'error');
-    return;
-  }
-  if (els.mcpAttachCommand && !els.mcpAttachCommand.value) {
-    els.mcpAttachCommand.value = command;
-  }
-  writeClipboardText(command);
-  setMcpAttachStatus('Command copied.', 'ok');
-}
-
-async function copyMcpAttachmentConfig(attachId) {
+async function copyMcpAttachmentHandover(attachId) {
   try {
     await fetchMcpAttachmentConfig(attachId);
-    writeClipboardText(JSON.stringify(state.mcpAttachDraft.config, null, 2));
-    setMcpAttachStatus(`Config for ${attachId} copied.`, 'ok');
+    const step = handoverStep(state.mcpAttachDraft);
+    if (!step) throw new Error('no hand-over text');
+    writeClipboardText(step.text);
+    setMcpAttachStatus(`Copied the hand-over for ${state.agentLabels[attachId] || attachId}; paste it into the agent.`, 'ok');
   } catch (error) {
-    setMcpAttachStatus(`Could not read config: ${error.message}`, 'error');
+    setMcpAttachStatus(`Cannot read the setup: ${error.message}`, 'error');
+  }
+}
+
+async function revokeAllMcpAttachments() {
+  const attachments = [...(state.mcpAttachments || [])];
+  for (const attachment of attachments) {
+    try {
+      await requestJson(`/api/mcp/attach/${encodeURIComponent(attachment.attachId)}`, { method: 'DELETE' });
+    } catch (error) {
+      setMcpAttachStatus(`Revoke failed: ${error.message}`, 'error');
+    }
+  }
+  showMcpAttachDraft(null);
+  await loadMcpAttachments();
+  if (attachments.length) setMcpAttachStatus(`Revoked ${plural(attachments.length, 'agent')}.`, 'ok');
+}
+
+// ── Agent activity → AI Trace ─────────────────────────────────────────
+
+async function loadAgentActivity() {
+  try {
+    const result = await requestJson(`/api/mcp/activity?since=${state.agentTraceSeq}`);
+    ingestAgentActivity(Array.isArray(result.entries) ? result.entries : []);
+  } catch (_) { /* the trace is an aid; the panel still works without it */ }
+}
+
+/**
+ * Every step an external agent takes is written to the AI Trace once, in
+ * order: the initial fetch and the live stream overlap, so `seq` dedupes.
+ */
+function ingestAgentActivity(entries) {
+  const fresh = entries
+    .filter((entry) => typeof entry.seq === 'number' && entry.seq > state.agentTraceSeq)
+    .map((entry) => ({ ...entry, agentId: entry.agentId || entry.attachId || '' }))
+    .sort((a, b) => a.seq - b.seq);
+  for (const entry of fresh) {
+    if (entry.seq <= state.agentTraceSeq) continue;
+    if (entry.port && entry.sessionId) state.agentSessionPorts[entry.sessionId] = String(entry.port);
+    if (entry.type === 'agent.attached') {
+      if (entry.label) state.agentLabels[entry.agentId] = entry.label;
+      Object.assign(state.agentPortNotes, entry.notes || {});
+    }
+    appendAiTrace(ProbexAgentAccess.traceText(entry, agentActivityContext()));
+    state.agentTraceSeq = entry.seq;
+  }
+}
+
+/** An event about an external agent: the activity log, the lists, and what the human must see. */
+function handleExternalAgentEvent(payload) {
+  switch (payload.type) {
+    case 'agent.attached':
+    case 'agent.mode_changed':
+    case 'agent.extended':
+      return true;
+    case 'agent.detached':
+      if (payload.reason === 'tunnel_closed') {
+        if (state.mcpAttachDraft?.attachId === payload.attachId) showMcpAttachDraft(null);
+        setMcpAttachStatus('The SSH session carrying the tunnel ended, so its access was revoked. Reconnect SSH and authorise again.', 'error');
+      }
+      return true;
+    case 'agent.command':
+      if (payload.command) appendTerminal(`[ai] ${String(payload.command)}`);
+      return true;
+    case 'agent.command_failed':
+      appendTerminal(`[app] AI 命令写入失败：${payload.command || ''}`);
+      return true;
+    case 'agent.command_denied':
+      appendTerminal(`[app] AI 命令被拒绝：${payload.command || ''}`);
+      return true;
+    case 'agent.confirm_request':
+      revealAgentAccess();
+      renderAgentConfirmCard(payload, {
+        host: els.aaApprovals,
+        who: ProbexAgentAccess.agentName(payload.agentId, state.agentLabels),
+        onClose: renderAgentStatus,
+      });
+      renderAgentStatus();
+      return true;
+    default:
+      return false;
   }
 }
 
@@ -7179,7 +6062,6 @@ async function captureSessionLog() {
   const captureBtn = els.captureSessionBtn;
   if (!state.sessionId) {
     appendTerminal('[app] No active session — connect a serial port first.');
-    addChatMessage({ role: 'system', meta: 'capture', content: 'No active session to capture. Connect a serial port first.' });
     return;
   }
   appendTerminal(`[app] Capturing session ${state.sessionId}…`);
@@ -7196,11 +6078,9 @@ async function captureSessionLog() {
     console.log('[captureSessionLog] captured, lineCount:', payload.lineCount);
     appendTerminal(`[app] Captured ${payload.lineCount} lines -> ${payload.outputPath}`);
     updateSummary('Capture', `${payload.lineCount} lines`, payload.outputPath);
-    addChatMessage({ role: 'system', meta: 'capture', content: `Captured ${payload.lineCount} lines to ${payload.outputPath}` });
   } catch (error) {
     console.error('[captureSessionLog] error:', error.message);
     appendTerminal(`[app] Capture failed: ${error.message}`);
-    addChatMessage({ role: 'system', meta: 'error', content: `Capture failed: ${error.message}` });
   } finally {
     if (captureBtn) {
       captureBtn.disabled = false;
@@ -7220,13 +6100,11 @@ async function closeSession() {
     await requestJson(`/api/sessions/${encodeURIComponent(state.sessionId)}`, { method: 'DELETE' });
     appendTerminal(`[app] session closed: ${state.sessionId}`);
     state.sessionId = '';
-    resetAgentDriveAuthorization();
     // No active session means no stream to monitor. This path leaves the
     // terminal buffer in place, so the hits stay jumpable — only tracking stops.
     logMonitorStopForSession('session closed');
     autoReplyStopForSession('session closed');
     updateFooterStatus();
-    addChatMessage({ role: 'system', meta: 'session', content: 'Session closed.' });
     await refreshSessions();
   } catch (error) {
     appendTerminal(`[app] close session failed: ${error.message}`);
@@ -7249,12 +6127,6 @@ async function scanCurrentLog() {
     // the panel that can hold it, not only in the one-line summary.
     openAnalysisDock('scan');
     updateAnalysisBadges();
-    if (Array.isArray(payload.events) && payload.events.length) {
-      const preview = payload.events.slice(0, 3).map((event) => `- ${event.name} @ line ${event.lineNumber}`).join('\n');
-      addChatMessage({ role: 'assistant', meta: 'scan', markdown: true, content: `Detected **${payload.events.length}** known patterns:\n\n\`\`\`text\n${preview}\n\`\`\`` });
-    } else {
-      addChatMessage({ role: 'assistant', meta: 'scan', content: `Scanned ${payload.scannedLines || 0} lines. No known failures.` });
-    }
   } catch (error) {
     appendTerminal(`[app] scan log failed: ${error.message}`);
     appendAiTrace(`[ai] scan failed: ${error.message}`);
@@ -7319,7 +6191,6 @@ async function openInAnalysis() {
     // "Focus Analysis" means show me the analysis, so the panel opens on the
     // view that carries the trace rather than changing the workspace behind it.
     openAnalysisDock('ai');
-    addChatMessage({ role: 'assistant', meta: 'analysis', content: `Analysis ${payload.analysisId} focused with ${payload.contextIds.length} contexts.` });
   } catch (error) {
     appendTerminal(`[app] open analysis failed: ${error.message}`);
   }
@@ -9063,10 +7934,6 @@ async function loadProfile() {
     applyExportProfile(state.profile.exports || {});
     applyAppSettings(state.profile.settings || {});
     applyEditorPrefs(state.profile.editor || {});
-    void (async () => {
-      await refreshLocalModelStatus();
-      await loadAiTools({ force: true, honorDefault: true });
-    })();
     qcMigrateProfile();
     renderQuickCommands();
   } catch (error) {
@@ -9146,8 +8013,16 @@ function setAppTheme(value, { persist = true } = {}) {
   if (persist) void saveProfile();
 }
 
+function setAppLanguage(value, { persist = true } = {}) {
+  const language = window.probexI18n.apply(value);
+  state.profile.settings.language = language;
+  if (els.settingLanguage) els.settingLanguage.value = language;
+  if (persist) void saveProfile();
+}
+
 function applyAppSettings(settingsProfile) {
   setAppTheme(settingsProfile?.theme, { persist: false });
+  setAppLanguage(settingsProfile?.language, { persist: false });
   const autoOpenAt = settingsProfile?.autoOpenAtPanel !== false;
   const atPanelVisible = settingsProfile?.atPanelVisible === true;
   setAtPanelVisible(atPanelVisible);
@@ -9174,23 +8049,6 @@ function applyAppSettings(settingsProfile) {
   if (els.settingTrackReportDir) { els.settingTrackReportDir.value = String(settingsProfile?.trackReportDir || ''); }
   const dragStageMb = clampExplorerDragStageMb(settingsProfile?.explorerDragStageMb);
   if (els.settingExplorerDragStageMb) { els.settingExplorerDragStageMb.value = String(dragStageMb); }
-  if (els.settingLocalModelEndpoint) {
-    els.settingLocalModelEndpoint.value = String(settingsProfile?.localModelBaseUrl || 'http://127.0.0.1:11434');
-  }
-  if (els.settingLocalModelName) {
-    const modelName = String(settingsProfile?.localModelName || '');
-    els.settingLocalModelName.innerHTML = '<option value="">No local models detected</option>';
-    if (modelName) {
-      const option = document.createElement('option');
-      option.value = modelName;
-      option.textContent = modelName;
-      els.settingLocalModelName.appendChild(option);
-      els.settingLocalModelName.value = modelName;
-    }
-  }
-  if (els.settingLocalModelDefault) {
-    els.settingLocalModelDefault.checked = settingsProfile?.useOllamaByDefault === true;
-  }
   // The sidebar is a menu of headers on every load, including a config import
   // that reaches applyAppSettings a second time. updateMasterCollapseButton()
   // used to ride along inside applySidebarCollapseState, so it has to be called
@@ -9248,6 +8106,7 @@ function readExportProfile() {
 function readAppSettings() {
   return {
     theme: normalizeAppTheme(state.profile.settings?.theme),
+    language: window.probexI18n.normalize(state.profile.settings?.language),
     autoOpenAtPanel: Boolean(els.settingAutoOpenAtPanel?.checked ?? true),
     atPanelVisible: Boolean(state.atPanelVisible),
     scrollback: clampScrollback(els.settingScrollback?.value ?? state.profile.settings?.scrollback),
@@ -9263,13 +8122,10 @@ function readAppSettings() {
     explorerDragStageMb: clampExplorerDragStageMb(
       els.settingExplorerDragStageMb?.value ?? state.profile.settings?.explorerDragStageMb
     ),
-    localModelBaseUrl: String(
-      els.settingLocalModelEndpoint?.value ?? state.profile.settings?.localModelBaseUrl ?? 'http://127.0.0.1:11434'
-    ).trim(),
-    localModelName: String(
-      els.settingLocalModelName?.value ?? state.profile.settings?.localModelName ?? ''
-    ).trim(),
-    useOllamaByDefault: Boolean(els.settingLocalModelDefault?.checked ?? state.profile.settings?.useOllamaByDefault),
+    // No longer editable here; carried through so a save does not wipe them.
+    localModelBaseUrl: String(state.profile.settings?.localModelBaseUrl ?? 'http://127.0.0.1:11434').trim(),
+    localModelName: String(state.profile.settings?.localModelName ?? '').trim(),
+    useOllamaByDefault: Boolean(state.profile.settings?.useOllamaByDefault),
     // The Analysis dock remembers whether it was open and how tall. Both are
     // read from state, not from the DOM: the height lives in a grid track and
     // the open flag in the `hidden` attribute, and neither is an input value.
@@ -10096,6 +8952,7 @@ function renderModalRecents() {
   var items = (state.recentSessions || []).filter(function (entry) {
     return String(entry.type || '').toLowerCase() === currentType;
   }).slice(0, 5);
+  placeModalRecents(currentType);
   if (!items.length) {
     nsModal.recentWrap.classList.add('hidden');
     return;
@@ -10113,6 +8970,9 @@ function renderModalRecents() {
       var userHost = (entry.username ? entry.username + '@' : '') + (entry.host || '');
       var sshPort = entry.sshPort || 22;
       label = escapeHtml(userHost) + (sshPort !== 22 ? ':' + sshPort : '');
+      isSelected = Boolean(nsModal.sshHost && entry.host && nsModal.sshHost.value.trim() === entry.host
+        && String(nsModal.sshPort ? nsModal.sshPort.value : 22) === String(sshPort)
+        && (nsModal.sshUser ? nsModal.sshUser.value.trim() : '') === (entry.username || ''));
     } else if (type === 'telnet') {
       label = escapeHtml(entry.host || '') + ':' + (entry.telnetPort || 23);
     } else if (type === 'rdp') {
@@ -10128,6 +8988,21 @@ function renderModalRecents() {
       selectModalRecent(key);
     });
   });
+}
+
+// One Recent block serves every tab: after the port list on Serial, at the top
+// of the form elsewhere, so a saved host is one click instead of retyping it.
+function placeModalRecents(type) {
+  var wrap = nsModal.recentWrap;
+  var host = document.getElementById('ns-' + type + '-fields');
+  if (!wrap || !host || typeof host.insertBefore !== 'function') return;
+  if (type === 'serial' && nsModal.portList && nsModal.portList.parentNode === host) {
+    if (wrap.parentNode !== host || wrap.previousElementSibling !== nsModal.portList) {
+      host.insertBefore(wrap, nsModal.portList.nextSibling);
+    }
+  } else if (wrap.parentNode !== host || host.firstChild !== wrap) {
+    host.insertBefore(wrap, host.firstChild);
+  }
 }
 
 function selectModalRecent(dedupKey) {
@@ -10262,11 +9137,11 @@ async function saveEditedRecentSession(options = {}) {
     renderHomeViewIfActive();
     if (options.close !== false) closeNewSessionModal();
     if (options.report !== false) {
-      addChatMessage({ role: 'system', meta: 'session', content: `Saved session parameters: ${recentEntryLabels(entry).name}` });
+      appendTerminal(`[app] Saved session parameters: ${recentEntryLabels(entry).name}`);
     }
     return true;
   } catch (error) {
-    addChatMessage({ role: 'system', meta: 'session error', content: `Save session parameters failed: ${error.message}` });
+    appendTerminal(`[app] Save session parameters failed: ${error.message}`);
     return false;
   }
 }
@@ -10414,11 +9289,11 @@ async function connectTelnetFromModal() {
   closeNewSessionModal();
   try {
     const result = await requestJson('/api/telnet/connect', { method: 'POST', body });
-    addChatMessage({ role: 'system', meta: 'telnet', content: `Telnet connected: ${host}. Session: ${result.sessionId}` });
+    appendTerminal(`[app] Telnet connected: ${host}. Session: ${result.sessionId}`);
     await refreshSessions();
     activateSessionById(result.sessionId);
   } catch (err) {
-    addChatMessage({ role: 'system', meta: 'telnet error', content: `Telnet connect failed: ${err.message}` });
+    appendTerminal(`[app] Telnet connect failed: ${err.message}`);
   }
 }
 
@@ -10437,12 +9312,9 @@ async function launchRdpFromModal() {
 
   try {
     const result = await requestJson('/api/rdp/preview', { method: 'POST', body });
-    addChatMessage({
-      role: 'system', meta: 'rdp',
-      content: `RDP client command:\n\`\`\`\n${result.clientCommand}\n\`\`\`\n\nCopy and run this command in your terminal to connect.`
-    });
+    appendTerminal(`[app] RDP client command (run it in your terminal to connect): ${result.clientCommand}`);
   } catch (err) {
-    addChatMessage({ role: 'system', meta: 'rdp error', content: `RDP preview failed: ${err.message}` });
+    appendTerminal(`[app] RDP preview failed: ${err.message}`);
   }
 }
 
@@ -10499,7 +9371,7 @@ async function connectSshFromModal() {
       state.sessionsCache.push(result);
     }
     activateSessionById(result.sessionId);
-    addChatMessage({ role: 'system', meta: 'ssh', content: `SSH session created: ${host}:${body.port}. Session: ${result.sessionId}` });
+    appendTerminal(`[app] SSH session created: ${host}:${body.port}. Session: ${result.sessionId}`);
     await refreshSessions();
     // Auto-switch to explorer sidebar for SSH sessions. Idempotent on purpose:
     // this is a side effect of connecting, so an already-open explorer must not
@@ -10507,7 +9379,7 @@ async function connectSshFromModal() {
     const session = (state.sessionsCache || []).find((item) => item.sessionId === result.sessionId);
     void refreshExplorerForSshSession(session);
   } catch (err) {
-    addChatMessage({ role: 'system', meta: 'ssh error', content: `SSH connect failed: ${err.message}` });
+    appendTerminal(`[app] SSH connect failed: ${err.message}`);
   }
 }
 
@@ -10541,7 +9413,6 @@ async function importScriptFromFile(event) {
       els.scriptLines.value = text;
     }
     appendTerminal(`[app] script loaded from file: ${file.name}`);
-    addChatMessage({ role: 'system', meta: 'script', content: `Loaded script file: ${file.name}` });
   } catch (error) {
     appendTerminal(`[app] failed to load script file: ${error.message}`);
   } finally {
@@ -10693,7 +9564,6 @@ async function exportAiPrompt() {
     });
     downloadTextFile(payload.prompt || '', `probex-prompt-${timeStampForFile()}.md`, 'text/markdown;charset=utf-8');
     appendAiTrace(`[ai] prompt exported (${payload.lineCount} lines)`);
-    addChatMessage({ role: 'system', meta: 'ai export', content: 'AI prompt exported to local file.' });
   } catch (error) {
     appendTerminal(`[app] export prompt failed: ${error.message}`);
   } finally {
@@ -10730,7 +9600,7 @@ async function importContextsFromDrop(event) {
     }
   }
   if (importedCount > 0) {
-    addChatMessage({ role: 'system', meta: 'context', content: `Imported ${importedCount} context file(s).` });
+    appendTerminal(`[app] Imported ${importedCount} context file(s).`);
     await refreshContexts();
   }
 }
@@ -11295,7 +10165,7 @@ function initQcManageModal() {
           const imported = JSON.parse(reader.result);
           qcImportCommands(imported);
         } catch (err) {
-          addChatMessage({ role: 'system', meta: 'qc import', content: `Import failed: ${err.message}` });
+          appendTerminal(`[app] Quick command import failed: ${err.message}`);
         }
       };
       reader.readAsText(file);
@@ -11443,7 +10313,7 @@ function qcExportCommands() {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
-  addChatMessage({ role: 'system', meta: 'qc export', content: `Exported ${userCmds.length} commands.` });
+  appendTerminal(`[app] Exported ${userCmds.length} quick commands.`);
 }
 
 function qcImportCommands(imported) {
@@ -11466,7 +10336,7 @@ function qcImportCommands(imported) {
   saveProfile().catch(() => {});
   renderQuickCommands();
   qcRenderManageList();
-  addChatMessage({ role: 'system', meta: 'qc import', content: `Imported ${added} new, ${updated} updated commands.` });
+  appendTerminal(`[app] Imported ${added} new, ${updated} updated quick commands.`);
 }
 
 function connectSocket() {
@@ -11563,9 +10433,6 @@ async function handleSocketMessage(payload) {
       && payload.sessionId === state.sessionId
       && Date.now() > state.suppressReconnectUntil) {
       state.sessionId = '';
-      // The port this grant was for is gone, so the grant goes with it. The
-      // task itself is the server's to end; it reports back as `agent.ended`.
-      resetAgentDriveAuthorization();
       // The monitored port went away — a yanked cable, a device that reset, a
       // failure. Nothing is arriving from it any more, so tracking has to stop
       // rather than sit at "Active" against a stream that no longer exists. The
@@ -11579,9 +10446,9 @@ async function handleSocketMessage(payload) {
     // connect/disconnect/delete. Coalesce them into a single refresh.
     refreshSessionsDebounced();
     updateFooterStatus();
-    if (isMcpAttachModalOpen()) {
+    if (!state.aiPanelCollapsed) {
       // An attachment is only valid while its session is connected; the server
-      // detaches it on close, and this keeps the modal from promising access
+      // detaches it on close, and this keeps the panel from promising access
       // to a port that just went away.
       renderMcpAttachSession();
       void loadMcpAttachments();
@@ -11614,35 +10481,7 @@ async function handleSocketMessage(payload) {
   }
   if (payload.type === 'failure.detected' && payload.pattern) {
     var p = payload.pattern;
-    addChatMessage({
-      role: 'system',
-      meta: 'failure',
-      content: '⚠️ Detected **' + escapeHtml(p.name || 'Unknown') + '**' +
-        (p.lineNumber ? ' at line ' + p.lineNumber : '') + '\n\n' +
-        '`' + escapeHtml(p.line || '') + '`\n\n' +
-        '<button class="analyze-failure-btn" data-event="' + encodeURIComponent(JSON.stringify(p)) + '">' + iconMarkup('zap') + 'Ask AI to analyze</button>',
-      markdown: true,
-    });
-    // Bind the button after DOM insertion
-    setTimeout(function () {
-      var btn = document.querySelector('.analyze-failure-btn[data-event]');
-      if (btn && !btn._bound) {
-        btn._bound = true;
-        btn.addEventListener('click', function () {
-          var eventData;
-          try { eventData = JSON.parse(decodeURIComponent(btn.getAttribute('data-event') || '{}')); } catch (e) { eventData = {}; }
-          if (els.aiQuestionInput) {
-            els.aiQuestionInput.value = 'I detected a ' + (eventData.name || 'failure') +
-              ' at line ' + (eventData.lineNumber || '?') +
-              ': ' + (eventData.line || '') +
-              '. What is this and how do I fix it?';
-          }
-          focusAiInput();
-          // Remove the button to prevent duplicate clicks
-          btn.remove();
-        });
-      }
-    }, 50);
+    appendAiTrace('[event] ' + (p.name || 'Unknown') + (p.lineNumber ? ' at line ' + p.lineNumber : '') + ': ' + (p.line || ''));
   }
 }
 
@@ -11970,6 +10809,7 @@ async function refreshDrawerSessions() {
     renderRecentDrawerSessions();
     renderSessionControls(sessions);
     updateFooterStatus();
+    renderMcpAttachSession();
   } catch (error) {
     console.error('[refreshDrawerSessions]', error.message);
   }
@@ -12211,11 +11051,11 @@ async function duplicateSession(sessionId) {
     };
   try {
     const result = await requestJson(`/api/${type}/connect`, { method: 'POST', body });
-    addChatMessage({ role: 'system', meta: type, content: `Duplicated ${type}://${session.host}. Session: ${result.sessionId}` });
+    appendTerminal(`[app] Duplicated ${type}://${session.host}. Session: ${result.sessionId}`);
     await refreshSessions();
     selectSessionForView(result.sessionId);
   } catch (error) {
-    addChatMessage({ role: 'system', meta: `${type} error`, content: `Duplicate failed: ${error.message}` });
+    appendTerminal(`[app] Duplicate failed: ${error.message}`);
   }
 }
 
@@ -12419,6 +11259,17 @@ function recentEntryLabels(entry) {
   return { name: entry.port || entry.host || '', meta: '', icon: 'link' };
 }
 
+/** The Assistant card says how many outside agents may currently reach a port. */
+function renderHomeAssistantCard() {
+  const count = Array.isArray(state.mcpAttachments) ? state.mcpAttachments.length : 0;
+  if (els.homeAssistantStatus) {
+    els.homeAssistantStatus.textContent = count
+      ? `${count} external agent${count === 1 ? '' : 's'} attached`
+      : 'External agents · none attached';
+  }
+  els.homeAssistantDot?.classList.toggle('on', count > 0);
+}
+
 /**
  * Repaints the quick-navigation start view from state: the version line, the
  * two status cards and the recent-session list. Called on entering the view
@@ -12429,14 +11280,7 @@ function renderHomeView() {
   if (els.homeVersion) {
     els.homeVersion.textContent = 'v' + (window.probexDesktop?.appVersion || '—');
   }
-  // The Assistant card says what answering will use: a downloaded local model
-  // when one is selected in Settings, the bundled agent otherwise. The dot is
-  // lit only for the local model, matching the settings page's own framing.
-  const modelName = String(state.profile?.settings?.localModelName || '');
-  if (els.homeAssistantStatus) {
-    els.homeAssistantStatus.textContent = modelName ? `Local model · ${modelName}` : 'Bundled agent · ready';
-  }
-  els.homeAssistantDot?.classList.toggle('on', Boolean(modelName));
+  renderHomeAssistantCard();
   const portCount = state.portCatalog ? state.portCatalog.size : 0;
   if (els.homePortsStatus) {
     els.homePortsStatus.textContent = portCount === 1 ? '1 port detected' : `${portCount} ports detected`;
@@ -12489,8 +11333,7 @@ function renderHomeViewIfActive() {
 function bindHomeView() {
   els.homeNewSessionBtn?.addEventListener('click', () => void openNewSessionModal());
   els.homeAssistantCard?.addEventListener('click', () => {
-    if (state.aiPanelCollapsed) toggleConsolePanel();
-    els.aiQuestionInput?.focus();
+    revealAgentAccess();
   });
   els.homePortsCard?.addEventListener('click', () => void refreshPorts());
   els.homeNavList?.addEventListener('click', (event) => {
@@ -12566,14 +11409,14 @@ async function reconnectFromRecent(key) {
         getPty: entry.getPty !== false,
       };
       var result = await requestJson('/api/ssh/connect', { method: 'POST', body: body });
-      addChatMessage({ role: 'system', meta: 'ssh', content: 'SSH reconnected: ' + entry.host + '. Session: ' + result.sessionId });
+      appendTerminal('[app] SSH reconnected: ' + entry.host + '. Session: ' + result.sessionId);
       await refreshSessions();
       selectSessionForView(result.sessionId);
       // Auto-switch to explorer sidebar for SSH reconnects (idempotent).
       var sess = (state.sessionsCache || []).find(function(s) { return s.sessionId === result.sessionId; });
       void refreshExplorerForSshSession(sess);
     } catch (err) {
-      addChatMessage({ role: 'system', meta: 'ssh error', content: 'SSH reconnect failed: ' + err.message });
+      appendTerminal('[app] SSH reconnect failed: ' + err.message);
     }
   } else if (entry.type === 'telnet') {
     try {
@@ -12588,11 +11431,11 @@ async function reconnectFromRecent(key) {
         encoding: entry.encoding || 'utf-8',
       };
       var result = await requestJson('/api/telnet/connect', { method: 'POST', body: body });
-      addChatMessage({ role: 'system', meta: 'telnet', content: 'Telnet reconnected: ' + entry.host + '. Session: ' + result.sessionId });
+      appendTerminal('[app] Telnet reconnected: ' + entry.host + '. Session: ' + result.sessionId);
       await refreshSessions();
       selectSessionForView(result.sessionId);
     } catch (err) {
-      addChatMessage({ role: 'system', meta: 'telnet error', content: 'Telnet reconnect failed: ' + err.message });
+      appendTerminal('[app] Telnet reconnect failed: ' + err.message);
     }
   }
 }
@@ -12715,10 +11558,8 @@ async function captureDeviceCard(sessionId) {
     });
     appendTerminal(`[app] Captured ${payload.lineCount} lines -> ${payload.outputPath}`);
     updateSummary('Capture', `${payload.lineCount} lines`, payload.outputPath);
-    addChatMessage({ role: 'system', meta: 'capture', content: `Captured ${payload.lineCount} lines to ${payload.outputPath}` });
   } catch (error) {
     appendTerminal(`[app] Capture failed: ${error.message}`);
-    addChatMessage({ role: 'system', meta: 'error', content: `Capture failed: ${error.message}` });
   }
 }
 
@@ -14116,6 +12957,76 @@ function setUsbTreeStatus() {
   if (els.usbTreeHeadStatus) els.usbTreeHeadStatus.textContent = text;
 }
 
+// Function-scoped rather than module consts: the boot sequence calls the init
+// before this part of the file has been evaluated.
+function usbSplitLimits() {
+  return { storageKey: 'probex.usbTree.listWidth', listMin: 220, detailMin: 260 };
+}
+
+// The list width is a pixel value clamped to what the split can hold, so a
+// width saved on a wide window cannot squeeze the detail pane off a narrow one.
+function clampUsbListWidth(width, total) {
+  const limits = usbSplitLimits();
+  const max = Math.max(limits.listMin, total - limits.detailMin);
+  return Math.round(Math.min(max, Math.max(limits.listMin, width)));
+}
+
+function setUsbListWidth(width, persist) {
+  const split = els.usbTreeSplitHandle?.parentElement;
+  if (!split) return;
+  if (width == null) {
+    split.style.removeProperty('--usb-list-w');
+    if (persist) window.localStorage?.removeItem(usbSplitLimits().storageKey);
+    return;
+  }
+  const total = split.getBoundingClientRect().width;
+  const next = total > 0 ? clampUsbListWidth(width, total) : Math.round(width);
+  split.style.setProperty('--usb-list-w', next + 'px');
+  if (persist) window.localStorage?.setItem(usbSplitLimits().storageKey, String(next));
+}
+
+function initUsbSplitResize() {
+  const handle = els.usbTreeSplitHandle;
+  const list = els.usbTreeList;
+  if (!handle || !list) return;
+  const stored = Number(window.localStorage?.getItem(usbSplitLimits().storageKey));
+  if (Number.isFinite(stored) && stored > 0) setUsbListWidth(stored, false);
+
+  let dragging = false;
+  let startX = 0;
+  let startW = 0;
+  handle.addEventListener('mousedown', function (event) {
+    dragging = true;
+    startX = event.clientX;
+    startW = list.getBoundingClientRect().width;
+    handle.classList.add('is-dragging');
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    event.preventDefault();
+  });
+  document.addEventListener('mousemove', function (event) {
+    if (!dragging) return;
+    setUsbListWidth(startW + event.clientX - startX, false);
+  });
+  document.addEventListener('mouseup', function () {
+    if (!dragging) return;
+    dragging = false;
+    handle.classList.remove('is-dragging');
+    document.body.style.cursor = '';
+    document.body.style.userSelect = '';
+    setUsbListWidth(list.getBoundingClientRect().width, true);
+  });
+  handle.addEventListener('dblclick', function () { setUsbListWidth(null, true); });
+  handle.addEventListener('keydown', function (event) {
+    const step = event.shiftKey ? 64 : 16;
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      const width = list.getBoundingClientRect().width;
+      setUsbListWidth(width + (event.key === 'ArrowLeft' ? -step : step), true);
+      event.preventDefault();
+    }
+  });
+}
+
 function usbFilterMatches(node, needle) {
   if (!needle) return true;
   const haystack = [
@@ -14537,6 +13448,27 @@ function renderUsbNodeDetail(node) {
       + '<div class="usb-fields">' + fields + '</div></div>');
   }
 
+  // A composite device has no function of its own; what it offers is the list
+  // of its interfaces, each with its port or netdev and what it was judged to be.
+  if (summary && (summary.interfaces || []).length) {
+    const rows = summary.interfaces.map(function (iface) {
+      const endpoints = (iface.tty || []).concat(iface.net || []).join(' ') || (iface.driver ? '—' : '无驱动');
+      const weak = iface.role_confidence && iface.role_confidence !== 'high';
+      const role = iface.role_label
+        ? escapeHtml(iface.role_label) + (weak ? ' · ' + escapeHtml(usbConfidenceText(iface.role_confidence)) : '')
+        : '';
+      return '<li data-usb-node="' + escapeHtml(iface.id) + '">'
+        + '<b>If ' + escapeHtml(iface.number != null ? String(iface.number) : '?') + '</b> '
+        + escapeHtml(endpoints) + (role ? ' · ' + role : '')
+        + (iface.name ? ' · ' + escapeHtml(iface.name) : '')
+        + (iface.driver ? ' · driver=' + escapeHtml(iface.driver) : '')
+        + '</li>';
+    }).join('');
+    sections.push('<div class="usb-section"><div class="usb-section-title">接口 '
+      + '<span class="usb-field-note">' + summary.interfaces.length + '</span></div>'
+      + '<ul class="usb-basis">' + rows + '</ul></div>');
+  }
+
   (node.roles || []).forEach(function (role) {
     const basis = (role.basis || []).map(function (line) {
       return '<li>' + escapeHtml(line) + '</li>';
@@ -14672,10 +13604,15 @@ function bindUsbTree() {
   // modal and port picker rather than opening a port from this page.
   els.usbTreeDetailBody?.addEventListener('click', function (event) {
     const button = event.target.closest('[data-usb-open]');
-    if (!button) return;
+    if (!button) {
+      const target = event.target.closest('[data-usb-node]');
+      if (target) void selectUsbNode(target.getAttribute('data-usb-node'));
+      return;
+    }
     void openSessionOnUsbPort(button.getAttribute('data-usb-open'));
   });
 
+  initUsbSplitResize();
   els.usbTreeRefresh?.addEventListener('click', function () { void loadUsbTree(true); });
   els.usbTreeViewDevices?.addEventListener('click', function () { setUsbTreeView('devices'); });
   els.usbTreeViewTopology?.addEventListener('click', function () { setUsbTreeView('topology'); });
@@ -14779,9 +13716,6 @@ function updateFooterStatus() {
   }
   updateTerminalSessionBadge();
   updateExplorerCloseButton();
-  // The port hold is per-session, so switching sessions has to re-evaluate it.
-  // This is the one place every session change already passes through.
-  updateAgentDriveUi();
 }
 
 function updateExplorerCloseButton() {
@@ -16475,7 +15409,7 @@ function hideLineContextMenu() {
 
 // Commits a one-line range, replacing whatever was selected: this is the way to
 // start a fresh selection (shift-click then extends it) and to hand a single
-// line to Copy / Build AI Prompt.
+// line to Copy / Export AI Prompt.
 function selectSingleLine(lineNo) {
   const max = terminalLineCount();
   if (!max) {
@@ -17215,6 +16149,10 @@ function toggleConsolePanel() {
     }
   }
 
+  if (!state.aiPanelCollapsed) {
+    void refreshAgentAccess();
+  }
+
   // Re-fit xterm terminals so they fill the reclaimed space.
   fitAllTerminals();
 }
@@ -17312,7 +16250,6 @@ function getPaletteCommands() {
     // ── Data / Analysis ───────────────────────────────────────────────────
     { id: 'capture', title: 'Capture Session Log', description: 'Save current buffer to file', action: () => void captureSessionLog() },
     { id: 'export-log', title: 'Export Terminal Log', description: 'Export terminal log to file', action: () => void exportTerminalLog() },
-    { id: 'ai', title: 'Build AI Prompt', description: 'Generate AI response from logs', action: () => void buildPrompt() },
     { id: 'export-ai', title: 'Export AI Prompt File', description: 'Download markdown prompt for external AI', action: () => void exportAiPrompt() },
     { id: 'scan', title: 'Scan Log for Failures', description: 'Run pattern matching analysis', shortcut: 'Ctrl+Shift+S', action: () => void scanCurrentLog() },
     { id: 'monitor-toggle', title: 'Toggle Log Monitor', description: 'Start/stop keyword monitoring', shortcut: 'Ctrl+Shift+M', action: () => logMonitorToggle() },
@@ -17428,98 +16365,6 @@ function runPaletteCommand(commandId) {
   }
   closeCommandPalette();
   item.action();
-}
-
-function addChatMessage({ role = 'assistant', meta = '', content = '', markdown = false }) {
-  if (!els.chatThread) {
-    return null;
-  }
-  const bubble = document.createElement('article');
-  bubble.className = `chat-bubble ${role}`;
-  const metaEl = document.createElement('div');
-  metaEl.className = 'bubble-meta';
-  metaEl.textContent = meta || role;
-  const contentEl = document.createElement('div');
-  contentEl.className = 'bubble-content';
-  contentEl.innerHTML = markdown ? renderRichMarkdown(content) : `<p>${escapeHtml(content)}</p>`;
-  bubble.append(metaEl, contentEl);
-  els.chatThread.appendChild(bubble);
-  scrollChatToEnd();
-  return { bubble, contentEl };
-}
-
-async function streamAssistantMarkdown(markdownText) {
-  const output = addChatMessage({ role: 'assistant', meta: 'ai response', content: '', markdown: true });
-  if (!output) {
-    return;
-  }
-  const { bubble, contentEl } = output;
-  bubble.classList.add('streaming');
-  const full = String(markdownText || '');
-  let cursor = 0;
-  const step = Math.max(18, Math.round(full.length / 48));
-  while (cursor < full.length) {
-    cursor = Math.min(full.length, cursor + step);
-    contentEl.innerHTML = renderRichMarkdown(full.slice(0, cursor));
-    scrollChatToEnd();
-    await delay(14);
-  }
-  bubble.classList.remove('streaming');
-}
-
-function renderRichMarkdown(text) {
-  const source = String(text || '');
-  const codeRe = /```([a-zA-Z0-9_-]+)?\n([\s\S]*?)```/g;
-  let html = '';
-  let cursor = 0;
-  let match;
-
-  while ((match = codeRe.exec(source)) !== null) {
-    html += paragraphsHtml(source.slice(cursor, match.index));
-    const language = (match[1] || 'text').toLowerCase();
-    html += codeBlockHtml(language, match[2] || '');
-    cursor = match.index + match[0].length;
-  }
-  html += paragraphsHtml(source.slice(cursor));
-  return html || '<p></p>';
-}
-
-function paragraphsHtml(text) {
-  const value = String(text || '').trim();
-  if (!value) {
-    return '';
-  }
-  return value
-    .split(/\n{2,}/)
-    .map((chunk) => `<p>${escapeHtml(chunk).replace(/\n/g, '<br>')}</p>`)
-    .join('');
-}
-
-function codeBlockHtml(language, code) {
-  return `<div class="code-block"><div class="code-head">${escapeHtml(language)}</div><pre class="code-body"><code>${highlightCode(code, language)}</code></pre></div>`;
-}
-
-function highlightCode(code, language) {
-  let escaped = escapeHtml(code);
-  escaped = escaped.replace(/(#[^\n]*)/g, '<span class="token-comment">$1</span>');
-  escaped = escaped.replace(/(\/\/[^\n]*)/g, '<span class="token-comment">$1</span>');
-  escaped = escaped.replace(/("[^"]*"|'[^']*')/g, '<span class="token-string">$1</span>');
-  escaped = escaped.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="token-number">$1</span>');
-
-  const keywordSet = language === 'python'
-    ? ['def', 'class', 'return', 'import', 'from', 'if', 'else', 'elif', 'for', 'while', 'try', 'except', 'with', 'as']
-    : language === 'json'
-      ? ['true', 'false', 'null']
-      : ['echo', 'export', 'sudo', 'npm', 'python', 'node', 'if', 'then', 'fi', 'for', 'done'];
-
-  const keywordRe = new RegExp(`\\b(${keywordSet.join('|')})\\b`, 'g');
-  return escaped.replace(keywordRe, '<span class="token-keyword">$1</span>');
-}
-
-function scrollChatToEnd() {
-  if (els.chatThread) {
-    els.chatThread.scrollTop = els.chatThread.scrollHeight;
-  }
 }
 
 // ── SMS PDU ────────────────────────────────────────────────────────────
@@ -19603,10 +18448,6 @@ function joinRemotePath(dir, name) {
   if (base === '.' || !base) return filename;
   if (base === '/') return `/${filename}`;
   return `${base.replace(/\/+$/, '')}/${filename}`;
-}
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function appendBoundedText(base, value, addNewline, maxChars) {

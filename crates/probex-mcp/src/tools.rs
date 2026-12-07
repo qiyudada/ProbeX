@@ -293,8 +293,9 @@ pub fn tool_definitions(routing: Option<&SessionRouting>) -> Vec<Value> {
         .all_targets()
         .into_iter()
         .filter(|target| !target.port.is_empty())
-        .map(|target| target.port)
+        .map(|target| target.describe())
         .collect();
+    let port_required = routing.requires_port();
     let current_port = routing.default_target().port;
     let current_session = if current_port.is_empty() {
         "the currently selected session".to_string()
@@ -315,10 +316,29 @@ pub fn tool_definitions(routing: Option<&SessionRouting>) -> Vec<Value> {
         }
         if ROUTED_ONLY.contains(&name.as_str()) {
             let mut routed = tool.clone();
-            routed["description"] = json!(format!(
-                "{} Open probeX ports available to this attachment: {available_ports}. Omit port to use {current_session}; name another listed port to select that session.",
-                tool["description"].as_str().unwrap_or("")
-            ));
+            routed["description"] = json!(if port_required {
+                format!(
+                    "{} Open probeX ports available to this attachment: {available_ports}. Several ports are authorised, so name the target port in every call.",
+                    tool["description"].as_str().unwrap_or("")
+                )
+            } else {
+                format!(
+                    "{} Open probeX ports available to this attachment: {available_ports}. Omit port to use {current_session}; name another listed port to select that session.",
+                    tool["description"].as_str().unwrap_or("")
+                )
+            });
+            if port_required {
+                routed["inputSchema"]["properties"]["port"]["description"] = json!(if name
+                    == "session_info"
+                {
+                    format!("One of {available_ports}. Omit to list the authorised ports and their notes.")
+                } else {
+                    format!("Required: one of {available_ports}.")
+                });
+                if name != "session_info" {
+                    routed["inputSchema"]["required"] = json!(["port"]);
+                }
+            }
             definitions.push(routed);
             continue;
         }
@@ -342,21 +362,35 @@ pub fn tool_definitions(routing: Option<&SessionRouting>) -> Vec<Value> {
                 "description": "Optional exact baud-rate assertion; omit to use probeX's existing session settings.",
             });
         }
+        let selection = if port_required {
+            "Several ports are authorised: always name the target port, and ask the user when unsure which one is meant.".to_string()
+        } else {
+            format!("Omit port to use {current_session}; specify another listed port to select it.")
+        };
         routed["description"] = json!(if name == "serial_send" {
             format!(
-                "Send a command through a probeX session already open on one of these ports: {available_ports}. Omit port to use {current_session}; specify another listed port to select it. This does not open or close ports. Call session_info first."
+                "Send a command through a probeX session already open on one of these ports: {available_ports}. {selection} This does not open or close ports. Call session_info first."
             )
         } else {
             format!(
-                "Capture output from a probeX session already open on one of these ports: {available_ports}. Omit port to use {current_session}; specify another listed port to select it. This does not open the port. Call session_info first."
+                "Capture output from a probeX session already open on one of these ports: {available_ports}. {selection} This does not open the port. Call session_info first."
             )
         });
         routed["inputSchema"]["properties"]["port"] = json!({
             "type": "string",
-            "description": format!(
-                "Optional target port. Omit to use {current_session}; otherwise choose one of the already-open probeX ports: {available_ports}. Other ports are refused."
-            ),
+            "description": if port_required {
+                format!("Required target port, one of the already-open probeX ports: {available_ports}. Other ports are refused.")
+            } else {
+                format!(
+                    "Optional target port. Omit to use {current_session}; otherwise choose one of the already-open probeX ports: {available_ports}. Other ports are refused."
+                )
+            },
         });
+        if port_required {
+            if let Some(required) = routed["inputSchema"]["required"].as_array_mut() {
+                required.insert(0, json!("port"));
+            }
+        }
         definitions.push(routed);
     }
     definitions

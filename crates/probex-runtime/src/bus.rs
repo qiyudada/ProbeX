@@ -8,11 +8,41 @@
 //!   the sequence gap tells it so. Evidence never travels on this bus — the
 //!   capture writer has its own lossless queue.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
 use bytes::Bytes;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
 pub const BUS_CAPACITY: usize = 8192;
+/// Agent events kept for the Assistant's activity log.
+pub const ACTIVITY_CAPACITY: usize = 2000;
+
+/// Event types that describe what an external or internal agent did to a port.
+/// They are stamped with `seq` and `ts` and kept in a bounded ring so a panel
+/// opened after the fact can show the whole story; the durable record of
+/// writes stays in the audit trail.
+const ACTIVITY_TYPES: &[&str] = &[
+    "agent.attached",
+    "agent.detached",
+    "agent.mode_changed",
+    "agent.extended",
+    "agent.command",
+    "agent.command_result",
+    "agent.command_denied",
+    "agent.command_failed",
+    "agent.confirm_request",
+    "agent.confirm_closed",
+    "agent.capture",
+    "agent.session_read",
+];
+
+#[derive(Default)]
+struct Activity {
+    next_seq: u64,
+    entries: VecDeque<Value>,
+}
 
 #[derive(Debug, Clone)]
 pub enum BusEvent {
@@ -50,6 +80,7 @@ impl BusEvent {
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<BusEvent>,
+    activity: Arc<Mutex<Activity>>,
 }
 
 impl Default for EventBus {
@@ -61,11 +92,50 @@ impl Default for EventBus {
 impl EventBus {
     pub fn new(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity);
-        Self { tx }
+        Self {
+            tx,
+            activity: Arc::default(),
+        }
     }
 
-    pub fn publish(&self, payload: Value) {
+    pub fn publish(&self, mut payload: Value) {
+        self.record_activity(&mut payload);
         let _ = self.tx.send(BusEvent::Json(payload));
+    }
+
+    fn record_activity(&self, payload: &mut Value) {
+        let recorded = payload
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| ACTIVITY_TYPES.contains(&kind));
+        if !recorded {
+            return;
+        }
+        let mut activity = self.activity.lock().unwrap();
+        activity.next_seq += 1;
+        payload["seq"] = Value::from(activity.next_seq);
+        payload["ts"] =
+            Value::from(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        activity.entries.push_back(payload.clone());
+        while activity.entries.len() > ACTIVITY_CAPACITY {
+            activity.entries.pop_front();
+        }
+    }
+
+    /// Activity entries with `seq > since` (oldest first, at most `limit`
+    /// newest of them) and the latest sequence number issued so far.
+    pub fn activity_since(&self, since: u64, limit: usize) -> (Vec<Value>, u64) {
+        let activity = self.activity.lock().unwrap();
+        let mut entries: Vec<Value> = activity
+            .entries
+            .iter()
+            .filter(|entry| entry["seq"].as_u64().unwrap_or(0) > since)
+            .cloned()
+            .collect();
+        if entries.len() > limit {
+            entries.drain(..entries.len() - limit);
+        }
+        (entries, activity.next_seq)
     }
 
     pub fn publish_data(&self, session_id: &str, sequence: u64, bytes: Bytes) {

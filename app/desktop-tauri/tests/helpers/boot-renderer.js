@@ -87,7 +87,7 @@ function bootRenderer({ elements, createElement, querySelector, querySelectorAll
   // collection the renderer reads wholesale -- the rail buttons, which arrive
   // through querySelectorAll rather than getElementById -- supplies one here.
   document.querySelectorAll = (selector) => (queryAll[selector] ? queryAll[selector]() : []);
-  // Substituted for the whole test when supplied: the chat cards are built from
+  // Substituted for the whole test when supplied: the approval cards are built from
   // real elements, so asserting on them needs nodes that keep their children.
   document.createElement = createElement || (() => mk('el'));
   document.body = mk('body');
@@ -151,7 +151,7 @@ function bootRenderer({ elements, createElement, querySelector, querySelectorAll
 
   const failures = [];
   const context = vm.createContext(sandbox);
-  for (const file of ['theme.js', 'tracker-model.js', 'analysis-model.js', 'renderer.js']) {
+  for (const file of ['theme.js', 'i18n-zh.js', 'i18n.js', 'tracker-model.js', 'analysis-model.js', 'agent-access-model.js', 'renderer.js']) {
     try {
       vm.runInContext(fs.readFileSync(path.join(appRoot, file), 'utf8'), context, { filename: file });
     } catch (error) {

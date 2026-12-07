@@ -13,6 +13,7 @@ pub mod ids;
 pub mod session;
 pub mod tasks;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -589,18 +590,52 @@ impl ProbeXService {
         true
     }
 
-    fn detach_session_attachments(&self, session_id: &str, reason: &str) {
+    /// Revokes attachments whose automatic tunnel rode on `ssh_session_id`
+    /// once that connection has ended.
+    pub fn release_tunnels_of(&self, ssh_session_id: &str) {
         let ids: Vec<String> = self
             .inner
             .attachments
             .lock()
             .unwrap()
             .iter()
-            .filter(|a| a.session_ids.iter().any(|s| s == session_id))
+            .filter(|a| {
+                a.tunnel
+                    .as_ref()
+                    .is_some_and(|t| t.ssh_session_id == ssh_session_id)
+            })
             .map(|a| a.attach_id.clone())
             .collect();
         for id in ids {
-            self.remove_attachment(&id, reason);
+            self.remove_attachment(&id, "tunnel_closed");
+        }
+    }
+
+    /// Detaches attachments that cover `session_id`, and those whose
+    /// automatic tunnel rode on it (their links can no longer be reached).
+    fn detach_session_attachments(&self, session_id: &str, reason: &str) {
+        let ids: Vec<(String, &str)> = self
+            .inner
+            .attachments
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|a| {
+                if a.session_ids.iter().any(|s| s == session_id) {
+                    Some((a.attach_id.clone(), reason))
+                } else if a
+                    .tunnel
+                    .as_ref()
+                    .is_some_and(|t| t.ssh_session_id == session_id)
+                {
+                    Some((a.attach_id.clone(), "tunnel_closed"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (id, why) in ids {
+            self.remove_attachment(&id, why);
         }
     }
 
@@ -614,35 +649,195 @@ impl ProbeXService {
             .map(|a| a.attach_id.clone())
     }
 
+    /// Changes what a live attachment may do; the token and links stay valid
+    /// and the next request is checked against the new mode. Granting write
+    /// follows the same exclusivity rules as attaching with it; taking it away
+    /// also closes the agent's pending confirmations.
+    pub fn set_attachment_mode(&self, attach_id: &str, mode: &str) -> Result<Value, ProbeXError> {
+        let mode = match mode {
+            "write" | "read" => mode,
+            _ => {
+                return Err(ProbeXError::bad_request(
+                    "mode must be \"read\" or \"write\"",
+                ))
+            }
+        };
+        self.prune_expired_attachments();
+        let current = self.attachment(attach_id).ok_or_else(|| {
+            ProbeXError::new(ErrorCode::AttachNotFound, "Unknown or expired attachment")
+        })?;
+        if current.mode == mode {
+            return Ok(current.public());
+        }
+        if mode == "write" {
+            if let Some((agent_id, held)) = self.inner.agents.holder_of(&current.session_ids) {
+                return Err(ProbeXError::new(
+                    ErrorCode::SessionBusy,
+                    format!("An internal agent task ({agent_id}) already holds session {held}; stop it before granting write access"),
+                ));
+            }
+            let other = self
+                .inner
+                .attachments
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|a| {
+                    a.attach_id != attach_id
+                        && a.mode == "write"
+                        && a.session_ids
+                            .iter()
+                            .any(|id| current.session_ids.contains(id))
+                })
+                .map(|a| a.attach_id.clone());
+            if let Some(existing) = other {
+                return Err(ProbeXError::new(
+                    ErrorCode::AttachExists,
+                    format!("Attachment {existing} already has write access to one or more of these serial sessions; make it read-only first"),
+                ));
+            }
+        }
+        let updated = {
+            let mut list = self.inner.attachments.lock().unwrap();
+            let entry = list
+                .iter_mut()
+                .find(|a| a.attach_id == attach_id)
+                .ok_or_else(|| {
+                    ProbeXError::new(ErrorCode::AttachNotFound, "Unknown or expired attachment")
+                })?;
+            entry.mode = mode.into();
+            entry.clone()
+        };
+        if mode == "read" {
+            self.inner
+                .approvals
+                .release(&self.inner.bus, attach_id, None, "mode_changed");
+        }
+        self.audit(
+            &Actor::Ui,
+            "mcp.mode",
+            Some(&updated.session_id),
+            json!({ "attachId": attach_id, "mode": mode }),
+            "ok",
+        );
+        self.inner.bus.publish(json!({
+            "type": "agent.mode_changed",
+            "attachId": attach_id,
+            "sessionId": updated.session_id,
+            "sessionIds": updated.session_ids,
+            "mode": mode,
+        }));
+        Ok(updated.public())
+    }
+
+    /// Renews a live attachment for `minutes` from now. The token, links,
+    /// tunnel and the agent's MCP registration all stay as they are, so the
+    /// agent carries on without a new hand-over. An attachment that already
+    /// expired is gone; it needs a new authorisation.
+    pub fn extend_attachment(
+        &self,
+        attach_id: &str,
+        minutes: &Value,
+    ) -> Result<Value, ProbeXError> {
+        let minutes = agent::clamp_int(
+            minutes,
+            agent::ATTACH_MIN_TTL_MIN,
+            agent::ATTACH_MAX_TTL_MIN,
+            agent::ATTACH_DEFAULT_TTL_MIN,
+        );
+        self.prune_expired_attachments();
+        let updated = {
+            let mut list = self.inner.attachments.lock().unwrap();
+            let entry = list
+                .iter_mut()
+                .find(|a| a.attach_id == attach_id)
+                .ok_or_else(|| {
+                    ProbeXError::new(
+                        ErrorCode::AttachNotFound,
+                        "Unknown or expired attachment; authorise the agent again",
+                    )
+                })?;
+            entry.expires_at = chrono::Utc::now() + chrono::Duration::minutes(minutes);
+            entry.clone()
+        };
+        let expires_at = updated.public()["expiresAt"].clone();
+        self.audit(
+            &Actor::Ui,
+            "mcp.extend",
+            Some(&updated.session_id),
+            json!({ "attachId": attach_id, "minutes": minutes, "expiresAt": expires_at }),
+            "ok",
+        );
+        self.inner.bus.publish(json!({
+            "type": "agent.extended",
+            "attachId": attach_id,
+            "sessionId": updated.session_id,
+            "sessionIds": updated.session_ids,
+            "expiresAt": expires_at,
+        }));
+        Ok(updated.public())
+    }
+
     /// `POST /api/mcp/attach` (master token only).
+    ///
+    /// The agent is authorized for `sessionId` plus any extra `sessionIds`
+    /// (all must be connected serial sessions). Nothing else is reachable, and
+    /// sessions opened later are not added.
     pub fn attach(&self, body: &Value) -> Result<Value, ProbeXError> {
+        self.attach_with_tunnel(body, None)
+    }
+
+    /// As [`Self::attach`], for a remote agent reached through `tunnel`, a
+    /// reverse forward already opened on one of our SSH sessions. The
+    /// attachment owns it: its links use the tunnel's port, and detaching,
+    /// expiry or a failed attach stop it.
+    pub fn attach_with_tunnel(
+        &self,
+        body: &Value,
+        tunnel: Option<agent::TunnelLease>,
+    ) -> Result<Value, ProbeXError> {
         let session_id = agent::value_string(body.get("sessionId").unwrap_or(&Value::Null));
-        let session = self.session_or_err(&session_id)?;
-        if session.kind() != "serial" {
-            return Err(ProbeXError::new(
-                ErrorCode::AttachUnsupportedSession,
-                format!(
-                    "External MCP attach currently supports serial sessions only (session is \"{}\")",
-                    session.kind()
-                ),
-            ));
+        let mut target_ids = vec![session_id.clone()];
+        if let Some(extra) = body.get("sessionIds").and_then(Value::as_array) {
+            for id in extra.iter().map(agent::value_string) {
+                if !id.is_empty() && !target_ids.contains(&id) {
+                    target_ids.push(id);
+                }
+            }
         }
-        if session.state() != "connected" {
-            return Err(ProbeXError::new(
-                ErrorCode::SessionNotConnected,
-                format!(
-                    "Session {session_id} is not connected (state: {})",
-                    session.state()
-                ),
-            ));
+        let mut targets: Vec<Arc<Session>> = Vec::with_capacity(target_ids.len());
+        for id in &target_ids {
+            let session = self.session_or_err(id)?;
+            if session.kind() != "serial" {
+                return Err(ProbeXError::new(
+                    ErrorCode::AttachUnsupportedSession,
+                    format!(
+                        "External MCP attach currently supports serial sessions only (session is \"{}\")",
+                        session.kind()
+                    ),
+                ));
+            }
+            if session.state() != "connected" {
+                return Err(ProbeXError::new(
+                    ErrorCode::SessionNotConnected,
+                    format!("Session {id} is not connected (state: {})", session.state()),
+                ));
+            }
+            targets.push(session);
         }
-        let mut targets: Vec<Arc<Session>> = self
-            .sessions()
-            .into_iter()
-            .filter(|s| s.kind() == "serial" && s.state() == "connected")
-            .collect();
-        targets.sort_by_key(|s| s.id != session_id);
-        let target_ids: Vec<String> = targets.iter().map(|s| s.id.clone()).collect();
+        let mut remote = agent::RemoteSpec::from_body(
+            body.get("remote"),
+            agent::endpoint_port(&self.endpoint()).unwrap_or(0),
+        )?;
+        if let Some(lease) = &tunnel {
+            let spec = remote.get_or_insert_with(|| agent::RemoteSpec {
+                port: lease.port,
+                ssh_host: agent::RemoteSpec::DEFAULT_SSH_HOST.into(),
+            });
+            spec.port = lease.port;
+        }
+        let tunnel = tunnel.map(Arc::new);
+        let notes = agent::parse_port_notes(body, &target_ids);
         let mode = if body.get("mode").and_then(Value::as_str) == Some("write") {
             "write"
         } else {
@@ -680,12 +875,14 @@ impl ProbeXService {
         }
         let attach_id = ids::new_id("atc");
         let token = new_attachment_token();
-        let (config_path, config) = self.write_routed_mcp_config(
+        let (config_path, config) = self.write_routed_mcp_config_for(
             &format!("attach_{attach_id}"),
             &attach_id,
             &targets,
             &session_id,
             &token,
+            remote.as_ref(),
+            &notes,
         )?;
         let now = chrono::Utc::now();
         let attachment = Attachment {
@@ -700,6 +897,9 @@ impl ProbeXService {
             last_used_at: None,
             tool_calls: 0,
             config_path: config_path.clone(),
+            remote: remote.clone(),
+            tunnel: tunnel.clone(),
+            notes: notes.clone(),
         };
         self.inner
             .attachments
@@ -710,7 +910,12 @@ impl ProbeXService {
             &Actor::Ui,
             "mcp.attach",
             Some(&session_id),
-            json!({ "attachId": attach_id, "mode": mode, "sessions": target_ids }),
+            json!({
+                "attachId": attach_id,
+                "mode": mode,
+                "sessions": target_ids,
+                "remote": remote.as_ref().map(agent::RemoteSpec::public),
+            }),
             "ok",
         );
         self.inner.bus.publish(json!({
@@ -720,6 +925,9 @@ impl ProbeXService {
             "sessionIds": target_ids,
             "mode": mode,
             "label": label,
+            "ports": targets.iter().map(|t| t.info().port).collect::<Vec<_>>(),
+            "notes": notes,
+            "remote": remote.as_ref().map(agent::RemoteSpec::public),
             "expiresAt": attachment.public()["expiresAt"],
         }));
         Ok(json!({
@@ -727,9 +935,74 @@ impl ProbeXService {
             "attachment": attachment.public(),
             "config": config,
             "configPath": config_path.display().to_string(),
-            "command": agent::attach_command(&config_path),
+            "command": attachment.public()["command"],
+            "links": self.links(&attachment),
+            "remote": self.tunnel(&attachment),
             "token": token,
         }))
+    }
+
+    /// Port the links for `attachment` point at: the tunnel's far end for a
+    /// remote agent, this app's own port otherwise.
+    fn link_port(&self, attachment: &Attachment) -> u16 {
+        attachment
+            .remote
+            .as_ref()
+            .map(|spec| spec.port)
+            .or_else(|| agent::endpoint_port(&self.endpoint()))
+            .unwrap_or(0)
+    }
+
+    /// Links to hand an agent (`guideUrl`, `mcpUrl`, a ready sentence, the
+    /// `claude mcp add` command).
+    pub fn links(&self, attachment: &Attachment) -> Value {
+        let port = self.link_port(attachment);
+        let mut links = agent::agent_links(&attachment.token, port);
+        let manual_tunnel = attachment.remote.is_some() && attachment.tunnel.is_none();
+        links["handover"] = json!(agent::agent_handover(
+            attachment,
+            port,
+            &self.guide_sessions(attachment),
+            manual_tunnel,
+        ));
+        links
+    }
+
+    /// The attachment's sessions that still exist, as the guide lists them.
+    pub fn guide_sessions(&self, attachment: &Attachment) -> Vec<agent::GuideSession> {
+        attachment
+            .session_ids
+            .iter()
+            .filter_map(|id| self.session(id))
+            .map(|session| {
+                let info = session.info();
+                agent::GuideSession {
+                    session_id: session.id.clone(),
+                    port: info.port.unwrap_or_default(),
+                    baudrate: info.baudrate,
+                    note: attachment.note_for(&session.id).to_string(),
+                }
+            })
+            .collect()
+    }
+
+    /// The SSH reverse tunnel for a remote attachment; `null` for a local one.
+    /// With an automatic tunnel there is nothing to set up: `automatic` says
+    /// which SSH session carries it.
+    pub fn tunnel(&self, attachment: &Attachment) -> Value {
+        match &attachment.remote {
+            Some(spec) => {
+                let mut bundle =
+                    agent::remote_bundle(spec, agent::endpoint_port(&self.endpoint()).unwrap_or(0));
+                bundle["automatic"] = attachment
+                    .tunnel
+                    .as_ref()
+                    .map(|t| t.public())
+                    .unwrap_or(Value::Null);
+                bundle
+            }
+            None => Value::Null,
+        }
     }
 
     /// The routed MCP config: our own executable in `mcp` mode, pointed at the
@@ -743,6 +1016,53 @@ impl ProbeXService {
         current_session_id: &str,
         token: &str,
     ) -> Result<(PathBuf, Value), ProbeXError> {
+        self.write_routed_mcp_config_for(
+            file_stem,
+            agent_id,
+            targets,
+            current_session_id,
+            token,
+            None,
+            &HashMap::new(),
+        )
+    }
+
+    /// As [`Self::write_routed_mcp_config`]; with `remote` the agent lives on
+    /// another host and needs no executable from us: its config is just the
+    /// MCP link over the tunnel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_routed_mcp_config_for(
+        &self,
+        file_stem: &str,
+        agent_id: &str,
+        targets: &[Arc<Session>],
+        current_session_id: &str,
+        token: &str,
+        remote: Option<&agent::RemoteSpec>,
+        notes: &HashMap<String, String>,
+    ) -> Result<(PathBuf, Value), ProbeXError> {
+        let config = match remote {
+            Some(spec) => agent::agent_links(token, spec.port)["mcpConfig"].clone(),
+            None => self.stdio_mcp_config(agent_id, targets, current_session_id, token, notes)?,
+        };
+        let dir = self.inner.config.user_data_dir.join("mcp");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{file_stem}.json"));
+        write_private(
+            &path,
+            format!("{}\n", serde_json::to_string_pretty(&config).unwrap()).as_bytes(),
+        )?;
+        Ok((path, config))
+    }
+
+    fn stdio_mcp_config(
+        &self,
+        agent_id: &str,
+        targets: &[Arc<Session>],
+        current_session_id: &str,
+        token: &str,
+        notes: &HashMap<String, String>,
+    ) -> Result<Value, ProbeXError> {
         let launcher = self
             .inner
             .hooks
@@ -775,7 +1095,12 @@ impl ProbeXService {
             .iter()
             .map(|s| {
                 let i = s.info();
-                json!({ "session_id": s.id, "port": i.port.unwrap_or_default(), "baudrate": i.baudrate })
+                json!({
+                    "session_id": s.id,
+                    "port": i.port.unwrap_or_default(),
+                    "baudrate": i.baudrate,
+                    "note": notes.get(&s.id).cloned().unwrap_or_default(),
+                })
             })
             .collect();
         let mut env = Map::new();
@@ -798,7 +1123,7 @@ impl ProbeXService {
                 env.insert(key.into(), json!(value));
             }
         }
-        let config = json!({
+        Ok(json!({
             "mcpServers": {
                 "probex": {
                     "type": "stdio",
@@ -808,15 +1133,7 @@ impl ProbeXService {
                     "alwaysLoad": true,
                 }
             }
-        });
-        let dir = self.inner.config.user_data_dir.join("mcp");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{file_stem}.json"));
-        write_private(
-            &path,
-            format!("{}\n", serde_json::to_string_pretty(&config).unwrap()).as_bytes(),
-        )?;
-        Ok((path, config))
+        }))
     }
 
     /// Stop everything: agents, approvals, attachments, sessions.
@@ -998,5 +1315,185 @@ mod tests {
         assert!(svc.remove_attachment(&attachment.attach_id, "detached"));
         assert!(matches!(svc.authorize(Some(&token)), Caller::Anonymous));
         assert!(!path.exists());
+    }
+
+    fn serial_session(svc: &ProbeXService, port: &str) -> Arc<Session> {
+        let session = svc.new_session(SessionInfo {
+            kind: "serial".into(),
+            state: "connected".into(),
+            port: Some(port.into()),
+            baudrate: Some(115200),
+            ..Default::default()
+        });
+        svc.register_session(session.clone());
+        session
+    }
+
+    #[test]
+    fn attach_covers_only_the_selected_sessions() {
+        let (svc, _dir) = service();
+        svc.set_endpoint("http://127.0.0.1:38471".into());
+        let current = serial_session(&svc, "COM3");
+        let other = serial_session(&svc, "COM5");
+        let third = serial_session(&svc, "COM7");
+
+        let only_current = svc.attach(&json!({ "sessionId": current.id })).unwrap();
+        assert_eq!(
+            only_current["attachment"]["sessionIds"],
+            json!([current.id.clone()])
+        );
+        assert_eq!(only_current["remote"], Value::Null);
+
+        let two = svc
+            .attach(&json!({
+                "sessionId": current.id,
+                "sessionIds": [other.id, other.id, current.id],
+            }))
+            .unwrap();
+        assert_eq!(
+            two["attachment"]["sessionIds"],
+            json!([current.id.clone(), other.id.clone()])
+        );
+        let Caller::Attachment(attachment) = svc.authorize(two["token"].as_str()) else {
+            panic!("token not accepted")
+        };
+        let route = |id: &str| format!("/api/serial/{id}/agent-session");
+        assert!(attachment.allows_route("POST", &route(&other.id)));
+        assert!(!attachment.allows_route("POST", &route(&third.id)));
+
+        let missing = svc
+            .attach(&json!({ "sessionId": current.id, "sessionIds": ["nope"] }))
+            .unwrap_err();
+        assert_eq!(missing.code, ErrorCode::SessionNotFound);
+    }
+
+    #[test]
+    fn remote_attachment_is_one_link_over_the_tunnel() {
+        let (svc, _dir) = service();
+        svc.set_endpoint("http://127.0.0.1:38471".into());
+        let session = serial_session(&svc, "COM3");
+        let result = svc
+            .attach(&json!({
+                "sessionId": session.id,
+                "mode": "write",
+                "remote": { "port": 9000, "sshHost": "dev-box" },
+            }))
+            .unwrap();
+        let token = result["token"].as_str().unwrap();
+
+        // The agent host needs no executable: its config is the MCP link.
+        let server = &result["config"]["mcpServers"]["probex"];
+        assert_eq!(server["type"], "http");
+        assert_eq!(server["url"], format!("http://127.0.0.1:9000/mcp/{token}"));
+        assert!(server.get("command").is_none());
+
+        let links = &result["links"];
+        assert_eq!(
+            links["guideUrl"],
+            format!("http://127.0.0.1:9000/agent/{token}")
+        );
+        assert!(links["prompt"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("/agent/{token}")));
+        assert_eq!(
+            result["command"],
+            format!("claude mcp add --transport http probex http://127.0.0.1:9000/mcp/{token}")
+        );
+
+        let tunnel = &result["remote"];
+        let ssh = tunnel["sshConfig"].as_str().unwrap();
+        assert!(ssh.contains("RemoteForward 127.0.0.1:9000:127.0.0.1:38471"));
+        assert!(ssh.contains("Host dev-box"));
+        assert!(tunnel["verifyCommand"]
+            .as_str()
+            .unwrap()
+            .contains("127.0.0.1:9000/api/health"));
+        assert_eq!(result["attachment"]["remote"]["port"], 9000);
+
+        for bad in [
+            json!({ "sshHost": "evil; rm -rf /" }),
+            json!({ "port": 70000 }),
+        ] {
+            let err = svc
+                .attach(&json!({ "sessionId": session.id, "remote": bad }))
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadRequest, "{bad}");
+        }
+
+        // A local agent is the default; its links use this app's own port.
+        let local = svc
+            .attach(&json!({ "sessionId": session.id, "remote": { "enabled": false } }))
+            .unwrap();
+        assert_eq!(local["remote"], Value::Null);
+        assert_eq!(
+            local["links"]["mcpUrl"],
+            format!(
+                "http://127.0.0.1:38471/mcp/{}",
+                local["token"].as_str().unwrap()
+            )
+        );
+        assert_eq!(local["config"]["mcpServers"]["probex"]["type"], "stdio");
+    }
+
+    #[test]
+    fn guide_lists_ports_and_matches_the_access_level() {
+        let (svc, _dir) = service();
+        svc.set_endpoint("http://127.0.0.1:38471".into());
+        let session = serial_session(&svc, "COM3");
+        let write = svc
+            .attach(&json!({ "sessionId": session.id, "mode": "write" }))
+            .unwrap();
+        let attachment = svc
+            .attachment(write["attachment"]["attachId"].as_str().unwrap())
+            .unwrap();
+        let guide_sessions = [agent::GuideSession {
+            session_id: session.id.clone(),
+            port: "COM3".into(),
+            baudrate: Some(115200),
+            note: String::new(),
+        }];
+        let text = agent::agent_guide(&attachment, "http://127.0.0.1:9000", &guide_sessions);
+        assert!(text.contains("`COM3`, 115200 baud"));
+        assert!(text.contains(&format!("/api/serial/{}/agent-exec", session.id)));
+        assert!(text.contains(&format!("x-probex-token: {}", attachment.token)));
+        assert!(text.contains("read + write"));
+        assert!(text.contains("do not retry or reword"));
+
+        let read = svc.attach(&json!({ "sessionId": session.id })).unwrap();
+        let read = svc
+            .attachment(read["attachment"]["attachId"].as_str().unwrap())
+            .unwrap();
+        let text = agent::agent_guide(&read, "http://127.0.0.1:9000", &guide_sessions);
+        assert!(text.contains("read-only"));
+        assert!(
+            !text.contains("/agent-exec'"),
+            "a read-only agent is not shown how to write"
+        );
+    }
+
+    #[test]
+    fn agent_activity_is_stamped_and_bounded() {
+        let bus = EventBus::default();
+        bus.publish(json!({ "type": "session.state", "state": "connected" }));
+        bus.publish(json!({ "type": "agent.command", "command": "AT" }));
+        bus.publish(json!({ "type": "agent.capture", "bytes": 4 }));
+        let (entries, latest) = bus.activity_since(0, 10);
+        assert_eq!(latest, 2, "only agent events consume a sequence number");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["seq"], 1);
+        assert!(entries[0]["ts"].as_str().unwrap().ends_with('Z'));
+        let (newer, _) = bus.activity_since(1, 10);
+        assert_eq!(newer.len(), 1);
+        assert_eq!(newer[0]["type"], "agent.capture");
+
+        for n in 0..(bus::ACTIVITY_CAPACITY + 5) {
+            bus.publish(json!({ "type": "agent.command", "command": n.to_string() }));
+        }
+        let (all, _) = bus.activity_since(0, usize::MAX);
+        assert_eq!(all.len(), bus::ACTIVITY_CAPACITY);
+        let (tail, _) = bus.activity_since(0, 3);
+        assert_eq!(tail.len(), 3);
+        assert_eq!(tail[2]["seq"], all[all.len() - 1]["seq"]);
     }
 }

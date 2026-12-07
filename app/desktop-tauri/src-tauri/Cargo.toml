@@ -34,5 +34,8 @@ clipboard-rs = "0.3"
 drag = "2"
 percent-encoding = "2"
 
+[target.'cfg(windows)'.dependencies]
+tauri-plugin-single-instance = "2"
+
 [lints]
 workspace = true

@@ -69,7 +69,7 @@ impl RemoteTransport for TelnetTransport {
     }
 }
 
-fn ssh_of(session: &Session) -> Option<SshSession> {
+pub(crate) fn ssh_of(session: &Session) -> Option<SshSession> {
     match session.transport()? {
         Transport::Remote(remote) => remote
             .as_any()
@@ -92,6 +92,7 @@ fn sftp_context(state: &ApiState, control: TransferControl) -> sftp::SftpContext
 /// Forward protocol events into the session, as the bridge child did.
 fn pump(state: &ApiState, session: Arc<Session>, mut events: mpsc::Receiver<SessionEvent>) {
     let bus = state.service.bus().clone();
+    let service = state.service.clone();
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             match event {
@@ -119,6 +120,8 @@ fn pump(state: &ApiState, session: Arc<Session>, mut events: mpsc::Receiver<Sess
                         extra.insert("message".into(), json!(message));
                     }
                     session.set_state(state, Some(extra));
+                    // Reverse tunnels died with the connection; their links are dead.
+                    service.release_tunnels_of(&session.id);
                     break;
                 }
             }
@@ -418,7 +421,9 @@ impl TransferIo for SerialTransferIo {
             .map_err(|e| std::io::Error::other(e.message))
     }
     fn flush_bytes(&mut self) -> std::io::Result<()> {
-        Ok(())
+        self.link
+            .flush()
+            .map_err(|e| std::io::Error::other(e.message))
     }
 }
 

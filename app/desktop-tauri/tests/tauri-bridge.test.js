@@ -17,6 +17,7 @@ const config = {
   webviewVersion: 'WebKitGTK 2.50',
   tauriVersion: '2.x',
   initialTheme: 'violet',
+  initialLanguage: 'zh',
   platform: 'linux',
   hasCustomTitleBar: true,
   apiBaseUrl: 'http://127.0.0.1:1234',
@@ -57,6 +58,7 @@ test('exposes the probexDesktop contract the renderer reads', () => {
   assert.equal(bridge.apiToken, 'tok');
   assert.equal(bridge.appVersion, '9.9.9');
   assert.equal(bridge.initialTheme, 'violet');
+  assert.equal(bridge.initialLanguage, 'zh');
   assert.equal(bridge.hasCustomTitleBar, true);
   assert.equal(bridge.versions.core, 'Rust core 9.9.9');
   for (const fn of ['showOpenDialog', 'showSaveDialog', 'readClipboardFiles', 'readClipboardText', 'startDrag',

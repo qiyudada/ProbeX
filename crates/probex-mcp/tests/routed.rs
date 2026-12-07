@@ -124,7 +124,48 @@ fn routed_send_selects_another_attached_session_by_port() {
     assert_eq!(info["log_bytes"], 0);
     assert_eq!(
         info["available_sessions"],
-        json!([{"port": "/dev/ttyUSB0", "baudrate": 921600}, {"port": "/dev/ttyUSB1", "baudrate": 115200}])
+        json!([{"port": "/dev/ttyUSB0", "baudrate": 921600, "note": ""}, {"port": "/dev/ttyUSB1", "baudrate": 115200, "note": ""}])
+    );
+}
+
+#[test]
+fn several_ports_must_be_named_and_never_default_to_one() {
+    let dir = scratch();
+    let app = FakeApp::start();
+    let mut routing = routing(&app);
+    routing.targets = vec![
+        SessionTarget::new("sess_abc", "/dev/ttyUSB0", Some(921600)).with_note("image A"),
+        SessionTarget::new("sess_other", "/dev/ttyUSB1", Some(921600)).with_note("image B"),
+    ];
+    let server = server(Some(routing), dir.path());
+    app.reply(json!({"ok": true, "written_bytes": 4}));
+
+    for tool in ["serial_send", "serial_capture", "serial_read"] {
+        let message = call_err(&server, tool, json!({"text": "AT", "duration_s": 1}));
+        assert!(
+            message.contains("/dev/ttyUSB0 (image A)")
+                && message.contains("/dev/ttyUSB1 (image B)"),
+            "{tool}: {message}"
+        );
+    }
+    assert!(
+        app.posted().is_empty(),
+        "an unnamed port must not reach any device"
+    );
+
+    let overview = call_ok(&server, "session_info", json!({}));
+    assert_eq!(overview["port_required"], true);
+    assert_eq!(overview["available_sessions"][1]["note"], "image B");
+    assert!(app.posted().is_empty());
+
+    let tools = tools_by_name(&server);
+    assert_eq!(
+        tools["serial_send"]["inputSchema"]["required"],
+        json!(["port", "text"])
+    );
+    assert_eq!(
+        tools["serial_read"]["inputSchema"]["required"],
+        json!(["port"])
     );
 }
 

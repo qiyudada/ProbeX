@@ -12,6 +12,7 @@
 pub mod known_hosts;
 mod sftp_ops;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -215,16 +216,60 @@ pub enum SshState {
     Closed,
 }
 
+/// Remote (`-R`) forwards of one connection: port bound on the server →
+/// loopback port on this machine. Shared between the session handle, which
+/// adds and removes entries, and the russh handler, which serves them.
+type Forwards = Arc<StdMutex<HashMap<u32, u16>>>;
+
 struct ClientHandler {
     host: String,
     port: u16,
     policy: HostKeyPolicy,
     known_hosts: Option<PathBuf>,
     rejection: Arc<StdMutex<Option<ProbeXError>>>,
+    forwards: Forwards,
 }
 
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
+
+    /// A connection arrived at one of our remote forwards. Only ports we
+    /// registered (and have not stopped) are served, and only ever to a
+    /// loopback port here.
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let target = self
+            .forwards
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&connected_port).copied());
+        let Some(local_port) = target else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        let connect = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, local_port));
+        match tokio::time::timeout(Duration::from_secs(3), connect).await {
+            Ok(Ok(mut local)) => {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut remote = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut remote, &mut local).await;
+                });
+            }
+            _ => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
+        }
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,
@@ -274,6 +319,7 @@ struct Inner {
     state: StdMutex<SshState>,
     file_transfer_ready: AtomicBool,
     input: mpsc::UnboundedSender<ShellInput>,
+    forwards: Forwards,
 }
 
 /// Handle to one SSH connection. Cheap to clone; all clones share it.
@@ -316,6 +362,7 @@ impl SshSession {
                 state: StdMutex::new(SshState::Connecting),
                 file_transfer_ready: AtomicBool::new(false),
                 input,
+                forwards: Arc::default(),
             }),
         }
     }
@@ -406,6 +453,9 @@ impl SshSession {
 
     async fn shutdown(&self) {
         self.set_state(SshState::Closed);
+        if let Ok(mut forwards) = self.inner.forwards.lock() {
+            forwards.clear();
+        }
         self.inner
             .file_transfer_ready
             .store(false, Ordering::SeqCst);
@@ -417,6 +467,74 @@ impl SshSession {
                 .disconnect(Disconnect::ByApplication, "", "English")
                 .await;
         }
+    }
+
+    /// Reverse tunnel (`ssh -R 127.0.0.1:<remote>:127.0.0.1:<local>`) over this
+    /// connection: the server listens on its own loopback only. Tries
+    /// `preferred` first and lets the server pick a free port if that one is
+    /// taken. Returns the port bound on the server.
+    pub async fn forward_remote(&self, preferred: u16, local_port: u16) -> Result<u16> {
+        let handle = self.client().await?;
+        let mut last_error = None;
+        for request in [u32::from(preferred), 0] {
+            match handle.tcpip_forward("127.0.0.1", request).await {
+                Ok(bound) => {
+                    let bound = if bound == 0 { request } else { bound };
+                    let port = u16::try_from(bound)
+                        .ok()
+                        .filter(|p| *p != 0)
+                        .ok_or_else(|| {
+                            ProbeXError::app("ssh: the server reported no forwarded port")
+                        })?;
+                    if let Ok(mut forwards) = self.inner.forwards.lock() {
+                        forwards.insert(u32::from(port), local_port);
+                    }
+                    return Ok(port);
+                }
+                Err(err) => last_error = Some(err),
+            }
+        }
+        Err(ProbeXError::new(
+            ErrorCode::Io,
+            format!(
+                "{} refused the reverse tunnel (AllowTcpForwarding may be disabled): {}",
+                self.inner.host,
+                last_error.map(|e| e.to_string()).unwrap_or_default()
+            ),
+        ))
+    }
+
+    /// Stops a reverse tunnel. New connections are refused at once; the
+    /// server-side listener is cancelled in the background.
+    pub fn stop_forward(&self, remote_port: u16) {
+        let removed = self
+            .inner
+            .forwards
+            .lock()
+            .map(|mut f| f.remove(&u32::from(remote_port)).is_some())
+            .unwrap_or(false);
+        if !removed {
+            return;
+        }
+        let session = self.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Ok(handle) = session.client().await {
+                    let _ = handle
+                        .cancel_tcpip_forward("127.0.0.1", u32::from(remote_port))
+                        .await;
+                }
+            });
+        }
+    }
+
+    /// Ports currently forwarded from the server back to this machine.
+    pub fn forwarded_ports(&self) -> Vec<u16> {
+        self.inner
+            .forwards
+            .lock()
+            .map(|f| f.keys().filter_map(|p| u16::try_from(*p).ok()).collect())
+            .unwrap_or_default()
     }
 
     async fn client(&self) -> Result<Arc<ClientHandle>> {
@@ -616,7 +734,7 @@ fn connect_error(err: russh::Error, host: &str, port: u16) -> ProbeXError {
     }
 }
 
-async fn establish(options: &SshConnectOptions) -> Result<ClientHandle> {
+async fn establish(options: &SshConnectOptions, forwards: Forwards) -> Result<ClientHandle> {
     let config = Arc::new(client::Config {
         inactivity_timeout: None,
         keepalive_interval: Some(Duration::from_secs(30)),
@@ -631,6 +749,7 @@ async fn establish(options: &SshConnectOptions) -> Result<ClientHandle> {
         policy: options.host_key_policy,
         known_hosts: options.known_hosts(),
         rejection: rejection.clone(),
+        forwards,
     };
     let address = (options.host.clone(), options.port);
     let result =
@@ -871,7 +990,7 @@ pub async fn connect(options: SshConnectOptions) -> Result<(SshSession, mpsc::Re
     if let Ok(mut name) = session.inner.username.lock() {
         *name = user.clone();
     }
-    let mut handle = establish(&driver.options).await?;
+    let mut handle = establish(&driver.options, session.inner.forwards.clone()).await?;
     let outcome = authenticate_automatic(&mut handle, &driver.options, &user).await?;
     tokio::spawn(async move {
         let methods = match outcome {
@@ -892,7 +1011,7 @@ pub async fn connect_client(mut options: SshConnectOptions) -> Result<SshSession
     if let Ok(mut name) = session.inner.username.lock() {
         *name = user.clone();
     }
-    let mut handle = establish(&options).await?;
+    let mut handle = establish(&options, session.inner.forwards.clone()).await?;
     authenticate_automatic(&mut handle, &options, &user).await?;
     *session.inner.handle.lock().await = Some(Arc::new(handle));
     session.set_state(SshState::Connected);
@@ -995,7 +1114,7 @@ impl Driver {
         if let Ok(mut name) = self.session.inner.username.lock() {
             *name = username.clone();
         }
-        let mut handle = match establish(&self.options).await {
+        let mut handle = match establish(&self.options, self.session.inner.forwards.clone()).await {
             Ok(handle) => handle,
             Err(err) => return self.fail(err.message).await,
         };

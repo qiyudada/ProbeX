@@ -243,7 +243,7 @@ static STRING_RULES: Lazy<Vec<StringRule>> = Lazy::new(|| {
             true,
         ),
         rule(
-            r"\bRNDIS\b|\bNDIS\b|\bECM\b|\bMBIM\b|\bQMI\b|\bETHERNET\b|\bNETWORK\b|\bLAN\b",
+            r"\bRNDIS\b|\bNDIS\b|\bECM\b|\bNCM\b|USBNCM|\bMBIM\b|\bQMI\b|\bETHERNET\b|\bNETWORK\b|\bLAN\b",
             DATA,
             "数据通道",
             true,
@@ -416,6 +416,8 @@ const NETWORK_DRIVERS: &[&str] = &[
     "usb8023x",
     "ncm",
     "huawei_enumerator",
+    "usbncm",
+    "wdi_ncm",
 ];
 
 fn from_driver(facts: &InterfaceFacts) -> Option<Evidence> {

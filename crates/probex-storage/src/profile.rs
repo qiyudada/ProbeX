@@ -49,6 +49,8 @@ pub const DEFAULT_FALLBACK_CHAIN: &[&str] = &["vim", "nano", "gedit"];
 pub const THEMES: &[&str] = &[
     "default", "red", "orange", "yellow", "green", "blue", "indigo", "violet",
 ];
+/// UI languages; the first is the default.
+pub const LANGUAGES: &[&str] = &["en", "zh"];
 pub const TRACKER_GROUP_COLORS: &[&str] = &[
     "#ff4d4f", "#40a9ff", "#73d13d", "#b37feb", "#ffc53d", "#36cfc9", "#ff85c0", "#ff9c6e",
 ];
@@ -124,6 +126,7 @@ pub fn default_profile() -> Value {
         "exports": { "logDir": "" },
         "settings": {
             "theme": "default",
+            "language": "en",
             "rawInputEnabled": true,
             "autoOpenAtPanel": true,
             "atPanelVisible": false,
@@ -269,6 +272,15 @@ pub fn sanitize_profile(value: &Value) -> Result<Value> {
             theme.cloned().unwrap()
         } else {
             json!("default")
+        },
+    );
+    let language = s("language")?;
+    settings_out.insert(
+        "language".into(),
+        if includes_str(LANGUAGES, language) {
+            language.cloned().unwrap()
+        } else {
+            json!(LANGUAGES[0])
         },
     );
     settings_out.insert(
@@ -1118,6 +1130,15 @@ mod tests {
         assert_eq!(sanitize_number(Some(&v("0")), 115200.0), 115200.0);
         assert_eq!(sanitize_number(Some(&v("\"9600\"")), 115200.0), 9600.0);
         assert_eq!(sanitize_number(Some(&v("-5")), 115200.0), 115200.0);
+    }
+
+    #[test]
+    fn language_falls_back_to_english() {
+        let lang = |text: &str| sanitize_profile(&v(text)).unwrap()["settings"]["language"].clone();
+        assert_eq!(lang(r#"{"settings":{"language":"zh"}}"#), "zh");
+        assert_eq!(lang(r#"{"settings":{"language":"fr"}}"#), "en");
+        assert_eq!(lang(r#"{"settings":{"language":1}}"#), "en");
+        assert_eq!(lang(r#"{}"#), "en");
     }
 
     #[test]

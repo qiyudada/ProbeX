@@ -673,6 +673,22 @@ impl McpServer {
                 "session_info 只在会话路由模式下可用。当前 MCP 服务没有连接 probeX 会话，请让用户在 probeX 中生成 attach 配置后重新启动。",
             ));
         };
+        let available = || {
+            routing
+                .all_targets()
+                .iter()
+                .map(
+                    |item| json!({"port": item.port, "baudrate": item.baudrate, "note": item.note}),
+                )
+                .collect::<Vec<_>>()
+        };
+        if routing.requires_port() && truthy_str(args, "port").trim().is_empty() {
+            return Ok(dumps_pretty(&json!({
+                "port_required": true,
+                "message": "Several serial ports are authorised. Every tool call must name its target `port`; use `note` to tell them apart and ask the user when unsure.",
+                "available_sessions": available(),
+            })));
+        }
         let target = Self::routed_target(routing, args)?;
         let result = self.routed_post(
             routing,
@@ -693,11 +709,8 @@ impl McpServer {
             "last_error": truthy_value(&result, "last_error").unwrap_or_else(|| json!("")),
             "module_hint": truthy_value(&result, "module_hint").unwrap_or_else(|| json!("")),
             "log_bytes": result.get("log_bytes").cloned().unwrap_or(json!(0)),
-            "available_sessions": routing
-                .all_targets()
-                .iter()
-                .map(|item| json!({"port": item.port, "baudrate": item.baudrate}))
-                .collect::<Vec<_>>(),
+            "note": target.note,
+            "available_sessions": available(),
         });
         Ok(dumps_pretty(&payload))
     }

@@ -26,6 +26,7 @@ pub mod serial;
 pub mod server;
 pub mod tools;
 pub mod verify;
+pub mod watchdog;
 
 pub use args::McpArgs;
 pub use pyargs::ToolError;
@@ -53,9 +54,16 @@ pub fn run_stdio(args: McpArgs) -> i32 {
             return 1;
         }
     };
+    // A routed bridge is worthless once the app that issued its token is gone.
+    if let Some(routing) = server.routing() {
+        watchdog::spawn_exit_when_app_gone(&routing.endpoint);
+    }
     let stdin = std::io::stdin();
+    // Not `stdout.lock()`: the lock would be held across the blocking read, and
+    // `process::exit` (the watchdog's way out) flushes stdout under that lock,
+    // so the exit would wait for stdin to close -- which a client never does.
     let stdout = std::io::stdout();
-    match run_loop(stdin.lock(), stdout.lock(), &server) {
+    match run_loop(stdin.lock(), stdout, &server) {
         Ok(()) => 0,
         Err(err) => {
             eprintln!("probex mcp: {err}");

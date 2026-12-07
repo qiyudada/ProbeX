@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
 use probex_domain::{ErrorCode, ProbeXError};
@@ -89,6 +89,20 @@ impl AgentTasks {
             approvals.release(bus, &id, Some(session_id), "agent_stopped");
             self.stop(&id, "budget");
         }
+    }
+
+    /// Wait until every task has finished (its CLI child killed), up to
+    /// `timeout`. Used at shutdown: the process is about to exit and nothing
+    /// else will reap a child that was only asked to stop.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !self.inner.lock().unwrap().is_empty() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
     }
 
     pub fn stop_all(&self, bus: &EventBus, approvals: &Approvals) {
@@ -731,6 +745,34 @@ fn map_stream_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_idle_returns_when_the_last_task_leaves() {
+        let tasks = AgentTasks::default();
+        assert!(
+            tasks.wait_idle(Duration::from_millis(10)),
+            "nothing to wait for"
+        );
+        let (stop, _rx) = tokio::sync::oneshot::channel();
+        tasks.inner.lock().unwrap().insert(
+            "agt_1".into(),
+            TaskState {
+                session_id: "s".into(),
+                stop: Some(stop),
+            },
+        );
+        assert!(
+            !tasks.wait_idle(Duration::from_millis(60)),
+            "a running task is waited for, boundedly"
+        );
+        let leaving = tasks.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            leaving.inner.lock().unwrap().remove("agt_1");
+        });
+        assert!(tasks.wait_idle(Duration::from_secs(2)));
+        handle.join().unwrap();
+    }
 
     #[test]
     fn login_detection() {

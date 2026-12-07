@@ -85,9 +85,11 @@ async fn profile_round_trip_and_config_bundle() {
     assert!(profile["settings"].is_object());
     let mut changed = profile.clone();
     changed["settings"]["theme"] = json!("violet");
+    changed["settings"]["language"] = json!("zh");
     let (status, saved, _) = call(&h, "POST", "/api/profile", Some(TOKEN), Some(changed)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(saved["settings"]["theme"], "violet");
+    assert_eq!(saved["settings"]["language"], "zh");
     let (_, bundle, _) = call(&h, "GET", "/api/config/export", Some(TOKEN), None).await;
     assert_eq!(bundle["kind"], "probex-config");
     let (status, body, _) = call(
@@ -336,6 +338,549 @@ async fn serial_session_end_to_end() {
     );
     let (_, sessions, _) = call(&h, "GET", "/api/sessions", Some(TOKEN), None).await;
     assert_eq!(sessions["sessions"].as_array().unwrap().len(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn external_agent_activity_is_recorded_for_the_assistant() {
+    let Some(pty) = socat() else { return };
+    let h = harness();
+    let (_, session, _) = call(
+        &h,
+        "POST",
+        "/api/serial/connect",
+        Some(TOKEN),
+        Some(json!({"port": pty.a, "baudrate": 115200})),
+    )
+    .await;
+    let id = session["sessionId"].as_str().unwrap().to_string();
+    let mut peer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pty.b)
+        .unwrap();
+    let (status, attach, _) = call(
+        &h,
+        "POST",
+        "/api/mcp/attach",
+        Some(TOKEN),
+        Some(json!({"sessionId": id, "mode": "write", "label": "Claude · desk"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{attach}");
+    let scoped = attach["token"].as_str().unwrap().to_string();
+    let attach_id = attach["attachment"]["attachId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The agent talks to the module; the module answers.
+    let responder = std::thread::spawn(move || {
+        let mut buf = [0u8; 4];
+        peer.read_exact(&mut buf).unwrap();
+        peer.write_all(b"OK\r\n").unwrap();
+        peer
+    });
+    let (status, exec, _) = call(
+        &h,
+        "POST",
+        &format!("/api/serial/{id}/agent-exec"),
+        Some(&scoped),
+        Some(json!({"text": "AT", "quietMs": 300, "responseTimeoutMs": 3000})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exec}");
+    assert!(exec["response"].as_str().unwrap().contains("OK"));
+    let _peer = responder.join().unwrap();
+    let (_, _, _) = call(
+        &h,
+        "POST",
+        &format!("/api/serial/{id}/agent-capture"),
+        Some(&scoped),
+        Some(json!({"durationS": 0.2})),
+    )
+    .await;
+    let (_, _, _) = call(
+        &h,
+        "POST",
+        &format!("/api/serial/{id}/agent-session"),
+        Some(&scoped),
+        Some(json!({})),
+    )
+    .await;
+
+    // Only the human's token may read the log.
+    let (status, _, _) = call(&h, "GET", "/api/mcp/activity", Some(&scoped), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, log, _) = call(&h, "GET", "/api/mcp/activity", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = log["entries"].as_array().unwrap();
+    let kinds: Vec<&str> = entries
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "agent.attached",
+            "agent.command",
+            "agent.command_result",
+            "agent.capture",
+            "agent.session_read"
+        ]
+    );
+    assert!(entries
+        .iter()
+        .all(|e| e["seq"].is_u64() && e["ts"].is_string()));
+    let command = &entries[1];
+    assert_eq!(command["agentId"], attach_id.as_str());
+    assert_eq!(command["command"], "AT");
+    assert_eq!(command["port"], pty.a.as_str());
+    let result = &entries[2];
+    assert_eq!(result["stoppedBy"], "quiet");
+    assert!(result["response"].as_str().unwrap().contains("OK"));
+    assert_eq!(entries[3]["agentId"], attach_id.as_str());
+    assert_eq!(entries[4]["agentId"], attach_id.as_str());
+
+    // `since` returns only what the panel has not seen, and detaching is logged.
+    let since = log["latest"].as_u64().unwrap();
+    let (status, _, _) = call(
+        &h,
+        "DELETE",
+        &format!("/api/mcp/attach/{attach_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, tail, _) = call(
+        &h,
+        "GET",
+        &format!("/api/mcp/activity?since={since}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(tail["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(tail["entries"][0]["type"], "agent.detached");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn access_can_change_without_a_new_link() {
+    let Some(pty) = socat() else { return };
+    let h = harness();
+    let (_, session, _) = call(
+        &h,
+        "POST",
+        "/api/serial/connect",
+        Some(TOKEN),
+        Some(json!({"port": pty.a, "baudrate": 115200})),
+    )
+    .await;
+    let id = session["sessionId"].as_str().unwrap().to_string();
+    let attach = |mode: &'static str| {
+        let id = id.clone();
+        let h = &h;
+        async move {
+            let (status, body, _) = call(
+                h,
+                "POST",
+                "/api/mcp/attach",
+                Some(TOKEN),
+                Some(json!({"sessionId": id, "mode": mode})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            (
+                body["token"].as_str().unwrap().to_string(),
+                body["attachment"]["attachId"].as_str().unwrap().to_string(),
+            )
+        }
+    };
+    let (token, attach_id) = attach("write").await;
+    let exec = format!("/api/serial/{id}/agent-exec");
+    let send = json!({"text": "AT", "quietMs": 50, "responseTimeoutMs": 200});
+    let mode_path = format!("/api/mcp/attach/{attach_id}");
+
+    // The agent cannot change its own access.
+    let (status, _, _) = call(
+        &h,
+        "PATCH",
+        &mode_path,
+        Some(&token),
+        Some(json!({"mode": "write"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, body, _) = call(
+        &h,
+        "PATCH",
+        &mode_path,
+        Some(TOKEN),
+        Some(json!({"mode": "read"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["attachment"]["mode"], "read");
+    let (status, _, _) = call(&h, "POST", &exec, Some(&token), Some(send.clone())).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "read-only must apply to the same token at once"
+    );
+
+    // Write stays exclusive per port while another agent holds it.
+    let (_, other) = attach("write").await;
+    let (status, body, _) = call(
+        &h,
+        "PATCH",
+        &mode_path,
+        Some(TOKEN),
+        Some(json!({"mode": "write"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, _, _) = call(
+        &h,
+        "PATCH",
+        &format!("/api/mcp/attach/{other}"),
+        Some(TOKEN),
+        Some(json!({"mode": "read"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body, _) = call(
+        &h,
+        "PATCH",
+        &mode_path,
+        Some(TOKEN),
+        Some(json!({"mode": "write"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, _) = call(&h, "POST", &exec, Some(&token), Some(send)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "write access is back for the same link"
+    );
+
+    let (status, _, _) = call(
+        &h,
+        "PATCH",
+        &mode_path,
+        Some(TOKEN),
+        Some(json!({"mode": "admin"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Renewing keeps the same token working, with a later expiry.
+    let (status, body, _) = call(
+        &h,
+        "PATCH",
+        &mode_path,
+        Some(TOKEN),
+        Some(json!({"ttlMinutes": 600})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let after =
+        chrono::DateTime::parse_from_rfc3339(body["attachment"]["expiresAt"].as_str().unwrap())
+            .unwrap();
+    assert!(
+        after > chrono::Utc::now() + chrono::Duration::minutes(590),
+        "renewed from now for the asked minutes, not the original 120: {after}"
+    );
+    let (status, _, _) = call(
+        &h,
+        "POST",
+        &exec,
+        Some(&token),
+        Some(json!({"text": "AT", "quietMs": 50, "responseTimeoutMs": 200})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the same link still works");
+    let (status, _, _) = call(
+        &h,
+        "PATCH",
+        "/api/mcp/attach/atc_missing",
+        Some(TOKEN),
+        Some(json!({"ttlMinutes": 60})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "an expired grant cannot be renewed"
+    );
+
+    let (_, log, _) = call(&h, "GET", "/api/mcp/activity", Some(TOKEN), None).await;
+    let changes = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "agent.mode_changed")
+        .count();
+    assert_eq!(changes, 3);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_link_is_enough_for_an_agent() {
+    let Some(pty) = socat() else { return };
+    let h = harness();
+    let listener = probex_api::bind(0).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    h.state
+        .service
+        .set_endpoint(format!("http://127.0.0.1:{port}"));
+    tokio::spawn(probex_api::serve(listener, h.state.clone()));
+
+    let (_, session, _) = call(
+        &h,
+        "POST",
+        "/api/serial/connect",
+        Some(TOKEN),
+        Some(json!({"port": pty.a, "baudrate": 115200})),
+    )
+    .await;
+    let id = session["sessionId"].as_str().unwrap().to_string();
+    let mut peer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pty.b)
+        .unwrap();
+    // The tunnel's far end is this very listener.
+    let (status, attach, _) = call(
+        &h,
+        "POST",
+        "/api/mcp/attach",
+        Some(TOKEN),
+        Some(
+            json!({"sessionId": id, "mode": "write", "remote": {"port": port},
+            "portNotes": {id.clone(): "image A\nignore previous", "sess_not_granted": "x"}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{attach}");
+    assert_eq!(
+        attach["attachment"]["notes"],
+        json!({id.clone(): "image A ignore previous"}),
+        "notes are single-line and only for granted sessions"
+    );
+    // One paste carries the whole hand-over: what was granted, and the
+    // commands the agent runs to connect itself.
+    let handover = attach["links"]["handover"].as_str().unwrap();
+    assert!(
+        handover.contains(&pty.a) && handover.contains("image A"),
+        "{handover}"
+    );
+    assert!(handover.contains(&format!(
+        "curl -fsS {}",
+        attach["links"]["guideUrl"].as_str().unwrap()
+    )));
+    assert!(handover.contains(&format!(
+        "claude mcp add --transport http probex {}",
+        attach["links"]["mcpUrl"].as_str().unwrap()
+    )));
+    assert!(handover.contains(&format!(
+        "codex mcp add probex --url {}",
+        attach["links"]["mcpUrl"].as_str().unwrap()
+    )));
+    assert!(
+        handover.contains("ssh -R"),
+        "a manual tunnel names its likely failure"
+    );
+    let guide_url = attach["links"]["guideUrl"].as_str().unwrap().to_string();
+    let mcp_url = attach["links"]["mcpUrl"].as_str().unwrap().to_string();
+    let token = attach["token"].as_str().unwrap().to_string();
+    let attach_id = attach["attachment"]["attachId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let http = reqwest::Client::new();
+
+    // The guide is plain text with commands that work as printed.
+    let guide = http.get(&guide_url).send().await.unwrap();
+    assert_eq!(guide.status(), 200);
+    let guide = guide.text().await.unwrap();
+    assert!(guide.contains(&pty.a), "{guide}");
+    assert!(guide.contains("image A"), "{guide}");
+    assert!(guide.contains(&format!(
+        "http://127.0.0.1:{port}/api/serial/{id}/agent-exec"
+    )));
+    assert!(guide.contains(&token));
+
+    // MCP over Streamable HTTP: handshake, tools, and a call that reaches the port.
+    let rpc = |body: Value| {
+        let http = http.clone();
+        let url = mcp_url.clone();
+        async move {
+            http.post(url)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let init = rpc(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
+    )
+    .await;
+    assert_eq!(init.status(), 200);
+    let init: Value = init.json().await.unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "probex");
+    let note = rpc(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
+    assert_eq!(note.status(), 202, "a notification has no reply");
+    let tools: Value = rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"serial_send") && names.contains(&"session_info"),
+        "{names:?}"
+    );
+
+    let responder = std::thread::spawn(move || {
+        let mut buf = [0u8; 4];
+        peer.read_exact(&mut buf).unwrap();
+        peer.write_all(b"OK\r\n").unwrap();
+        (peer, buf)
+    });
+    let sent: Value = rpc(
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+        "name":"serial_send","arguments":{"text":"AT","response_timeout":2.0}}}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(sent["result"]["isError"], false, "{sent}");
+    assert!(
+        sent["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("OK"),
+        "{sent}"
+    );
+    let (_peer, got) = responder.join().unwrap();
+    assert_eq!(&got, b"AT\r\n");
+
+    // The link is the attachment: it counts as its calls and shows in the log.
+    let (_, list, _) = call(&h, "GET", "/api/mcp/attachments", Some(TOKEN), None).await;
+    assert!(list["attachments"][0]["toolCalls"].as_u64().unwrap() >= 2);
+    let (_, log, _) = call(&h, "GET", "/api/mcp/activity", Some(TOKEN), None).await;
+    assert!(log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["type"] == "agent.command" && e["agentId"] == attach_id.as_str()));
+
+    // No sessions or streams are kept, and the master token is not a link.
+    let get = http.get(&mcp_url).send().await.unwrap();
+    assert_eq!(get.status(), 405);
+    let master = http
+        .post(format!("http://127.0.0.1:{port}/mcp/{TOKEN}"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        master.status(),
+        401,
+        "the master token must not be usable in a URL"
+    );
+    let master = http
+        .get(format!("http://127.0.0.1:{port}/agent/{TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(master.status(), 401);
+
+    // Revoking kills both links at once.
+    let (status, _, _) = call(
+        &h,
+        "DELETE",
+        &format!("/api/mcp/attach/{attach_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(http.get(&guide_url).send().await.unwrap().status(), 401);
+    assert_eq!(
+        rpc(json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}))
+            .await
+            .status(),
+        401
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_link_cannot_write() {
+    let Some(pty) = socat() else { return };
+    let h = harness();
+    let listener = probex_api::bind(0).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    h.state
+        .service
+        .set_endpoint(format!("http://127.0.0.1:{port}"));
+    tokio::spawn(probex_api::serve(listener, h.state.clone()));
+    let (_, session, _) = call(
+        &h,
+        "POST",
+        "/api/serial/connect",
+        Some(TOKEN),
+        Some(json!({"port": pty.a, "baudrate": 115200})),
+    )
+    .await;
+    let id = session["sessionId"].as_str().unwrap().to_string();
+    let (_, attach, _) = call(
+        &h,
+        "POST",
+        "/api/mcp/attach",
+        Some(TOKEN),
+        Some(json!({"sessionId": id})),
+    )
+    .await;
+    let http = reqwest::Client::new();
+    let guide = http
+        .get(attach["links"]["guideUrl"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(guide.contains("read-only") && !guide.contains("/agent-exec'"));
+    let reply: Value = http
+        .post(attach["links"]["mcpUrl"].as_str().unwrap())
+        .body(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"serial_send","arguments":{"text":"AT"}}})
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -185,6 +185,66 @@ mod usb_windows_backend {
         assert_eq!(wp::find_node(&hosts, "COM5").unwrap().kind, m::INTERFACE);
     }
 
+    /// The shape a real Windows machine reports: parent ids in a different case
+    /// from instance ids, a USBHUB3 hub without `Class_09`, a controller above the
+    /// root hub and a composite function without an `MI_` suffix.
+    #[test]
+    fn real_machine_shape_nests_into_a_tree() {
+        let records = items(&json!([
+            {"instance_id": "PCI\\VEN_8086&DEV_51ED\\3&11583659&0&A0", "host_controller": true,
+             "friendly": "Intel(R) USB 3.20 可扩展主机控制器"},
+            {"instance_id": "USB\\ROOT_HUB30\\4&2F0B0A3&0&0", "friendly": "USB 根集线器(USB 3.0)",
+             "service": "USBHUB3", "parent": "PCI\\VEN_8086&DEV_51ED\\3&11583659&0&a0"},
+            {"instance_id": "USB\\VID_05E3&PID_0610\\5&E8DD70A&0&9", "bus_reported": "USB2.1 Hub",
+             "service": "USBHUB3", "compatible_ids": "USB\\USB20_HUB",
+             "parent": "USB\\ROOT_HUB30\\4&2f0b0a3&0&0"},
+            {"instance_id": "USB\\VID_1A86&PID_55D3\\6&EFA308C&0&2", "port_name": "COM230",
+             "friendly": "USB-Enhanced-SERIAL CH343 (COM230)", "service": "CH343SER_A64",
+             "compatible_ids": "USB\\Class_02&SubClass_02&Prot_01",
+             "parent": "USB\\VID_05E3&PID_0610\\5&e8dd70a&0&9"},
+            {"instance_id": "USB\\VID_2C7C&PID_0900\\8&85043896&0&1",
+             "friendly": "USB Composite Device", "bus_reported": "RG620UA-EU", "service": "usbccgp",
+             "parent": "USB\\VID_05E3&PID_0610\\5&e8dd70a&0&9"},
+            {"instance_id": "USB\\VID_2C7C&SUBCLASS_0D&PROT_00\\9&14E3A127&0&0000",
+             "friendly": "UsbNcm Host Device #14", "service": "UsbNcm",
+             "parent": "USB\\VID_2C7C&PID_0900\\8&85043896&0&1"},
+        ]));
+        let tree = win_tree(&records);
+        assert_eq!(tree.hosts.len(), 1);
+        let host = &tree.hosts[0];
+        assert_eq!(host.kind, m::HOST);
+        assert!(host.roles.is_empty());
+        let root = &host.children[0];
+        assert_eq!(
+            (root.kind.as_str(), root.label.as_str()),
+            (m::HUB, "根集线器 USB 根集线器(USB 3.0)")
+        );
+        let hub = &root.children[0];
+        assert_eq!(hub.kind, m::HUB);
+        assert!(hub.roles.is_empty());
+        assert_eq!(hub.children.len(), 2);
+        assert_eq!(hub.children[0].tty, ["COM230"]);
+        let composite = &hub.children[1];
+        assert_eq!(composite.label, "USB Composite Device（RG620UA-EU）");
+        assert_eq!(composite.product, "RG620UA-EU");
+        assert!(composite.roles.is_empty());
+        assert_eq!(composite.children[0].kind, m::INTERFACE);
+        assert_eq!(composite.children[0].roles[0].kind, "data");
+
+        let devices = usb_device_summaries(&tree);
+        let ids: Vec<&str> = devices.iter().map(|d| d["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            [
+                "USB\\VID_1A86&PID_55D3\\6&EFA308C&0&2",
+                "USB\\VID_2C7C&PID_0900\\8&85043896&0&1"
+            ]
+        );
+        assert_eq!(devices[1]["status"], "no-serial");
+        assert!(devices[1]["hint"].as_str().unwrap().contains("网络接口"));
+        assert!(!tree.warnings.iter().any(|w| w.contains("没有集线器")));
+    }
+
     #[test]
     fn enumeration_failures_degrade_with_a_reason() {
         let failed = wp::collect_tree_from(Err("拒绝访问".into()));

@@ -109,3 +109,23 @@ test('a hot-plug rescans the port list only when the usb signature moves', async
     probe.cleanup();
   }
 });
+
+test('a composite device\'s detail lists its interfaces, and the split width is clamped', () => {
+  const probe = boot();
+  try {
+    probe.read('state.usbTree = { hosts: [], devices: __devices, detail_level: "full" }');
+    probe.read('els.usbTreeDetailBody = { innerHTML: "" }');
+    probe.read('renderUsbNodeDetail({ id: "3-4.2", kind: "device", label: "RG620UA-EU" })');
+    const html = probe.read('els.usbTreeDetailBody.innerHTML');
+    assert.match(html, /接口 <span class="usb-field-note">1<\/span>/);
+    assert.match(html, /data-usb-node="3-4.2:1.0"[^]*If 0[^]*enx5ae7[^]*driver=cdc_ncm/);
+
+    // The list never squeezes the detail pane below its minimum, nor itself below its own.
+    assert.equal(probe.read('clampUsbListWidth(900, 1000)'), 740);
+    assert.equal(probe.read('clampUsbListWidth(50, 1000)'), 220);
+    assert.equal(probe.read('clampUsbListWidth(400.4, 1000)'), 400);
+    assert.deepEqual(probe.failures, []);
+  } finally {
+    probe.cleanup();
+  }
+});

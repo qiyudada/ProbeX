@@ -20,6 +20,9 @@ pub struct SessionTarget {
     pub session_id: String,
     pub port: String,
     pub baudrate: Option<i64>,
+    /// What the user said this port is (e.g. which firmware image), so an
+    /// agent can tell two ports of the same module apart.
+    pub note: String,
 }
 
 impl SessionTarget {
@@ -32,6 +35,21 @@ impl SessionTarget {
             session_id: session_id.into(),
             port: port.into(),
             baudrate,
+            note: String::new(),
+        }
+    }
+
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.note = note.into();
+        self
+    }
+
+    /// `COM5` or `COM5 (image A)`.
+    pub fn describe(&self) -> String {
+        if self.note.is_empty() {
+            self.port.clone()
+        } else {
+            format!("{} ({})", self.port, self.note)
         }
     }
 }
@@ -111,14 +129,31 @@ impl SessionRouting {
         }
     }
 
+    /// True when more than one port is reachable, so every call must name one.
+    pub fn requires_port(&self) -> bool {
+        self.targets.iter().filter(|t| !t.port.is_empty()).count() > 1
+    }
+
     /// `_routed_target`: the session whose port matches `requested`, the
     /// current one when nothing was requested, an error otherwise.
     pub fn target_for(&self, requested: &str) -> ToolResult<SessionTarget> {
         let requested = requested.trim();
+        let targets = self.all_targets();
         if requested.is_empty() {
+            // With several ports a silent default is a command on the wrong
+            // device; the agent has to say which one it means.
+            if self.requires_port() {
+                let listed = targets
+                    .iter()
+                    .map(SessionTarget::describe)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(ToolError::new(format!(
+                    "This authorisation covers more than one serial port: {listed}. Name the target with `port`; nothing was sent."
+                )));
+            }
             return Ok(self.default_target());
         }
-        let targets = self.all_targets();
         if let Some(target) = targets
             .iter()
             .find(|target| !target.port.is_empty() && same_port(requested, &target.port))
@@ -235,6 +270,7 @@ pub fn parse_session_targets(value: &str) -> Result<Vec<SessionTarget>, String> 
             session_id,
             port,
             baudrate,
+            note: text("note"),
         });
     }
     Ok(targets)

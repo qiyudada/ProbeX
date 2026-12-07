@@ -1,13 +1,18 @@
-# Rust
-/target/
-**/*.rs.bk
+# Local tool caches
+.cache/
 
-# Tauri
+# Node and package-manager caches
+node_modules/
+.npm/
+*.tsbuildinfo
+npm-debug.log*
+
+# Rust and Tauri caches
+/target/
+/target-*/
+**/*.rs.bk
 app/desktop-tauri/src-tauri/gen/
 app/desktop-tauri/src-tauri/target/
-
-# Node
-node_modules/
 
 # Local environment / secrets
 .env

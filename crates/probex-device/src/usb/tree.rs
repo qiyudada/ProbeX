@@ -450,7 +450,7 @@ fn device_status(
         return (
             STATUS_NO_SERIAL,
             format!(
-                "当前 USB 组合只暴露网络接口 {what}{netdev}，没有 AT/DIAG 串口。需要把模块切换到包含串口的 USB 模式/组合，重新枚举后才会出现串口。"
+                "当前 USB 组合只暴露网络接口 {what}{netdev}，没有任何串口（AT/DIAG/NMEA/Modem 等）。需要把模块切换到包含串口的 USB 模式/组合，重新枚举后才会出现串口。"
             ),
         );
     }

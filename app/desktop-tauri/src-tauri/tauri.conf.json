@@ -13,9 +13,9 @@
       "csp": {
         "default-src": "'self' ipc: http://ipc.localhost",
         "script-src": "'self' 'unsafe-inline'",
-        "style-src": "'self' 'unsafe-inline'",
+        "style-src": "'self' 'unsafe-inline' https://cdn-font.hyperos.mi.com",
         "img-src": "'self' data: blob: asset: http://asset.localhost",
-        "font-src": "'self' data:",
+        "font-src": "'self' data: https://cdn-file.hyperos.mi.com",
         "connect-src": "ipc: http://ipc.localhost http://127.0.0.1:* ws://127.0.0.1:*"
       }
     }

@@ -43,7 +43,15 @@
   --titlebar-h: 28px;
   --titlebar-btn: 18px;
   --mono: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
-  --ui: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --ui: "JetBrains Mono", "MiSans VF", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 100 800;
+  font-display: swap;
+  src: url("./fonts/JetBrainsMono-wght.woff2") format("woff2");
 }
 
 :root[data-theme]:not([data-theme="default"]) {
@@ -1645,7 +1653,6 @@ input[type="checkbox"] {
 .toolbar-btn .icon,
 .qc-menu-item .icon,
 .device-card-action .icon,
-.cmd-copy-btn .icon,
 .qc-fav-head .icon,
 .line-mark-pill-jump .icon {
   margin-right: 5px;
@@ -4766,8 +4773,10 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 }
 
 .usb-split {
+  /* --usb-list-w is set by dragging the handle; unset means the default ratio. */
+  position: relative;
   display: grid;
-  grid-template-columns: minmax(280px, 1fr) minmax(320px, 1.25fr);
+  grid-template-columns: var(--usb-list-w, minmax(280px, 1fr)) 0 minmax(280px, 1.25fr);
   /* Takes the stage's leftover height, and `min-height: 0` is what lets the two
      panes scroll inside it instead of the column growing without bound. */
   flex: 1 1 auto;
@@ -4943,6 +4952,33 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   font-size: 11px;
 }
 
+.usb-split-handle {
+  position: relative;
+  z-index: 5;
+  width: 8px;
+  margin-left: -4px;
+  cursor: col-resize;
+  outline: none;
+}
+
+.usb-split-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  transition: background 0.15s;
+}
+
+.usb-split-handle:hover::after,
+.usb-split-handle:focus-visible::after,
+.usb-split-handle.is-dragging::after {
+  background: rgba(var(--accent-rgb), 0.65);
+}
+
 .usb-detail {
   min-height: 0;
   overflow: auto;
@@ -5030,6 +5066,14 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   line-height: 1.7;
 }
 
+.usb-basis li[data-usb-node] {
+  cursor: pointer;
+}
+
+.usb-basis li[data-usb-node]:hover {
+  color: var(--accent);
+}
+
 .usb-basis li::marker {
   color: var(--text-muted);
 }
@@ -5083,6 +5127,10 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   .usb-split {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(140px, 40%) minmax(0, 1fr);
+  }
+
+  .usb-split-handle {
+    display: none;
   }
 
   .usb-list {
@@ -5724,7 +5772,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
      widest child's min-content, so one long header or unbroken token made the
      panel's contents wider than its track and clipped them off the right edge. */
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr);
   border-color: rgba(116, 135, 158, 0.12);
   background: rgba(17, 22, 28, 0.78);
 }
@@ -5744,7 +5792,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   display: none;
 }
 
-/* Rides the panel's left border, out of flow so the panel's three grid rows
+/* Rides the panel's left border, out of flow so the panel's grid rows
    are untouched. Same grab-line treatment as .sidebar-resize-handle. */
 .ai-panel-resize-handle {
   position: absolute;
@@ -5776,7 +5824,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 }
 
 .ai-panel-head .section-label {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5979,31 +6027,12 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   50% { opacity: 0.3; }
 }
 
-.chat-thread {
-  min-height: 0;
-  overflow: auto;
-  padding: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
 .chat-bubble {
   border: 1px solid rgba(116, 135, 158, 0.12);
   border-radius: var(--radius-md);
   padding: 9px;
   font-size: 12px;
   line-height: 1.45;
-}
-
-.chat-bubble.user {
-  border-color: rgba(var(--accent-blue-rgb), 0.32);
-  background: rgba(var(--accent-blue-rgb), 0.11);
-}
-
-.chat-bubble.assistant {
-  border-color: rgba(var(--accent-violet-rgb), 0.34);
-  background: rgba(var(--accent-violet-rgb), 0.1);
 }
 
 .chat-bubble.system {
@@ -6022,63 +6051,12 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 .bubble-content {
   min-width: 0;
   /* Paths, URLs and hex dumps are single unbroken tokens; without this they
-     set the bubble's width and run off the panel's right edge. Code blocks keep
-     their own horizontal scroll (.code-body). */
+     set the card's width and run off the panel's right edge. */
   overflow-wrap: anywhere;
-}
-
-.bubble-content table {
-  display: block;
-  max-width: 100%;
-  overflow-x: auto;
 }
 
 .bubble-content p {
   margin: 0;
-}
-
-.code-block {
-  margin-top: 6px;
-  border: 1px solid rgba(116, 135, 158, 0.14);
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-}
-
-.code-head {
-  min-height: 24px;
-  display: flex;
-  align-items: center;
-  padding: 0 8px;
-  border-bottom: 1px solid var(--border);
-  color: #c5d0e1;
-  font-family: var(--mono);
-  font-size: 10px;
-  background: #151e2a;
-}
-
-.code-body {
-  margin: 0;
-  padding: 8px;
-  overflow-x: auto;
-  color: #cfe2ff;
-  font-family: var(--mono);
-  font-size: 12px;
-}
-
-.token-keyword {
-  color: #7edfc9;
-}
-
-.token-string {
-  color: #b0e596;
-}
-
-.token-number {
-  color: #f0cf94;
-}
-
-.token-comment {
-  color: #738398;
 }
 
 .palette-shell {
@@ -7819,7 +7797,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
-   AI Assistant — chat input bar, command cards, risk badges
+   AI Assistant — panel head, approval cards
    ═══════════════════════════════════════════════════════════════════════ */
 
 /* ── panel head actions ───────────────────────────────────────────────── */
@@ -7829,242 +7807,28 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-}
-
-.ai-tool-select {
-  font-size: 11px;
-  font-family: inherit;
-  color: var(--text-primary);
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(116, 135, 158, 0.18);
-  border-radius: var(--radius-xs);
-  padding: 2px 6px;
-  cursor: pointer;
-  appearance: none;
-  -webkit-appearance: none;
-}
-.ai-tool-select:focus {
-  outline: none;
-  border-color: var(--accent-violet, #8b77e5);
-}
-.ai-tool-select.ai-tool-ready {
-  color: #86efac;
-  background: rgba(34, 197, 94, 0.12);
-  border-color: rgba(34, 197, 94, 0.42);
-  box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.08) inset;
-}
-.ai-tool-select.ai-tool-unavailable {
-  color: #fca5a5;
-  background: rgba(239, 68, 68, 0.12);
-  border-color: rgba(239, 68, 68, 0.5);
-  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.08) inset;
-}
-.ai-tool-select.ai-tool-unknown {
-  color: var(--text-muted);
-  background: rgba(148, 163, 184, 0.1);
-  border-color: rgba(148, 163, 184, 0.24);
-}
-
-/* ── chat input bar ────────────────────────────────────────────────────── */
-
-.chat-input-bar {
-  border-top: 1px solid rgba(116, 135, 158, 0.12);
-  background: rgba(17, 22, 28, 0.6);
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-#ai-question-input {
-  width: 100%;
-  resize: vertical;
-  min-height: 36px;
-  max-height: 120px;
-  font-family: inherit;
-  font-size: 13px;
-  color: var(--text-primary);
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(116, 135, 158, 0.18);
-  border-radius: var(--radius-sm);
-  padding: 7px 10px;
-  line-height: 1.45;
-  box-sizing: border-box;
-  transition: border-color 0.15s;
-}
-#ai-question-input:focus {
-  outline: none;
-  border-color: var(--accent-violet, #8b77e5);
-  box-shadow: 0 0 8px rgba(139, 119, 229, 0.12);
-}
-#ai-question-input::placeholder {
-  color: var(--text-dim);
-  opacity: 0.55;
-}
-
-.chat-input-actions {
-  display: flex;
-  /* A narrow panel wraps the toggles above Ask instead of clipping Ask. */
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px 8px;
-}
-
-.chat-input-actions .ai-send-btn {
   margin-left: auto;
 }
 
-.ctx-toggles {
-  display: flex;
-  flex-wrap: wrap;
-  min-width: 0;
-  gap: 6px;
-}
-
-.ctx-toggle {
-  white-space: nowrap;
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  font-size: 10px;
-  font-family: inherit;
-  color: var(--text-dim);
-  cursor: pointer;
-  user-select: none;
-  padding: 2px 7px;
-  border-radius: var(--radius-lg);
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(116, 135, 158, 0.12);
-  transition: background 0.15s, border-color 0.15s;
-}
-.ctx-toggle:hover {
-  background: rgba(139, 119, 229, 0.08);
-  border-color: rgba(139, 119, 229, 0.25);
-}
-.ctx-toggle input[type="checkbox"] {
-  width: 11px;
-  height: 11px;
-  accent-color: var(--accent-violet, #8b77e5);
-  cursor: pointer;
-}
-.ctx-toggle:has(input:checked) {
-  color: var(--text-primary);
-  background: rgba(139, 119, 229, 0.1);
-  border-color: rgba(139, 119, 229, 0.25);
-}
-
-.ai-send-btn {
-  font-size: 12px;
-  font-family: inherit;
+/* Pending approvals, beside the title so it reads as "the Assistant needs you". */
+.ai-panel-head #aa-badge {
+  flex: 0 0 auto;
+  margin-left: 0;
+  line-height: 16px;
   font-weight: 600;
-  color: #fff;
-  background: linear-gradient(135deg, var(--accent-violet, #8b77e5), #6c5ce7);
-  border: none;
-  border-radius: var(--radius-sm);
-  padding: 5px 16px;
-  cursor: pointer;
-  transition: box-shadow 0.15s, opacity 0.15s;
-}
-.ai-send-btn:hover {
-  box-shadow: 0 0 14px rgba(139, 119, 229, 0.32);
-}
-.ai-send-btn:active {
-  opacity: 0.8;
-}
-.ai-send-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
 }
 
-/* ── AI drive mode ─────────────────────────────────────────────────────── */
-
-/* Lives above the composer inside the AI panel, and refuses to shrink: the
-   chat thread is the flexible part of this column, so showing the banner costs
-   the transcript a few pixels and moves nothing in the terminal. */
-.agent-banner {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-shrink: 0;
-  margin: 6px 8px 0;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  background: rgba(255, 176, 32, 0.1);
-  border: 1px solid rgba(255, 176, 32, 0.32);
-  font-size: 11px;
-  color: var(--text-primary);
-}
-.agent-banner-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #ffb020;
-  flex-shrink: 0;
-  animation: agent-pulse 1.4s ease-in-out infinite;
-}
-@keyframes agent-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.25; }
-}
-.agent-banner-text {
-  flex: 1;
-}
-.agent-banner-stop {
-  font-family: inherit;
-  font-size: 10px;
-  font-weight: 600;
-  color: #ffd7a0;
-  background: rgba(255, 176, 32, 0.16);
-  border: 1px solid rgba(255, 176, 32, 0.4);
-  border-radius: var(--radius-lg);
-  padding: 2px 9px;
-  cursor: pointer;
-}
-.agent-banner-stop:hover {
-  background: rgba(255, 176, 32, 0.26);
-}
-.agent-banner-stop:disabled {
-  opacity: 0.5;
-  cursor: progress;
-}
-
-/* The drive switch is a different kind of control from HW/Log: those change
-   what the AI is shown, this one hands it the port. So it is marked amber, and
-   switching it on should not look like switching on a context checkbox. */
-.ctx-toggle-drive:has(input:checked) {
-  color: #ffd7a0;
-  background: rgba(255, 176, 32, 0.12);
-  border-color: rgba(255, 176, 32, 0.42);
-}
-.ctx-toggle-drive:has(input:checked) input[type="checkbox"] {
-  accent-color: #ffb020;
-}
-/* Locked while a task runs -- the switch is not a kill switch. */
-.ctx-toggle:has(input:disabled) {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-/* Cards the agent raises in the chat: a command it has sent, a command it
-   wants confirmed, and the handover when it gives the port back.
-   Qualified with `.chat-bubble` because these ride on `.chat-bubble.assistant`
-   / `.chat-bubble.system`, which are two classes deep -- a bare class here
-   loses to them and the amber never shows. */
+/* Cards an external agent raises in the access view: a command it wants
+   confirmed. Qualified with `.chat-bubble` because these ride on
+   `.chat-bubble.system`, which is two classes deep -- a bare class here loses
+   to it and the amber never shows. */
 .chat-bubble.agent-card {
   border-color: rgba(255, 176, 32, 0.3);
 }
-.chat-bubble.agent-command-bubble {
-  border-color: rgba(255, 176, 32, 0.42);
-  background: rgba(255, 176, 32, 0.08);
-}
-.chat-bubble.agent-card .bubble-content p,
-.chat-bubble.agent-command-bubble .bubble-content p {
+.chat-bubble.agent-card .bubble-content p {
   margin: 0 0 6px;
 }
-.chat-bubble.agent-card .bubble-content p:last-child,
-.chat-bubble.agent-command-bubble .bubble-content p:last-child {
+.chat-bubble.agent-card .bubble-content p:last-child {
   margin-bottom: 0;
 }
 .agent-confirm-cmd {
@@ -8120,270 +7884,6 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   font-size: 10px;
   margin-top: 6px;
 }
-.agent-handover-list {
-  margin: 4px 0;
-  padding-left: 16px;
-  font-size: 11px;
-}
-.agent-handover-list code {
-  font-family: var(--mono);
-  color: var(--text-primary);
-  word-break: break-all;
-}
-.agent-handover-empty {
-  color: var(--text-dim);
-  list-style: none;
-  margin-left: -16px;
-}
-.agent-handover-foot {
-  color: var(--text-dim);
-  font-family: var(--mono);
-  font-size: 10px;
-}
-/* What the agent read, summarised: the window it covers, how far to trust it,
-   then the opening lines. The device's full bytes stay in the terminal, so this
-   is deliberately small. */
-.chat-bubble.agent-result {
-  border-color: rgba(var(--accent-blue-rgb), 0.26);
-}
-.agent-result-facts {
-  color: var(--text-dim);
-  font-family: var(--mono);
-  font-size: 10px;
-  margin: 0 0 5px;
-}
-.agent-result-warn {
-  color: #ffb020;
-  font-size: 10px;
-  margin: 0 0 4px;
-}
-.agent-result-body {
-  font-family: var(--mono);
-  font-size: 10px;
-  line-height: 1.4;
-  background: rgba(0, 0, 0, 0.3);
-  border-radius: var(--radius-sm);
-  padding: 6px 8px;
-  margin: 0;
-  max-height: 180px;
-  overflow: auto;
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-/* The live bubble carries plain text, not parsed markup, so it needs the same
-   wrapping the markdown path gets from its <p> elements. */
-.chat-bubble.agent-streaming .bubble-content {
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-/* ── command cards ─────────────────────────────────────────────────────── */
-
-.cmd-cards {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin: 10px 0;
-}
-
-.cmd-card {
-  border: 1px solid rgba(116, 135, 158, 0.16);
-  border-radius: var(--radius-md);
-  overflow: hidden;
-  background: rgba(20, 28, 38, 0.7);
-  transition: border-color 0.15s;
-}
-
-.cmd-card.risk-safe {
-  border-left: 3px solid #4ade80;
-}
-
-.cmd-card.risk-caution {
-  border-left: 3px solid #fbbf24;
-}
-
-.cmd-card.risk-dangerous {
-  border-left: 3px solid #ef4444;
-  background: rgba(239, 68, 68, 0.05);
-}
-
-.cmd-card-body {
-  padding: 8px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.cmd-risk-badge {
-  display: inline-block;
-  font-size: 9px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  padding: 1px 6px;
-  border-radius: var(--radius-xs);
-  width: fit-content;
-}
-.cmd-risk-badge.risk-safe {
-  color: #4ade80;
-  background: rgba(74, 222, 128, 0.12);
-}
-.cmd-risk-badge.risk-caution {
-  color: #fbbf24;
-  background: rgba(251, 191, 36, 0.12);
-}
-.cmd-risk-badge.risk-dangerous {
-  color: #ef4444;
-  background: rgba(239, 68, 68, 0.15);
-}
-
-.cmd-desc {
-  font-size: 12px;
-  color: var(--text-primary);
-  line-height: 1.4;
-}
-
-.cmd-text {
-  display: block;
-  font-size: 12px;
-  font-family: 'Cascadia Code', 'Fira Code', 'JetBrains Mono', 'Consolas', monospace;
-  color: var(--text-primary);
-  background: rgba(0, 0, 0, 0.3);
-  padding: 6px 10px;
-  border-radius: var(--radius-xs);
-  margin-top: 4px;
-  overflow-x: auto;
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-
-.cmd-card-actions {
-  display: flex;
-  gap: 6px;
-  padding: 6px 10px 8px;
-}
-
-.cmd-send-btn,
-.cmd-copy-btn {
-  font-size: 11px;
-  font-family: inherit;
-  font-weight: 600;
-  border: 1px solid rgba(116, 135, 158, 0.2);
-  border-radius: var(--radius-sm);
-  padding: 4px 12px;
-  cursor: pointer;
-  transition: background 0.15s, box-shadow 0.15s;
-}
-
-.cmd-send-btn {
-  color: #fff;
-  background: linear-gradient(135deg, var(--accent-violet, #8b77e5), #6c5ce7);
-  border-color: transparent;
-}
-.cmd-send-btn:hover {
-  box-shadow: 0 0 12px rgba(139, 119, 229, 0.28);
-}
-
-.cmd-copy-btn {
-  color: var(--text-secondary);
-  background: rgba(255, 255, 255, 0.04);
-}
-.cmd-copy-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
-}
-
-/* ── code references ───────────────────────────────────────────────────── */
-
-.code-refs {
-  margin: 10px 0;
-  padding: 8px 10px;
-  background: rgba(139, 119, 229, 0.04);
-  border: 1px solid rgba(139, 119, 229, 0.12);
-  border-radius: var(--radius-sm);
-}
-
-.code-refs-title {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  margin-bottom: 6px;
-}
-
-.code-ref {
-  font-size: 11px;
-  padding: 4px 0;
-  border-bottom: 1px solid rgba(116, 135, 158, 0.06);
-}
-.code-ref:last-child {
-  border-bottom: none;
-}
-
-.code-ref-loc {
-  color: var(--accent-violet, #8b77e5);
-  font-family: 'Cascadia Code', 'Fira Code', 'JetBrains Mono', 'Consolas', monospace;
-  font-size: 11px;
-}
-
-.code-ref-snippet {
-  display: block;
-  margin-top: 3px;
-  color: var(--text-dim);
-  font-size: 11px;
-  font-family: 'Cascadia Code', 'Fira Code', 'JetBrains Mono', 'Consolas', monospace;
-  background: rgba(0, 0, 0, 0.2);
-  padding: 3px 8px;
-  border-radius: var(--radius-xs);
-  overflow-x: auto;
-  white-space: pre-wrap;
-}
-
-/* ── ai notes ──────────────────────────────────────────────────────────── */
-
-.ai-notes {
-  font-size: 11px;
-  color: var(--text-dim);
-  margin-top: 8px;
-  padding: 6px 10px;
-  background: rgba(251, 191, 36, 0.06);
-  border: 1px solid rgba(251, 191, 36, 0.15);
-  border-radius: var(--radius-sm);
-  line-height: 1.5;
-}
-
-.ai-answer {
-  line-height: 1.6;
-}
-
-/* ── failure detected alert ────────────────────────────────────────────── */
-
-.analyze-failure-btn {
-  font-size: 11px;
-  font-family: inherit;
-  font-weight: 600;
-  color: #fff;
-  background: linear-gradient(135deg, var(--accent-violet, #8b77e5), #6c5ce7);
-  border: none;
-  border-radius: var(--radius-sm);
-  padding: 4px 14px;
-  cursor: pointer;
-  margin-top: 6px;
-  transition: box-shadow 0.15s;
-}
-.analyze-failure-btn:hover {
-  box-shadow: 0 0 14px rgba(139, 119, 229, 0.32);
-}
-
-/* ── streaming bubble ──────────────────────────────────────────────────── */
-
-.chat-bubble.streaming .bubble-content::after {
-  content: '▍';
-  animation: blink 1s step-end infinite;
-  color: var(--accent-violet, #8b77e5);
-}
-@keyframes blink {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0; }
-}
 
 /* ── External editor preferences ────────────────────────────────────── */
 
@@ -8406,28 +7906,6 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   width: 100%;
   box-sizing: border-box;
   resize: vertical;
-}
-
-/* External MCP attach modal: header plus a scrolling stack, like Settings
-   without the summary row between them. */
-.mcp-attach-window {
-  grid-template-rows: auto minmax(0, 1fr);
-}
-
-.mcp-attach-form {
-  display: flex;
-  align-items: flex-end;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-top: 10px;
-}
-
-.mcp-attach-form .inline-input {
-  flex: 1 1 150px;
-}
-
-.mcp-attach-form .action-btn {
-  flex: 0 0 auto;
 }
 
 .mcp-attach-list {
@@ -8474,6 +7952,11 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   flex: 0 0 auto;
 }
 
+.mcp-attach-item-actions .is-expiring {
+  border-color: var(--warning, #d29922);
+  color: var(--warning, #d29922);
+}
+
 .mcp-attach-badge {
   padding: 1px 6px;
   border: 1px solid rgba(var(--accent-rgb), 0.35);
@@ -8485,6 +7968,18 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 }
 
 .mcp-attach-badge.is-write {
+  border-color: rgba(224, 108, 117, 0.5);
+  color: #e06c75;
+}
+
+.mcp-attach-mode {
+  width: auto;
+  min-width: 0;
+  padding: 1px 4px;
+  font-size: 11px;
+}
+
+.mcp-attach-mode.is-write {
   border-color: rgba(224, 108, 117, 0.5);
   color: #e06c75;
 }
@@ -8509,40 +8004,6 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 .editor-test-status.ok { color: var(--accent-green, #3fb98f); }
 .editor-test-status.err { color: var(--accent-red, #e06c75); }
-
-.local-model-settings {
-  display: grid;
-  gap: 10px;
-}
-
-.local-model-toolbar,
-.local-model-pull-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.local-model-toolbar .editor-test-status {
-  flex: 1 1 260px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.local-model-pull-row .compact-input {
-  flex: 1 1 200px;
-  min-width: 160px;
-}
-
-.local-model-progress {
-  width: 100%;
-  height: 7px;
-  accent-color: var(--accent);
-}
-
-.local-model-progress[hidden] {
-  display: none;
-}
 
 .editor-availability-list {
   display: grid;
@@ -8952,4 +8413,260 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 .home-link-btn:hover {
   color: var(--accent);
+}
+
+/* ── Assistant: badge and pane ─────────────────────────────────────────── */
+
+.assistant-tab-badge {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 10px;
+}
+
+.assistant-pane {
+  min-height: 0;
+  min-width: 0;
+}
+
+/* ── Assistant: agent access ───────────────────────────────────────────── */
+
+.agent-access {
+  overflow: hidden auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  background: rgba(116, 135, 158, 0.08);
+}
+
+.aa-section {
+  flex: 0 0 auto;
+  padding: 8px 10px;
+  background: rgba(17, 22, 28, 0.78);
+  min-width: 0;
+}
+
+.aa-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.aa-chip {
+  padding: 1px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.aa-chip.is-ok {
+  color: var(--accent);
+  border-color: rgba(var(--accent-rgb), 0.35);
+}
+
+.aa-title {
+  margin: 0 0 4px;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.aa-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.aa-title-row .aa-title {
+  margin: 0;
+}
+
+.aa-hint {
+  margin: 0 0 6px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.aa-sessions {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.aa-session {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+}
+
+.aa-session.is-current {
+  border-color: rgba(var(--accent-rgb), 0.35);
+}
+
+.aa-session label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  cursor: pointer;
+}
+
+.aa-session .aa-session-note {
+  flex: 1 1 80px;
+  min-width: 0;
+  font-size: 10.5px;
+}
+
+.aa-session small {
+  color: var(--text-muted);
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.aa-empty {
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.aa-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.aa-field {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.aa-field span {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.aa-field .compact-input,
+.aa-field .compact-select {
+  width: 100%;
+  min-width: 0;
+}
+
+.aa-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.aa-remote-hint {
+  grid-column: 1 / -1;
+}
+
+.aa-remote-hint .aa-hint {
+  margin: 0;
+  flex: 1 1 200px;
+}
+
+.aa-steps {
+  display: grid;
+  gap: 8px;
+}
+
+.aa-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 3px;
+  font-size: 11px;
+  color: var(--text);
+}
+
+.aa-step.is-primary .aa-step-text {
+  border-color: rgba(var(--accent-rgb), 0.5);
+  min-height: 120px;
+}
+
+.aa-step.is-primary .aa-step-head {
+  font-weight: 600;
+}
+
+.agent-confirm-port {
+  color: var(--danger);
+  font-family: var(--mono);
+}
+
+.aa-step-text {
+  width: 100%;
+  min-height: 56px;
+  max-height: 160px;
+  box-sizing: border-box;
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.aa-approvals {
+  background: rgba(224, 108, 117, 0.08);
+  border-left: 2px solid var(--danger);
+}
+
+.aa-approvals .agent-card {
+  margin-bottom: 6px;
+}
+
+.mcp-attach-item {
+  flex-wrap: wrap;
+}
+
+.mcp-attach-state {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.mcp-attach-state.is-active {
+  color: var(--accent);
+}
+
+.aa-log-actions {
+  display: flex;
+  gap: 4px;
+}
+
+/* The panel is narrow: its buttons and rows must wrap rather than spill out. */
+.agent-access .action-btn.action-small {
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.aa-title-row {
+  flex-wrap: wrap;
+}
+
+.aa-title {
+  white-space: nowrap;
+}
+
+.aa-log-actions {
+  flex-wrap: wrap;
 }

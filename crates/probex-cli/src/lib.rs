@@ -91,10 +91,11 @@ pub fn attach_parent_console() {
 
 /// Run a CLI invocation; returns the process exit code.
 pub fn run(args: Vec<String>) -> i32 {
-    let stdout = std::io::stdout();
-    let stderr = std::io::stderr();
-    let mut out = stdout.lock();
-    let mut err = stderr.lock();
+    // Unlocked handles (each write locks briefly). Holding the locks for the
+    // whole run would block every other thread that prints -- or exits, which
+    // flushes stdout -- for as long as a command like `mcp` sits on stdin.
+    let mut out = std::io::stdout();
+    let mut err = std::io::stderr();
     let code = run_with(args, &mut Io::new(&mut out, &mut err));
     let _ = out.flush();
     let _ = err.flush();

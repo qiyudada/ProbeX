@@ -216,6 +216,15 @@ fn describe_read_error(port: &str, err: &std::io::Error) -> String {
     }
 }
 
+fn write_bytes<W: Write + ?Sized>(port: &mut W, bytes: &[u8]) -> Result<usize, ProbeXError> {
+    // COMPort::flush calls FlushFileBuffers: an unbounded drain under flow
+    // control, not a prerequisite for sending bytes. Never drain per keystroke.
+    port.write_all(bytes).map_err(|e| {
+        ProbeXError::new(ErrorCode::DeviceError, format!("Serial write failed: {e}"))
+    })?;
+    Ok(bytes.len())
+}
+
 impl SerialLink {
     /// Open the port and start reading. Events go to `sink` from a background
     /// thread until [`SerialLink::close`] or a link failure.
@@ -316,8 +325,9 @@ impl SerialLink {
         !self.stop.load(Ordering::SeqCst)
     }
 
-    /// Write all bytes. Callers serialise frames with the session write lock;
-    /// this only guards the OS handle.
+    /// Submit all bytes without waiting for the transmit queue to drain.
+    /// Callers serialise frames with the session write lock; this only guards
+    /// the OS handle.
     pub fn write_all(&self, bytes: &[u8]) -> Result<usize, ProbeXError> {
         if !self.is_open() {
             return Err(ProbeXError::new(
@@ -326,12 +336,15 @@ impl SerialLink {
             ));
         }
         let mut port = self.writer.lock().unwrap();
-        port.write_all(bytes)
-            .and_then(|_| port.flush())
-            .map_err(|e| {
-                ProbeXError::new(ErrorCode::DeviceError, format!("Serial write failed: {e}"))
-            })?;
-        Ok(bytes.len())
+        write_bytes(port.as_mut(), bytes)
+    }
+
+    /// Explicit transmit drain for file-transfer protocol boundaries only.
+    /// On Windows this can wait indefinitely when flow control blocks output.
+    pub fn flush(&self) -> Result<(), ProbeXError> {
+        self.writer.lock().unwrap().flush().map_err(|e| {
+            ProbeXError::new(ErrorCode::DeviceError, format!("Serial flush failed: {e}"))
+        })
     }
 
     pub fn set_modem_lines(&self, dtr: Option<bool>, rts: Option<bool>) -> Result<(), ProbeXError> {
@@ -507,6 +520,51 @@ pub fn format_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct PartialWriter {
+        bytes: Vec<u8>,
+        fail_after: Option<usize>,
+    }
+
+    impl Write for PartialWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.fail_after == Some(self.bytes.len()) {
+                return Err(std::io::Error::new(ErrorKind::TimedOut, "write stalled"));
+            }
+            let n = bytes.len().min(1);
+            self.bytes.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            panic!("interactive writes must not wait for the transmit queue to drain");
+        }
+    }
+
+    #[test]
+    fn interactive_writes_complete_partial_writes_without_draining() {
+        let mut port = PartialWriter {
+            bytes: Vec::new(),
+            fail_after: None,
+        };
+        // Repeated keystrokes, UTF-8/paste and terminal escape sequences.
+        for bytes in [b"a".as_slice(), b"b", b"\xe4\xb8\xad\r\n", b"\x1b[A"] {
+            assert_eq!(write_bytes(&mut port, bytes).unwrap(), bytes.len());
+        }
+        assert_eq!(port.bytes, b"ab\xe4\xb8\xad\r\n\x1b[A");
+    }
+
+    #[test]
+    fn interactive_write_reports_partial_failure() {
+        let mut port = PartialWriter {
+            bytes: Vec::new(),
+            fail_after: Some(1),
+        };
+        let err = write_bytes(&mut port, b"AT").unwrap_err();
+        assert_eq!(err.code, ErrorCode::DeviceError);
+        assert!(err.message.contains("write stalled"));
+        assert_eq!(port.bytes, b"A");
+    }
 
     #[test]
     fn text_payload_line_endings() {

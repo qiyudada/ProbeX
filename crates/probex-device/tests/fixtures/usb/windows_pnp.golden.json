@@ -245,19 +245,6 @@
                   "COM5",
                   "COM6"
                 ],
-                "roles": [
-                  {
-                    "kind": "unknown",
-                    "label": "功能未知",
-                    "confidence": "low",
-                    "basis": [
-                      "接口号 0",
-                      "Windows 设备友好名=\"Quectel EC200A-CNAA\"（由驱动或操作系统命名，未匹配到已知功能关键词）",
-                      "驱动 usbccgp"
-                    ],
-                    "note": "没有任何一方声明该接口的功能；以上为全部已观测到的证据。"
-                  }
-                ],
                 "children": [
                   {
                     "id": "USB\\VID_2C7C&PID_6005&MI_00\\6&1b2c3d4&0&0000",
@@ -393,19 +380,6 @@
                 "tty": [
                   "COM5",
                   "COM6"
-                ],
-                "roles": [
-                  {
-                    "kind": "unknown",
-                    "label": "功能未知",
-                    "confidence": "low",
-                    "basis": [
-                      "接口号 0",
-                      "Windows 设备友好名=\"Quectel EC200A-CNAA\"（由驱动或操作系统命名，未匹配到已知功能关键词）",
-                      "驱动 usbccgp"
-                    ],
-                    "note": "没有任何一方声明该接口的功能；以上为全部已观测到的证据。"
-                  }
                 ],
                 "children": [
                   {
@@ -567,8 +541,8 @@
           }
         ]
       },
-      "text": "根集线器 USB Root Hub (USB 3.0)  · ok · driver=USBHUB3 · tty=COM5,COM6\n  Quectel EC200A-CNAA  · ok · 2c7c:6005 · driver=usbccgp · tty=COM5,COM6 · [功能未知·低]\n    依据: 接口号 0; Windows 设备友好名=\"Quectel EC200A-CNAA\"（由驱动或操作系统命名，未匹配到已知功能关键词）; 驱动 usbccgp\n    ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n    接口 0（Remote NDIS Compatible Device）  · ok · E0/01/03 · driver=Rndis · [数据通道·中]\n      依据: 接口号 0; Windows 设备友好名=\"Remote NDIS Compatible Device\"（由驱动或操作系统命名）; 驱动 rndis（网卡驱动）\n    接口 2（Quectel USB AT Port）  · ok · FF/00/00 · driver=option · tty=COM5 · [AT 命令口·中]\n      依据: 接口号 2; Windows 设备友好名=\"Quectel USB AT Port\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n    接口 3（Quectel USB Modem）  · ok · FF/00/00 · driver=option · tty=COM6 · [拨号口（PPP/Modem）·中]\n      依据: 接口号 3; Windows 设备友好名=\"Quectel USB Modem\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。",
-      "text_all_ports": "根集线器 USB Root Hub (USB 3.0)  · ok · driver=USBHUB3 · tty=COM5,COM6\n  Quectel EC200A-CNAA  · ok · 2c7c:6005 · driver=usbccgp · tty=COM5,COM6 · [功能未知·低]\n    依据: 接口号 0; Windows 设备友好名=\"Quectel EC200A-CNAA\"（由驱动或操作系统命名，未匹配到已知功能关键词）; 驱动 usbccgp\n    ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n    接口 0（Remote NDIS Compatible Device）  · ok · E0/01/03 · driver=Rndis · [数据通道·中]\n      依据: 接口号 0; Windows 设备友好名=\"Remote NDIS Compatible Device\"（由驱动或操作系统命名）; 驱动 rndis（网卡驱动）\n    接口 2（Quectel USB AT Port）  · ok · FF/00/00 · driver=option · tty=COM5 · [AT 命令口·中]\n      依据: 接口号 2; Windows 设备友好名=\"Quectel USB AT Port\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n    接口 3（Quectel USB Modem）  · ok · FF/00/00 · driver=option · tty=COM6 · [拨号口（PPP/Modem）·中]\n      依据: 接口号 3; Windows 设备友好名=\"Quectel USB Modem\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。",
+      "text": "根集线器 USB Root Hub (USB 3.0)  · ok · driver=USBHUB3 · tty=COM5,COM6\n  Quectel EC200A-CNAA  · ok · 2c7c:6005 · driver=usbccgp · tty=COM5,COM6\n    接口 0（Remote NDIS Compatible Device）  · ok · E0/01/03 · driver=Rndis · [数据通道·中]\n      依据: 接口号 0; Windows 设备友好名=\"Remote NDIS Compatible Device\"（由驱动或操作系统命名）; 驱动 rndis（网卡驱动）\n    接口 2（Quectel USB AT Port）  · ok · FF/00/00 · driver=option · tty=COM5 · [AT 命令口·中]\n      依据: 接口号 2; Windows 设备友好名=\"Quectel USB AT Port\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n    接口 3（Quectel USB Modem）  · ok · FF/00/00 · driver=option · tty=COM6 · [拨号口（PPP/Modem）·中]\n      依据: 接口号 3; Windows 设备友好名=\"Quectel USB Modem\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。",
+      "text_all_ports": "根集线器 USB Root Hub (USB 3.0)  · ok · driver=USBHUB3 · tty=COM5,COM6\n  Quectel EC200A-CNAA  · ok · 2c7c:6005 · driver=usbccgp · tty=COM5,COM6\n    接口 0（Remote NDIS Compatible Device）  · ok · E0/01/03 · driver=Rndis · [数据通道·中]\n      依据: 接口号 0; Windows 设备友好名=\"Remote NDIS Compatible Device\"（由驱动或操作系统命名）; 驱动 rndis（网卡驱动）\n    接口 2（Quectel USB AT Port）  · ok · FF/00/00 · driver=option · tty=COM5 · [AT 命令口·中]\n      依据: 接口号 2; Windows 设备友好名=\"Quectel USB AT Port\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n    接口 3（Quectel USB Modem）  · ok · FF/00/00 · driver=option · tty=COM6 · [拨号口（PPP/Modem）·中]\n      依据: 接口号 3; Windows 设备友好名=\"Quectel USB Modem\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。",
       "port_usb_info": {
         "COM5": {
           "node_id": "USB\\VID_2C7C&PID_6005&MI_02\\6&1b2c3d4&0&0002",
@@ -718,19 +692,6 @@
                   "COM5",
                   "COM6"
                 ],
-                "roles": [
-                  {
-                    "kind": "unknown",
-                    "label": "功能未知",
-                    "confidence": "low",
-                    "basis": [
-                      "接口号 0",
-                      "未绑定驱动（接口无驱动，因此也不会出现串口设备节点）",
-                      "Windows 设备友好名=\"Quectel EC200A-CNAA\"（由驱动或操作系统命名，未匹配到已知功能关键词）"
-                    ],
-                    "note": "没有任何一方声明该接口的功能；以上为全部已观测到的证据。"
-                  }
-                ],
                 "children": [
                   {
                     "id": "USB\\VID_2C7C&PID_6005&MI_02\\6&1b2c3d4&0&0002",
@@ -823,19 +784,6 @@
                 "tty": [
                   "COM5",
                   "COM6"
-                ],
-                "roles": [
-                  {
-                    "kind": "unknown",
-                    "label": "功能未知",
-                    "confidence": "low",
-                    "basis": [
-                      "接口号 0",
-                      "未绑定驱动（接口无驱动，因此也不会出现串口设备节点）",
-                      "Windows 设备友好名=\"Quectel EC200A-CNAA\"（由驱动或操作系统命名，未匹配到已知功能关键词）"
-                    ],
-                    "note": "没有任何一方声明该接口的功能；以上为全部已观测到的证据。"
-                  }
                 ],
                 "children": [
                   {
@@ -944,8 +892,8 @@
           }
         ]
       },
-      "text": "根集线器 USB Root Hub (USB 3.0)  · tty=COM5,COM6\n  Quectel EC200A-CNAA  · 2c7c:6005 · tty=COM5,COM6 · [功能未知·低]\n    依据: 接口号 0; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel EC200A-CNAA\"（由驱动或操作系统命名，未匹配到已知功能关键词）\n    ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n    接口 2（Quectel USB AT Port）  · FF/00/00 · tty=COM5 · [AT 命令口·中]\n      依据: 接口号 2; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel USB AT Port\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）\n    接口 3（Quectel USB Modem）  · FF/00/00 · tty=COM6 · [拨号口（PPP/Modem）·中]\n      依据: 接口号 3; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel USB Modem\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。",
-      "text_all_ports": "根集线器 USB Root Hub (USB 3.0)  · tty=COM5,COM6\n  Quectel EC200A-CNAA  · 2c7c:6005 · tty=COM5,COM6 · [功能未知·低]\n    依据: 接口号 0; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel EC200A-CNAA\"（由驱动或操作系统命名，未匹配到已知功能关键词）\n    ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n    接口 2（Quectel USB AT Port）  · FF/00/00 · tty=COM5 · [AT 命令口·中]\n      依据: 接口号 2; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel USB AT Port\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）\n    接口 3（Quectel USB Modem）  · FF/00/00 · tty=COM6 · [拨号口（PPP/Modem）·中]\n      依据: 接口号 3; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel USB Modem\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。",
+      "text": "根集线器 USB Root Hub (USB 3.0)  · tty=COM5,COM6\n  Quectel EC200A-CNAA  · 2c7c:6005 · tty=COM5,COM6\n    接口 2（Quectel USB AT Port）  · FF/00/00 · tty=COM5 · [AT 命令口·中]\n      依据: 接口号 2; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel USB AT Port\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）\n    接口 3（Quectel USB Modem）  · FF/00/00 · tty=COM6 · [拨号口（PPP/Modem）·中]\n      依据: 接口号 3; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel USB Modem\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。",
+      "text_all_ports": "根集线器 USB Root Hub (USB 3.0)  · tty=COM5,COM6\n  Quectel EC200A-CNAA  · 2c7c:6005 · tty=COM5,COM6\n    接口 2（Quectel USB AT Port）  · FF/00/00 · tty=COM5 · [AT 命令口·中]\n      依据: 接口号 2; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel USB AT Port\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）\n    接口 3（Quectel USB Modem）  · FF/00/00 · tty=COM6 · [拨号口（PPP/Modem）·中]\n      依据: 接口号 3; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel USB Modem\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。",
       "port_usb_info": {
         "COM5": {
           "node_id": "USB\\VID_2C7C&PID_6005&MI_02\\6&1b2c3d4&0&0002",
@@ -1222,19 +1170,6 @@
                   "COM5",
                   "COM6"
                 ],
-                "roles": [
-                  {
-                    "kind": "unknown",
-                    "label": "功能未知",
-                    "confidence": "low",
-                    "basis": [
-                      "接口号 0",
-                      "Windows 设备友好名=\"Quectel EC200A-CNAA\"（由驱动或操作系统命名，未匹配到已知功能关键词）",
-                      "驱动 usbccgp"
-                    ],
-                    "note": "没有任何一方声明该接口的功能；以上为全部已观测到的证据。"
-                  }
-                ],
                 "children": [
                   {
                     "id": "USB\\VID_2C7C&PID_6005&MI_00\\6&1b2c3d4&0&0000",
@@ -1353,19 +1288,6 @@
                     "pid": 2304,
                     "vid_pid": "2c7c:0900",
                     "product": "RG620UA-EU",
-                    "roles": [
-                      {
-                        "kind": "unknown",
-                        "label": "功能未知",
-                        "confidence": "low",
-                        "basis": [
-                          "接口号 0",
-                          "未绑定驱动（接口无驱动，因此也不会出现串口设备节点）",
-                          "Windows 设备友好名=\"RG620UA-EU\"（由驱动或操作系统命名，未匹配到已知功能关键词）"
-                        ],
-                        "note": "没有任何一方声明该接口的功能；以上为全部已观测到的证据。"
-                      }
-                    ],
                     "children": [
                       {
                         "id": "USB\\VID_2C7C&PID_0900&MI_04\\6&9&0&0004",
@@ -1438,19 +1360,6 @@
                   "COM5",
                   "COM6"
                 ],
-                "roles": [
-                  {
-                    "kind": "unknown",
-                    "label": "功能未知",
-                    "confidence": "low",
-                    "basis": [
-                      "接口号 0",
-                      "Windows 设备友好名=\"Quectel EC200A-CNAA\"（由驱动或操作系统命名，未匹配到已知功能关键词）",
-                      "驱动 usbccgp"
-                    ],
-                    "note": "没有任何一方声明该接口的功能；以上为全部已观测到的证据。"
-                  }
-                ],
                 "children": [
                   {
                     "id": "USB\\VID_2C7C&PID_6005&MI_00\\6&1b2c3d4&0&0000",
@@ -1569,19 +1478,6 @@
                     "pid": 2304,
                     "vid_pid": "2c7c:0900",
                     "product": "RG620UA-EU",
-                    "roles": [
-                      {
-                        "kind": "unknown",
-                        "label": "功能未知",
-                        "confidence": "low",
-                        "basis": [
-                          "接口号 0",
-                          "未绑定驱动（接口无驱动，因此也不会出现串口设备节点）",
-                          "Windows 设备友好名=\"RG620UA-EU\"（由驱动或操作系统命名，未匹配到已知功能关键词）"
-                        ],
-                        "note": "没有任何一方声明该接口的功能；以上为全部已观测到的证据。"
-                      }
-                    ],
                     "children": [
                       {
                         "id": "USB\\VID_2C7C&PID_0900&MI_04\\6&9&0&0004",
@@ -1703,8 +1599,8 @@
           }
         ]
       },
-      "text": "根集线器 USB Root Hub (USB 3.0)  · ok · driver=USBHUB3 · tty=COM5,COM6\n  Quectel EC200A-CNAA  · ok · 2c7c:6005 · driver=usbccgp · tty=COM5,COM6 · [功能未知·低]\n    依据: 接口号 0; Windows 设备友好名=\"Quectel EC200A-CNAA\"（由驱动或操作系统命名，未匹配到已知功能关键词）; 驱动 usbccgp\n    ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n    接口 0（Remote NDIS Compatible Device）  · ok · E0/01/03 · driver=Rndis · [数据通道·中]\n      依据: 接口号 0; Windows 设备友好名=\"Remote NDIS Compatible Device\"（由驱动或操作系统命名）; 驱动 rndis（网卡驱动）\n    接口 2（Quectel USB AT Port）  · ok · FF/00/00 · driver=option · tty=COM5 · [AT 命令口·中]\n      依据: 接口号 2; Windows 设备友好名=\"Quectel USB AT Port\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n    接口 3（Quectel USB Modem）  · ok · FF/00/00 · driver=option · tty=COM6 · [拨号口（PPP/Modem）·中]\n      依据: 接口号 3; Windows 设备友好名=\"Quectel USB Modem\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n  Generic USB Hub  · error · 05e3:0610 · 09/00/02\n    RG620UA-EU  · 2c7c:0900 · [功能未知·低]\n      依据: 接口号 0; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"RG620UA-EU\"（由驱动或操作系统命名，未匹配到已知功能关键词）\n      ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n      接口 4（RG620）  · FF/FF/30 · [功能未知·低]\n        依据: 接口号 4; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"RG620\"（由驱动或操作系统命名，未匹配到已知功能关键词）; 接口类别 FF/FF/30（厂商自定义，未声明功能）\n        ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。",
-      "text_all_ports": "根集线器 USB Root Hub (USB 3.0)  · ok · driver=USBHUB3 · tty=COM5,COM6\n  Quectel EC200A-CNAA  · ok · 2c7c:6005 · driver=usbccgp · tty=COM5,COM6 · [功能未知·低]\n    依据: 接口号 0; Windows 设备友好名=\"Quectel EC200A-CNAA\"（由驱动或操作系统命名，未匹配到已知功能关键词）; 驱动 usbccgp\n    ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n    接口 0（Remote NDIS Compatible Device）  · ok · E0/01/03 · driver=Rndis · [数据通道·中]\n      依据: 接口号 0; Windows 设备友好名=\"Remote NDIS Compatible Device\"（由驱动或操作系统命名）; 驱动 rndis（网卡驱动）\n    接口 2（Quectel USB AT Port）  · ok · FF/00/00 · driver=option · tty=COM5 · [AT 命令口·中]\n      依据: 接口号 2; Windows 设备友好名=\"Quectel USB AT Port\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n    接口 3（Quectel USB Modem）  · ok · FF/00/00 · driver=option · tty=COM6 · [拨号口（PPP/Modem）·中]\n      依据: 接口号 3; Windows 设备友好名=\"Quectel USB Modem\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n  Generic USB Hub  · error · 05e3:0610 · 09/00/02\n    RG620UA-EU  · 2c7c:0900 · [功能未知·低]\n      依据: 接口号 0; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"RG620UA-EU\"（由驱动或操作系统命名，未匹配到已知功能关键词）\n      ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n      接口 4（RG620）  · FF/FF/30 · [功能未知·低]\n        依据: 接口号 4; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"RG620\"（由驱动或操作系统命名，未匹配到已知功能关键词）; 接口类别 FF/FF/30（厂商自定义，未声明功能）\n        ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。",
+      "text": "根集线器 USB Root Hub (USB 3.0)  · ok · driver=USBHUB3 · tty=COM5,COM6\n  Quectel EC200A-CNAA  · ok · 2c7c:6005 · driver=usbccgp · tty=COM5,COM6\n    接口 0（Remote NDIS Compatible Device）  · ok · E0/01/03 · driver=Rndis · [数据通道·中]\n      依据: 接口号 0; Windows 设备友好名=\"Remote NDIS Compatible Device\"（由驱动或操作系统命名）; 驱动 rndis（网卡驱动）\n    接口 2（Quectel USB AT Port）  · ok · FF/00/00 · driver=option · tty=COM5 · [AT 命令口·中]\n      依据: 接口号 2; Windows 设备友好名=\"Quectel USB AT Port\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n    接口 3（Quectel USB Modem）  · ok · FF/00/00 · driver=option · tty=COM6 · [拨号口（PPP/Modem）·中]\n      依据: 接口号 3; Windows 设备友好名=\"Quectel USB Modem\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n  Generic USB Hub  · error · 05e3:0610 · 09/00/02\n    RG620UA-EU  · 2c7c:0900\n      接口 4（RG620）  · FF/FF/30 · [功能未知·低]\n        依据: 接口号 4; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"RG620\"（由驱动或操作系统命名，未匹配到已知功能关键词）; 接口类别 FF/FF/30（厂商自定义，未声明功能）\n        ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。",
+      "text_all_ports": "根集线器 USB Root Hub (USB 3.0)  · ok · driver=USBHUB3 · tty=COM5,COM6\n  Quectel EC200A-CNAA  · ok · 2c7c:6005 · driver=usbccgp · tty=COM5,COM6\n    接口 0（Remote NDIS Compatible Device）  · ok · E0/01/03 · driver=Rndis · [数据通道·中]\n      依据: 接口号 0; Windows 设备友好名=\"Remote NDIS Compatible Device\"（由驱动或操作系统命名）; 驱动 rndis（网卡驱动）\n    接口 2（Quectel USB AT Port）  · ok · FF/00/00 · driver=option · tty=COM5 · [AT 命令口·中]\n      依据: 接口号 2; Windows 设备友好名=\"Quectel USB AT Port\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n    接口 3（Quectel USB Modem）  · ok · FF/00/00 · driver=option · tty=COM6 · [拨号口（PPP/Modem）·中]\n      依据: 接口号 3; Windows 设备友好名=\"Quectel USB Modem\"（由驱动或操作系统命名）; 接口类别 FF/00/00（厂商自定义，未声明功能）; 驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）\n  Generic USB Hub  · error · 05e3:0610 · 09/00/02\n    RG620UA-EU  · 2c7c:0900\n      接口 4（RG620）  · FF/FF/30 · [功能未知·低]\n        依据: 接口号 4; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"RG620\"（由驱动或操作系统命名，未匹配到已知功能关键词）; 接口类别 FF/FF/30（厂商自定义，未声明功能）\n        ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。",
       "port_usb_info": {
         "COM5": {
           "node_id": "USB\\VID_2C7C&PID_6005&MI_02\\6&1b2c3d4&0&0002",
@@ -1993,19 +1889,6 @@
             "tty": [
               "COM9"
             ],
-            "roles": [
-              {
-                "kind": "unknown",
-                "label": "功能未知",
-                "confidence": "low",
-                "basis": [
-                  "接口号 0",
-                  "未绑定驱动（接口无驱动，因此也不会出现串口设备节点）",
-                  "Windows 设备友好名=\"EC200A\"（由驱动或操作系统命名，未匹配到已知功能关键词）"
-                ],
-                "note": "没有任何一方声明该接口的功能；以上为全部已观测到的证据。"
-              }
-            ],
             "children": [
               {
                 "id": "USB\\VID_2C7C&PID_6005&REV_0318&MI_04\\SERIAL",
@@ -2057,19 +1940,6 @@
             "product": "EC200A",
             "tty": [
               "COM9"
-            ],
-            "roles": [
-              {
-                "kind": "unknown",
-                "label": "功能未知",
-                "confidence": "low",
-                "basis": [
-                  "接口号 0",
-                  "未绑定驱动（接口无驱动，因此也不会出现串口设备节点）",
-                  "Windows 设备友好名=\"EC200A\"（由驱动或操作系统命名，未匹配到已知功能关键词）"
-                ],
-                "note": "没有任何一方声明该接口的功能；以上为全部已观测到的证据。"
-              }
             ],
             "children": [
               {
@@ -2133,8 +2003,8 @@
           }
         ]
       },
-      "text": "EC200A  · 2c7c:6005 · tty=COM9 · [功能未知·低]\n  依据: 接口号 0; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"EC200A\"（由驱动或操作系统命名，未匹配到已知功能关键词）\n  ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n  接口 4（Quectel USB DIAG Port）  · tty=COM9 · [诊断口（DM）·中]\n    依据: 接口号 4; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel USB DIAG Port\"（由驱动或操作系统命名）\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。\n枚举警告：PnP 记录里没有集线器，树结构可能不完整。",
-      "text_all_ports": "EC200A  · 2c7c:6005 · tty=COM9 · [功能未知·低]\n  依据: 接口号 0; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"EC200A\"（由驱动或操作系统命名，未匹配到已知功能关键词）\n  ! 没有任何一方声明该接口的功能；以上为全部已观测到的证据。\n  接口 4（Quectel USB DIAG Port）  · tty=COM9 · [诊断口（DM）·中]\n    依据: 接口号 4; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel USB DIAG Port\"（由驱动或操作系统命名）\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。\n枚举警告：PnP 记录里没有集线器，树结构可能不完整。",
+      "text": "EC200A  · 2c7c:6005 · tty=COM9\n  接口 4（Quectel USB DIAG Port）  · tty=COM9 · [诊断口（DM）·中]\n    依据: 接口号 4; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel USB DIAG Port\"（由驱动或操作系统命名）\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。\n枚举警告：PnP 记录里没有集线器，树结构可能不完整。",
+      "text_all_ports": "EC200A  · 2c7c:6005 · tty=COM9\n  接口 4（Quectel USB DIAG Port）  · tty=COM9 · [诊断口（DM）·中]\n    依据: 接口号 4; 未绑定驱动（接口无驱动，因此也不会出现串口设备节点）; Windows 设备友好名=\"Quectel USB DIAG Port\"（由驱动或操作系统命名）\n\n当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。\n枚举警告：PnP 记录里没有集线器，树结构可能不完整。",
       "port_usb_info": {
         "COM5": null,
         "com5": null,

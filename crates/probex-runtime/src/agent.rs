@@ -326,6 +326,18 @@ fn session_port(session: &Session) -> (Value, Value) {
     (json!(info.port), json!(info.baudrate))
 }
 
+/// Response text kept on an activity entry; the full bytes are in the capture.
+const ACTIVITY_PREVIEW_CHARS: usize = 2000;
+
+fn preview_text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut preview: String = text.chars().take(ACTIVITY_PREVIEW_CHARS).collect();
+    if text.chars().count() > ACTIVITY_PREVIEW_CHARS {
+        preview.push('…');
+    }
+    preview
+}
+
 /// `POST /api/serial/:id/agent-exec`
 pub async fn agent_exec(
     session: &Arc<Session>,
@@ -373,6 +385,7 @@ pub async fn agent_exec(
                 "type": "agent.command_denied",
                 "agentId": agent_id,
                 "sessionId": session.id,
+                "port": session.info().port,
                 "command": display,
                 "risk": risk.pattern_id,
                 "reason": reason,
@@ -421,6 +434,7 @@ pub async fn agent_exec(
         "type": "agent.command",
         "agentId": agent_id,
         "sessionId": session.id,
+        "port": session.info().port,
         "command": display,
         "origin": "agent",
         "risk": risk_id,
@@ -441,6 +455,7 @@ pub async fn agent_exec(
                 "type": "agent.command_failed",
                 "agentId": agent_id,
                 "sessionId": session.id,
+                "port": session.info().port,
                 "command": display,
                 "message": err.message,
             }));
@@ -457,6 +472,18 @@ pub async fn agent_exec(
         }
     };
     let Some(collector) = collector else {
+        bus.publish(json!({
+            "type": "agent.command_result",
+            "agentId": agent_id,
+            "sessionId": session.id,
+            "port": port,
+            "command": display,
+            "writtenBytes": written,
+            "responseBytes": 0,
+            "elapsedMs": 0,
+            "stoppedBy": "not_requested",
+            "response": "",
+        }));
         return Ok(json!({
             "ok": true,
             "port": port,
@@ -471,6 +498,18 @@ pub async fn agent_exec(
         }));
     };
     let collected = collector.collect().await;
+    bus.publish(json!({
+        "type": "agent.command_result",
+        "agentId": agent_id,
+        "sessionId": session.id,
+        "port": port,
+        "command": display,
+        "writtenBytes": written,
+        "responseBytes": collected.buffer.len(),
+        "elapsedMs": (collected.ended_at - collected.started_at).num_milliseconds(),
+        "stoppedBy": collected.stopped_by,
+        "response": preview_text(&collected.buffer),
+    }));
     Ok(json!({
         "ok": true,
         "port": port,
@@ -610,6 +649,319 @@ pub fn value_f64(value: &Value) -> Option<f64> {
 
 // ── External attachments ─────────────────────────────────────────────────
 
+/// An attachment whose agent runs on another machine and reaches this app
+/// through an SSH reverse tunnel, so its links point at a loopback port on
+/// *its* host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSpec {
+    /// Loopback port the agent host connects to (the tunnel's listening end).
+    pub port: u16,
+    /// `Host` alias used in the generated SSH config snippet.
+    pub ssh_host: String,
+}
+
+impl RemoteSpec {
+    pub const DEFAULT_SSH_HOST: &'static str = "linux-agent";
+
+    /// Read the optional `remote` request object. `null`, absent, `false` or
+    /// `{"enabled": false}` mean a local agent.
+    pub fn from_body(value: Option<&Value>, local_port: u16) -> Result<Option<Self>, ProbeXError> {
+        let Some(value) = value else { return Ok(None) };
+        let object = match value {
+            Value::Bool(true) => serde_json::Map::new(),
+            Value::Object(map) if map.get("enabled") != Some(&Value::Bool(false)) => map.clone(),
+            _ => return Ok(None),
+        };
+        let port = match object.get("port") {
+            None | Some(Value::Null) => local_port,
+            Some(other) => value_f64(other)
+                .filter(|p| p.fract() == 0.0 && (1.0..=65535.0).contains(p))
+                .map(|p| p as u16)
+                .ok_or_else(|| ProbeXError::bad_request("remote.port must be 1-65535"))?,
+        };
+        let ssh_host = {
+            let raw = object.get("sshHost").map(value_string).unwrap_or_default();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Self::DEFAULT_SSH_HOST.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        if ssh_host.len() > 100
+            || !ssh_host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+        {
+            return Err(ProbeXError::bad_request(
+                "remote.sshHost may only contain letters, digits and . _ - @",
+            ));
+        }
+        Ok(Some(Self { port, ssh_host }))
+    }
+
+    pub fn public(&self) -> Value {
+        json!({ "port": self.port, "sshHost": self.ssh_host })
+    }
+}
+
+/// Port of an `http://host:port` endpoint.
+pub fn endpoint_port(endpoint: &str) -> Option<u16> {
+    endpoint
+        .trim_end_matches('/')
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok())
+}
+
+/// The links an agent can be given instead of a config file. Both carry the
+/// attachment's scoped token in the path, so they are as sensitive as the
+/// token: loopback only, expiring, revocable, and never accepted for the
+/// master token.
+pub fn agent_links(token: &str, port: u16) -> Value {
+    let base = format!("http://127.0.0.1:{port}");
+    let guide = format!("{base}/agent/{token}");
+    let mcp = format!("{base}/mcp/{token}");
+    json!({
+        "guideUrl": guide,
+        "mcpUrl": mcp,
+        "prompt": format!(
+            "我已授权你通过 probeX 操作串口。请先读取 {guide} 获取说明，然后按我接下来的要求操作。"
+        ),
+        "mcpAddCommand": format!("claude mcp add --transport http probex {mcp}"),
+        "mcpConfig": { "mcpServers": { "probex": { "type": "http", "url": mcp } } },
+    })
+}
+
+/// The SSH reverse tunnel that carries those links to another host. The
+/// listening end is `127.0.0.1` only, so nothing is exposed to that host's
+/// network.
+pub fn remote_bundle(spec: &RemoteSpec, local_port: u16) -> Value {
+    let forward = format!("127.0.0.1:{}:127.0.0.1:{local_port}", spec.port);
+    json!({
+        "sshConfig": format!(
+            "Host {host}\n    HostName <agent-host>\n    User <user>\n    RemoteForward {forward}\n    ExitOnForwardFailure yes\n    ServerAliveInterval 30\n    ServerAliveCountMax 3\n",
+            host = spec.ssh_host,
+        ),
+        "sshCommand": format!(
+            "ssh -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -R {forward} <user>@<agent-host>"
+        ),
+        "verifyCommand": format!("curl -fsS http://127.0.0.1:{}/api/health", spec.port),
+    })
+}
+
+/// A serial session an attachment covers, for the guide.
+pub struct GuideSession {
+    pub session_id: String,
+    pub port: String,
+    pub baudrate: Option<u32>,
+    pub note: String,
+}
+
+impl GuideSession {
+    fn line(&self) -> String {
+        let baud = self
+            .baudrate
+            .map(|b| format!(", {b} baud"))
+            .unwrap_or_default();
+        let note = if self.note.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", self.note)
+        };
+        format!(
+            "`{}`{baud}{note} — session `{}`",
+            self.port, self.session_id
+        )
+    }
+}
+
+/// Longest note kept per port.
+pub const PORT_NOTE_MAX_CHARS: usize = 60;
+
+/// `portNotes` from an attach request: `{sessionId: "image A"}`, kept only for
+/// the sessions being authorised, single-line and bounded, since the text ends
+/// up in instructions an agent reads.
+pub fn parse_port_notes(body: &Value, session_ids: &[String]) -> HashMap<String, String> {
+    let Some(map) = body.get("portNotes").and_then(Value::as_object) else {
+        return HashMap::new();
+    };
+    map.iter()
+        .filter(|(id, _)| session_ids.contains(id))
+        .filter_map(|(id, value)| {
+            let text: String = value_string(value)
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(PORT_NOTE_MAX_CHARS)
+                .collect();
+            (!text.is_empty()).then(|| (id.clone(), text))
+        })
+        .collect()
+}
+
+/// Plain-text instructions an agent with a shell can follow with `curl` alone
+/// (`GET /agent/<token>`), so the whole hand-over can be one link.
+pub fn agent_guide(attachment: &Attachment, base_url: &str, sessions: &[GuideSession]) -> String {
+    let writable = attachment.mode == "write";
+    let token = &attachment.token;
+    let mut out = String::new();
+    out.push_str("# probeX serial access\n\n");
+    out.push_str(&format!(
+        "You have been authorised by the user to operate the serial ports below through probeX, which holds the hardware. Access: {}. Expires: {}.\n\n",
+        if writable { "read + write" } else { "read-only (observe and read logs only)" },
+        attachment.expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    ));
+    out.push_str("## Ports\n\n");
+    for session in sessions {
+        out.push_str(&format!("- {}\n", session.line()));
+    }
+    if sessions.len() > 1 {
+        out.push_str("\nSeveral ports are authorised and may be the same kind of module. The session id in each URL picks the device: check it against the port and note above before every command, never assume a default, and ask the user when it is unclear which device is meant.\n");
+    }
+    let sid = sessions
+        .first()
+        .map(|s| s.session_id.as_str())
+        .unwrap_or("<session>");
+    let header = format!("-H 'x-probex-token: {token}' -H 'content-type: application/json'");
+    out.push_str("\nEvery request needs the header `x-probex-token` (included in the commands below). Use these ports only; others are refused.\n\n");
+    out.push_str("## Send a command and read the reply\n\n");
+    if writable {
+        out.push_str(&format!(
+            "```bash\ncurl -s -X POST '{base_url}/api/serial/{sid}/agent-exec' {header} \\\n  -d '{{\"text\":\"AT\",\"quietMs\":300,\"responseTimeoutMs\":3000}}'\n```\n\n"
+        ));
+        out.push_str("`text` is sent followed by a line ending (`lineEnding`: `crlf` default, `cr`, `lf`, `none`); use `hex` instead of `text` for raw bytes. The JSON reply has `response` (the device's text), `stopped_by` (`quiet`, `timeout`, ...) and `written_bytes`. Raise `quietMs`/`responseTimeoutMs` for slow commands.\n\n");
+    } else {
+        out.push_str("Not available: this authorisation is read-only, `agent-exec` is refused (HTTP 403).\n\n");
+    }
+    out.push_str("## Observe the log without sending anything\n\n");
+    out.push_str(&format!(
+        "```bash\ncurl -s -X POST '{base_url}/api/serial/{sid}/agent-capture' {header} \\\n  -d '{{\"durationS\":5}}'\n```\n\n"
+    ));
+    out.push_str("Or stop early on a pattern: `{\"untilPattern\":\"login:\",\"durationS\":30}`. The reply's `raw_base64` is the captured bytes (base64) and `stopped_by` says why it ended.\n\n");
+    out.push_str("## Session state and recent output\n\n");
+    out.push_str(&format!(
+        "```bash\ncurl -s -X POST '{base_url}/api/serial/{sid}/agent-session' {header} -d '{{\"tailLines\":50}}'\n```\n\n"
+    ));
+    out.push_str("## Rules\n\n");
+    out.push_str("- The user is watching the terminal; every command you send is shown there and recorded.\n");
+    out.push_str("- Dangerous commands (reboot, flash writes, `rm -rf`, ...) are held until the user approves them in probeX, for up to 2 minutes. If a reply has `\"denied\": true`, tell the user and stop; do not retry or reword the command to get around it.\n");
+    out.push_str("- Prefer short, specific commands, and check `response` before the next step. If the session is gone (HTTP 401/404) the user has revoked or closed it: stop and ask.\n\n");
+    out.push_str("## Optional: as an MCP server\n\n");
+    let mcp = format!("{base_url}/mcp/{token}");
+    out.push_str(&format!(
+        "Tools `serial_send`, `serial_capture`, `session_info`, `serial_read`, `log_grep`, ... are also served over MCP (Streamable HTTP) at `{mcp}`. Claude Code: `claude mcp add --transport http probex {mcp}`; Codex: `codex mcp add probex --url {mcp}`; Gemini CLI: `gemini mcp add --transport http probex {mcp}`; other clients: add a user-level HTTP MCP server named `probex` with that URL.\n"
+    ));
+    out
+}
+
+/// The one block of text the user pastes into the agent: it says what was
+/// granted and has the agent connect itself (check the link, read the guide,
+/// optionally register the MCP server), so nothing has to be configured by hand
+/// on the agent's side. `manual_tunnel` is a remote attachment whose `ssh -R`
+/// the user runs themselves, so a refused connection has a known cause.
+pub fn agent_handover(
+    attachment: &Attachment,
+    port: u16,
+    sessions: &[GuideSession],
+    manual_tunnel: bool,
+) -> String {
+    let links = agent_links(&attachment.token, port);
+    let guide = links["guideUrl"].as_str().unwrap_or_default();
+    let mcp = links["mcpUrl"].as_str().unwrap_or_default();
+    let access = if attachment.mode == "write" {
+        "读写（可发送命令）"
+    } else {
+        "只读（只能观察日志，不能发送命令）"
+    };
+    let expires = attachment
+        .expires_at
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M");
+    let mut out =
+        format!("我已在 probeX 中授权你操作以下串口，权限：{access}，有效期至 {expires}。\n");
+    for session in sessions {
+        out.push_str(&format!("- {}\n", session.line()));
+    }
+    out.push_str("\n请按顺序完成接入，然后用一两句话告诉我结果，再等待我的指令：\n");
+    out.push_str(&format!(
+        "1. 运行 `curl -fsS {guide}`，阅读并严格遵守返回的说明（如何发命令、读日志、危险命令需我在 probeX 里确认）。\n"
+    ));
+    if manual_tunnel {
+        out.push_str("   如果连接被拒绝，说明 Windows 上的 ssh -R 隧道还没建立，告诉我即可，不要自行尝试其他地址或端口。\n");
+    } else {
+        out.push_str("   如果连接失败，告诉我即可，不要自行尝试其他地址或端口。\n");
+    }
+    out.push_str(&format!(
+        "2. 把 probeX 注册为用户级 MCP 服务器（名称 `probex`，Streamable HTTP，地址 `{mcp}`），以后新会话无需再粘贴本段。按你自己的类型选一条执行：\n\
+         \x20  - Claude Code：`claude mcp remove probex >/dev/null 2>&1; claude mcp add --transport http probex {mcp}`\n\
+         \x20  - Codex：`codex mcp remove probex >/dev/null 2>&1; codex mcp add probex --url {mcp}`\n\
+         \x20  - Gemini CLI：`gemini mcp remove probex >/dev/null 2>&1; gemini mcp add --transport http probex {mcp}`\n\
+         \x20  - 其他支持 MCP 的 agent：在用户级 MCP 配置里添加或覆盖同名 HTTP 服务器 `probex`，不要写进项目仓库里的配置；不支持 MCP 就跳过此步。\n\
+         \x20  注册在新会话生效；当前会话直接用第 1 步说明里的 curl 接口即可。\n"
+    ));
+    if sessions.len() > 1 {
+        out.push_str(
+            "3. 这里有多个串口，每次操作都必须明确指定目标串口，不确定是哪一个时先问我。\n",
+        );
+    }
+    out.push_str("链接里含有访问令牌，不要写入文件、日志或提交到仓库。\n");
+    out
+}
+
+/// The automatic reverse tunnel an attachment owns: probeX's own SSH session
+/// to the agent's host forwards a loopback port there back to this app.
+/// Dropping the last handle stops the tunnel, so it lives exactly as long as
+/// the attachment (detach, expiry, shutdown).
+pub struct TunnelLease {
+    pub ssh_session_id: String,
+    pub host: String,
+    pub port: u16,
+    release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl TunnelLease {
+    pub fn new(
+        ssh_session_id: impl Into<String>,
+        host: impl Into<String>,
+        port: u16,
+        release: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            ssh_session_id: ssh_session_id.into(),
+            host: host.into(),
+            port,
+            release: Mutex::new(Some(Box::new(release))),
+        }
+    }
+
+    pub fn public(&self) -> Value {
+        json!({ "sshSessionId": self.ssh_session_id, "host": self.host, "port": self.port })
+    }
+}
+
+impl Drop for TunnelLease {
+    fn drop(&mut self) {
+        let release = self.release.get_mut().ok().and_then(Option::take);
+        if let Some(release) = release {
+            release();
+        }
+    }
+}
+
+impl std::fmt::Debug for TunnelLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunnelLease")
+            .field("ssh_session_id", &self.ssh_session_id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Attachment {
     pub attach_id: String,
@@ -623,6 +975,10 @@ pub struct Attachment {
     pub last_used_at: Option<String>,
     pub tool_calls: u64,
     pub config_path: PathBuf,
+    pub remote: Option<RemoteSpec>,
+    pub tunnel: Option<Arc<TunnelLease>>,
+    /// The user's note per session id, e.g. which image a port runs.
+    pub notes: HashMap<String, String>,
 }
 
 pub fn attach_command(config_path: &std::path::Path) -> String {
@@ -645,8 +1001,18 @@ impl Attachment {
             "lastUsedAt": self.last_used_at,
             "toolCalls": self.tool_calls,
             "configPath": self.config_path.display().to_string(),
-            "command": attach_command(&self.config_path),
+            "command": match &self.remote {
+                Some(spec) => agent_links(&self.token, spec.port)["mcpAddCommand"].clone(),
+                None => json!(attach_command(&self.config_path)),
+            },
+            "remote": self.remote.as_ref().map(RemoteSpec::public),
+            "tunnel": self.tunnel.as_ref().map(|t| t.public()),
+            "notes": self.notes,
         })
+    }
+
+    pub fn note_for(&self, session_id: &str) -> &str {
+        self.notes.get(session_id).map(String::as_str).unwrap_or("")
     }
 
     /// Only the three session routes, only for its own sessions, and only
@@ -726,6 +1092,9 @@ mod tests {
             last_used_at: None,
             tool_calls: 0,
             config_path: PathBuf::from("/tmp/x.json"),
+            remote: None,
+            tunnel: None,
+            notes: HashMap::new(),
         };
         assert!(a.allows_route("POST", "/api/serial/s1/agent-capture"));
         assert!(!a.allows_route("POST", "/api/serial/s1/agent-exec"));
