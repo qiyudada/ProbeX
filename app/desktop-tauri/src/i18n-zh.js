@@ -141,6 +141,15 @@ window.probexI18nZh = {
   "Show two sessions side by side": "左右并排显示两个会话",
   "Show two sessions stacked": "上下堆叠显示两个会话",
   "Split": "分屏",
+  "Add Pane": "添加分屏窗格",
+  "Add Split Pane": "添加分屏窗格",
+  "Add to Split": "加入分屏",
+  "Close pane": "关闭窗格",
+  "Remove from Split": "移出分屏",
+  "Show one more open session in the split": "在分屏中再显示一个已打开的会话",
+  "Show up to four sessions in a 2×2 grid": "以 2×2 网格最多显示四个会话",
+  "Split Grid": "网格分屏",
+  "Split Terminal Grid": "终端网格分屏",
   "Split Down": "向下分屏",
   "Split Right": "向右分屏",
   "Split Terminal": "终端分屏",
@@ -986,6 +995,7 @@ window.probexI18nZh = {
 // Messages that embed runtime values. Matched against the whole
 // whitespace-collapsed string after an exact lookup misses.
 window.probexI18nZhPatterns = [
+  [/^Split Terminal \((\d+) panes\)$/, "终端分屏（$1 个窗格）"],
   [/^External agents · none attached$/, '外部智能体 · 未接入'],
   [/^(\d+) external agents? attached$/, '已接入 $1 个外部智能体'],
   [/^(\d+) ports? detected$/, '检测到 $1 个端口'],

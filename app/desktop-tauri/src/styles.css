@@ -3785,6 +3785,75 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   border-color: rgba(var(--accent-blue-rgb), 0.45);
 }
 
+/* Grid: two columns; the gap shows the host background as the divider.
+   With three panes the last one spans the bottom row. */
+.xterm-host.is-split.is-split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-auto-rows: minmax(0, 1fr);
+  gap: 5px;
+  background: var(--border, rgba(116, 135, 158, 0.24));
+}
+
+.xterm-host.is-split-grid .xterm-slot {
+  background: #060a0d;
+}
+
+.xterm-host.is-split-grid .xterm-slot.is-split-wide {
+  grid-column: 1 / -1;
+}
+
+.terminal-pane-label {
+  position: absolute;
+  top: 4px;
+  right: 14px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% - 28px);
+  padding: 1px 2px 1px 7px;
+  border: 1px solid var(--border, rgba(116, 135, 158, 0.24));
+  border-radius: 5px;
+  background: rgba(10, 15, 19, 0.86);
+  color: #8fa1b5;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 16px;
+  opacity: 0.75;
+}
+
+.xterm-slot.is-split-active .terminal-pane-label {
+  color: var(--theme-accent-text-strong, #e8e0ff);
+  border-color: rgba(var(--accent-blue-rgb), 0.45);
+  opacity: 1;
+}
+
+.terminal-pane-label:hover { opacity: 1; }
+
+.terminal-pane-label-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-pane-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.terminal-pane-close .icon { width: 11px; height: 11px; }
+.terminal-pane-close:hover { background: rgba(255, 255, 255, 0.1); color: #ffc5ce; }
+
 .terminal-split-handle {
   order: 1;
   flex: 0 0 5px;
