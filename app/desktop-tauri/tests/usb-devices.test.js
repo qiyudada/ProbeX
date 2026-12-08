@@ -110,6 +110,51 @@ test('a hot-plug rescans the port list only when the usb signature moves', async
   }
 });
 
+test('the topology lifts hub ports onto the hub, merges a port into its device, and tags interfaces by role', () => {
+  const probe = boot();
+  try {
+    probe.sandbox.__hosts = [{
+      id: 'host:usb3', kind: 'host', label: 'usb3', children: [{
+        id: 'usb3', kind: 'hub', label: 'root hub', children: [{
+          id: '3-0:1.0', kind: 'interface', label: '接口 0', roles: [{ kind: 'hub' }], children: [
+            { id: 'usb3-port1', kind: 'port', label: '端口 1', port_number: 1, children: [] },
+            { id: 'usb3-port2', kind: 'port', label: '端口 2', port_number: 2, children: [{
+              id: '3-2', kind: 'device', label: 'EC200A', children: [
+                { id: '3-2:1.0', kind: 'interface', label: 'If0', net: ['enx1'], roles: [{ kind: 'data', label: '数据通道', confidence: 'high' }] },
+                { id: '3-2:1.3', kind: 'interface', label: 'If3', tty: ['ttyUSB1'], roles: [{ kind: 'at', label: 'AT 命令口', confidence: 'high' }] },
+                { id: '3-2:1.4', kind: 'interface', label: 'If4', tty: ['ttyUSB2'], roles: [{ kind: 'modem', label: '拨号口', confidence: 'high' }] },
+              ],
+            }] },
+          ],
+        }],
+      }],
+    }];
+    probe.read('els.usbTreeLegend = { innerHTML: "", classList: { toggle() {} } }');
+    probe.read('state.usbTreeView = "topology"; state.usbTreeFilterText = ""');
+    probe.read('state.usbTree = { hosts: __hosts }; state.usbTreeExpanded = new Set(["host:usb3", "usb3", "3-2"])');
+    probe.read('renderUsbTree()');
+    const html = probe.read('els.usbTreeList.innerHTML');
+
+    // The hub's interface and the occupied port are not rows of their own; the
+    // device row carries the port number instead, and the empty port is hidden.
+    assert.doesNotMatch(html, /data-usb-node="3-0:1.0"/);
+    assert.doesNotMatch(html, /data-usb-node="usb3-port2"/);
+    assert.doesNotMatch(html, /data-usb-node="usb3-port1"/);
+    assert.match(html, /usb-port-chip[^>]*>P2</);
+    assert.match(html, /data-usb-node="3-2"[^]*usb-ico is-module/);
+    assert.match(html, /data-usb-node="3-2:1.0"[^]*usb-ico is-net[^]*enx1/);
+    assert.match(html, /data-usb-node="3-2:1.3"[^]*usb-ico is-at[^]*data-usb-open="ttyUSB1"/);
+    assert.match(html, /data-usb-node="3-2:1.4"[^]*usb-ico is-modem/);
+    assert.match(probe.read('els.usbTreeLegend.innerHTML'), /AT 命令[^]*Modem 拨号[^]*网卡/);
+
+    probe.read('state.usbTreeShowEmptyPorts = true; renderUsbTree()');
+    assert.match(probe.read('els.usbTreeList.innerHTML'), /data-usb-node="usb3-port1"[^>]*is-dim|is-dim[^>]*data-usb-node="usb3-port1"/);
+    assert.deepEqual(probe.failures, []);
+  } finally {
+    probe.cleanup();
+  }
+});
+
 test('a composite device\'s detail lists its interfaces, and the split width is clamped', () => {
   const probe = boot();
   try {

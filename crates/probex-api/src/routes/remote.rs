@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::response::Response;
-use probex_device::protocols::common::{CancelFlag, SessionEvent, TransferControl};
+use probex_device::protocols::common::{
+    CancelFlag, SessionEvent, TransferControl, TransferProgress,
+};
 use probex_device::protocols::ssh::{self, SshConnectOptions, SshSession};
 use probex_device::protocols::telnet::{self, TelnetConnectOptions, TelnetSession};
 use probex_device::protocols::transfer::{self, TransferIo, TransferOptions, TransferProtocol};
@@ -17,7 +19,7 @@ use probex_domain::{Actor, ErrorCode, ProbeXError};
 use probex_runtime::session::BoxFuture;
 use probex_runtime::{ids, RemoteTransport, Session, SessionInfo, Transport};
 use serde_json::{json, Map, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::body::{ok, s, JsonBody};
 use crate::error::{ApiError, ApiResult};
@@ -324,6 +326,13 @@ pub async fn rdp_preview(State(state): State<ApiState>, JsonBody(body): JsonBody
 }
 
 pub async fn ftp_op(Path(op): Path<String>, JsonBody(body): JsonBody) -> ApiResult {
+    if matches!(op.as_str(), "upload-stream" | "download-stream") {
+        return Ok(file_transfer_stream(
+            FileTransferProtocol::Ftp,
+            op == "upload-stream",
+            body,
+        ));
+    }
     let control = TransferControl::default();
     let result = match op.as_str() {
         "list" => ftp::ftp_list(&body).await?,
@@ -344,6 +353,13 @@ pub async fn sftp_op(
     Path(op): Path<String>,
     JsonBody(body): JsonBody,
 ) -> ApiResult {
+    if matches!(op.as_str(), "upload-stream" | "download-stream") {
+        return Ok(file_transfer_stream(
+            FileTransferProtocol::Sftp(state),
+            op == "upload-stream",
+            body,
+        ));
+    }
     let ctx = sftp_context(&state, TransferControl::default());
     let result = match op.as_str() {
         "list" => sftp::sftp_list(&body, &ctx).await?,
@@ -364,6 +380,99 @@ pub async fn sftp_op(
         }
     };
     Ok(ok(result))
+}
+
+enum FileTransferProtocol {
+    Ftp,
+    Sftp(ApiState),
+}
+
+fn file_transfer_stream(protocol: FileTransferProtocol, upload: bool, body: Value) -> Response {
+    let (emit, response) = crate::sse::channel();
+    let (progress_tx, mut progress_rx) = watch::channel::<Option<TransferProgress>>(None);
+    let cancel = CancelFlag::new();
+    let control = TransferControl {
+        progress: Some(Arc::new(move |progress| {
+            progress_tx.send_replace(Some(progress.clone()));
+        })),
+        cancel: cancel.clone(),
+    };
+
+    tokio::spawn(async move {
+        let operation = async {
+            match protocol {
+                FileTransferProtocol::Ftp => {
+                    if upload {
+                        ftp::ftp_upload(&body, control).await
+                    } else {
+                        ftp::ftp_download(&body, control).await
+                    }
+                }
+                FileTransferProtocol::Sftp(state) => {
+                    let ctx = sftp_context(&state, control);
+                    if upload {
+                        sftp::sftp_upload(&body, &ctx).await
+                    } else {
+                        sftp::sftp_download(&body, &ctx).await
+                    }
+                }
+            }
+        };
+        tokio::pin!(operation);
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_progress = None;
+        loop {
+            tokio::select! {
+                result = &mut operation => {
+                    let progress = progress_rx.borrow_and_update().clone();
+                    emit_transfer_progress(&emit, progress, &mut last_progress).await;
+                    match result {
+                        Ok(result) => { emit.emit("done", result).await; }
+                        Err(err) if err.code == ErrorCode::Cancelled => {
+                            emit.emit("cancelled", json!({ "message": err.message })).await;
+                        }
+                        Err(err) => {
+                            emit.emit("error", json!({ "message": err.message, "code": err.code.as_str() })).await;
+                        }
+                    }
+                    break;
+                }
+                _ = tick.tick() => {
+                    if emit.is_closed() {
+                        cancel.cancel();
+                        let _ = operation.await;
+                        break;
+                    }
+                    let progress = progress_rx.borrow_and_update().clone();
+                    emit_transfer_progress(&emit, progress, &mut last_progress).await;
+                }
+            }
+        }
+    });
+    response
+}
+
+async fn emit_transfer_progress(
+    emit: &crate::sse::Emitter,
+    progress: Option<TransferProgress>,
+    last: &mut Option<TransferProgress>,
+) {
+    if progress == *last {
+        return;
+    }
+    if let Some(progress) = &progress {
+        emit.emit(
+            "progress",
+            json!({
+                "bytesDone": progress.bytes_done,
+                "bytesTotal": progress.bytes_total,
+                "current": progress.current,
+            }),
+        )
+        .await;
+    }
+    *last = progress;
 }
 
 // ── Editor ───────────────────────────────────────────────────────────────

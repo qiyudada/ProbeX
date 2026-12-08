@@ -323,7 +323,7 @@ pub fn iperf_install_plan(platform: &str, has_command: impl Fn(&str) -> bool) ->
             "Manual",
             "",
             &format!(
-                "Download the Windows zip from {IPERF_DOWNLOAD_URL} and put iperf3.exe on PATH."
+                "Download the Windows zip from {IPERF_DOWNLOAD_URL}, then put the folder holding iperf3.exe (and cygwin1.dll) on PATH, or set PROBEX_IPERF3 to iperf3.exe and restart probeX."
             ),
         ));
     } else if platform == "darwin" {

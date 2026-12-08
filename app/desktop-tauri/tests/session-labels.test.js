@@ -251,3 +251,120 @@ test('retrying a failed SSH session puts a typed command back in the field, not 
     probe.cleanup();
   }
 });
+
+// Session names: one name per target (serial port, ssh user@host:port, telnet
+// host:port), shown in place of the target everywhere the session is listed,
+// with the target kept on the meta line so the name never hides what it is.
+
+test('a renamed serial port shows its name in Recent, the live list and the terminal tab', async () => {
+  const { probe, lists } = bootSessionLists();
+  try {
+    await settle(probe);
+    const saves = [];
+    probe.sandbox.saveProfile = async () => { saves.push(1); };
+    probe.read(`state.recentSessions = [
+      { type: 'serial', port: '/dev/ttyUSB0', baudrate: 115200, lastSessionId: 'gone' },
+    ]`);
+    probe.call('setSessionAlias', 'serial:/dev/ttyUSB0', '  Board <A>  ');
+    assert.equal(saves.length, 1, 'a rename is persisted');
+    assert.equal(probe.read(`state.sessionAliases['serial:/dev/ttyUSB0']`), 'Board <A>');
+
+    probe.call('renderRecentDrawerSessions');
+    assert.match(lists.recent.innerHTML, /<span class="session-name">Board &lt;A&gt;<\/span>/);
+    assert.match(lists.recent.innerHTML, /<span class="session-meta">\/dev\/ttyUSB0 · 115200 baud/);
+
+    // A new session on the same port (any baud) carries the name too.
+    const live = { sessionId: 'sess_s1', type: 'serial', port: '/dev/ttyUSB0', baudrate: 921600, state: 'connected' };
+    probe.call('renderDrawerSessions', [live]);
+    assert.match(lists.live.innerHTML, /<span class="session-name">Board &lt;A&gt;<\/span>/);
+    assert.match(lists.live.innerHTML, /<span class="session-meta">\/dev\/ttyUSB0 · connected/);
+    const tab = probe.call('terminalSessionDisplay', live, [live]);
+    assert.equal(tab.displayText, 'Board <A>');
+    assert.match(tab.titleText, /^Board <A> · \/dev\/ttyUSB0 @ 921600/);
+
+    // Clearing the name restores the target.
+    probe.call('setSessionAlias', 'serial:/dev/ttyUSB0', '');
+    probe.call('renderRecentDrawerSessions');
+    assert.match(lists.recent.innerHTML, /<span class="session-name">\/dev\/ttyUSB0<\/span>/);
+    assert.equal(saves.length, 2);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('live SSH and Telnet sessions share the name of their Recent entry', async () => {
+  const { probe } = bootSessionLists();
+  try {
+    await settle(probe);
+    const key = (item) => probe.call('sessionAliasKey', item);
+    // Recent entries and live sessions describe the same target with
+    // different fields (live Telnet reports its port as sshPort).
+    assert.equal(
+      key({ type: 'ssh', host: 'h', sshPort: 2222, username: 'root' }),
+      key({ sessionId: 's', type: 'ssh', host: 'h', port: 'h:2222', sshPort: 2222, username: 'root' }),
+    );
+    assert.equal(
+      key({ type: 'telnet', host: 'h', telnetPort: 2323 }),
+      key({ sessionId: 's', type: 'telnet', host: 'h', sshPort: 2323 }),
+    );
+    assert.notEqual(key({ type: 'ssh', host: 'h', sshPort: 22, username: 'a' }),
+      key({ type: 'ssh', host: 'h', sshPort: 22, username: 'b' }));
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('the New Session name field names the target before it connects', async () => {
+  const { probe } = bootSessionLists();
+  try {
+    await settle(probe);
+    probe.sandbox.saveProfile = async () => {};
+    probe.read(`nsModal.sessionName = { value: '' }`);
+    probe.read(`nsModal.sessionType = 'ssh'`);
+    probe.read(`nsModal.sshHost = { value: '10.0.0.5' }`);
+    probe.read(`nsModal.sshPort = { value: '22' }`);
+    probe.read(`nsModal.sshUser = { value: 'root' }`);
+    probe.read(`nsModal.sshAuthMethod = { value: 'password' }`);
+    probe.read(`nsModal.nameTouched = false; nsModal.editingRecentKey = ''`);
+
+    // An untouched empty field leaves an existing name alone.
+    probe.call('setSessionAlias', 'ssh:10.0.0.5:22:root', 'Gateway');
+    probe.call('applyModalSessionName');
+    assert.equal(probe.read(`state.sessionAliases['ssh:10.0.0.5:22:root']`), 'Gateway');
+
+    probe.read(`nsModal.sessionName.value = 'Lab router'; nsModal.nameTouched = true`);
+    probe.call('applyModalSessionName');
+    assert.equal(probe.read(`state.sessionAliases['ssh:10.0.0.5:22:root']`), 'Lab router');
+
+    // Emptying the field on purpose clears the name.
+    probe.read(`nsModal.sessionName.value = ''`);
+    probe.call('applyModalSessionName');
+    assert.equal(probe.read(`state.sessionAliases['ssh:10.0.0.5:22:root']`), undefined);
+
+    // Picking a named Recent entry fills the field, unless the user typed one.
+    probe.call('setSessionAlias', 'serial:COM3', 'DUT');
+    probe.read(`nsModal.nameTouched = false`);
+    probe.call('fillModalSessionName', { type: 'serial', port: 'COM3' });
+    assert.equal(probe.read('nsModal.sessionName.value'), 'DUT');
+    probe.read(`nsModal.sessionName.value = 'mine'; nsModal.nameTouched = true`);
+    probe.call('fillModalSessionName', { type: 'serial', port: 'COM3' });
+    assert.equal(probe.read('nsModal.sessionName.value'), 'mine');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('the session context menus offer Rename', async () => {
+  const { probe } = bootSessionLists();
+  try {
+    await settle(probe);
+    probe.read(`state.sessionsCache = [{ sessionId: 'sess_a', type: 'serial', port: 'COM3', state: 'connected' }]`);
+    probe.read(`state.recentSessions = [{ type: 'ssh', host: 'h', sshPort: 22 }]`);
+    const live = probe.read(`JSON.stringify(liveSessionMenuSpecs('sess_a').map((s) => s.label || '-'))`);
+    const recent = probe.read(`JSON.stringify(recentSessionMenuSpecs('ssh:h:22:').map((s) => s.label || '-'))`);
+    assert.ok(JSON.parse(live).includes('Rename…'));
+    assert.ok(JSON.parse(recent).includes('Rename…'));
+  } finally {
+    probe.cleanup();
+  }
+});

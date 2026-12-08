@@ -260,6 +260,138 @@ test('Explorer close targets the selected SSH session, and a disconnect clears t
   }
 });
 
+test('switching SSH sessions while choosing an upload cannot redirect it to the new host', async (t) => {
+  const { probe, requests } = await bootExplorer();
+  t.after(() => probe.cleanup());
+  const messages = [];
+  probe.sandbox.setExplorerStatus = (message) => messages.push(message);
+  probe.sandbox.showEditorToast = () => {};
+  probe.sandbox.confirm = () => true;
+  await probe.call('syncExplorerWithActiveSession');
+  let resolveDialog;
+  probe.sandbox.probexDesktop.showOpenDialog = () => new Promise((resolve) => { resolveDialog = resolve; });
+  const upload = probe.call('explorerUploadDialog', '/old/path', 'file');
+  probe.read("Object.assign(state.sessionsCache[1], { state: 'connected', fileTransferReady: true }); state.sessionId = 'new'");
+  await probe.call('syncExplorerWithActiveSession');
+  resolveDialog({ filePaths: ['/tmp/example.txt'] });
+  await upload;
+  assert.ok(!requests.some((request) => request.url === '/api/sftp/upload'));
+  assert.match(messages.at(-1), /session changed/i);
+});
+
+test('an upload chosen without changing sessions uses the original SSH target', async (t) => {
+  const { probe, requests } = await bootExplorer();
+  t.after(() => probe.cleanup());
+  probe.sandbox.showEditorToast = () => {};
+  probe.sandbox.confirm = () => true;
+  probe.sandbox.probexDesktop.showOpenDialog = async () => ({ filePaths: ['/tmp/example.txt'] });
+  await probe.call('syncExplorerWithActiveSession');
+  await probe.call('explorerUploadDialog', '/old/path', 'file');
+  const upload = requests.find((request) => request.url === '/api/sftp/upload');
+  assert.equal(upload.body.sshSessionId, 'old');
+  assert.equal(upload.body.remotePath, '/old/path/example.txt');
+});
+
+test('switching SSH sessions while entering a name cancels creation on either host', async (t) => {
+  const { probe, requests } = await bootExplorer();
+  t.after(() => probe.cleanup());
+  const messages = [];
+  probe.sandbox.setExplorerStatus = (message) => messages.push(message);
+  probe.sandbox.showEditorToast = () => {};
+  await probe.call('syncExplorerWithActiveSession');
+  let resolveInput;
+  probe.sandbox.promptExplorerInput = () => new Promise((resolve) => { resolveInput = resolve; });
+  const create = probe.call('explorerCreateEntry', '/old/path', 'file');
+  probe.read("Object.assign(state.sessionsCache[1], { state: 'connected', fileTransferReady: true }); state.sessionId = 'new'");
+  await probe.call('syncExplorerWithActiveSession');
+  resolveInput('example.txt');
+  await create;
+  assert.ok(!requests.some((request) => request.url === '/api/sftp/write'));
+  assert.match(messages.at(-1), /session changed/i);
+});
+
+test('a completed operation on the previous host does not alter the new Explorer view', async (t) => {
+  const { probe, requests } = await bootExplorer();
+  t.after(() => probe.cleanup());
+  const messages = [];
+  probe.sandbox.setExplorerStatus = (message) => messages.push(message);
+  probe.sandbox.showEditorToast = () => {};
+  probe.sandbox.confirm = () => true;
+  await probe.call('syncExplorerWithActiveSession');
+  let finishDelete;
+  probe.sandbox.requestJsonWithTimeout = (url, options) => {
+    requests.push({ url, body: options.body });
+    if (url === '/api/sftp/delete') return new Promise((resolve) => { finishDelete = resolve; });
+    return Promise.resolve({ path: options.body.path, entries: [] });
+  };
+  const deletion = probe.call('explorerDeleteEntries', [{ path: '/old/path/file.txt', isDir: false }]);
+  probe.read("Object.assign(state.sessionsCache[1], { state: 'connected', fileTransferReady: true }); state.sessionId = 'new'");
+  await probe.call('syncExplorerWithActiveSession');
+  const count = requests.length;
+  finishDelete({ ok: true });
+  await deletion;
+  assert.equal(requests.length, count, 'the previous operation must not refresh old paths on the new host');
+  assert.match(messages.at(-1), /session changed/i);
+});
+
+test('a failed local path check stops an Explorer download', async (t) => {
+  const { probe, requests } = await bootExplorer();
+  t.after(() => probe.cleanup());
+  const messages = [];
+  probe.sandbox.setExplorerStatus = (message) => messages.push(message);
+  probe.sandbox.showEditorToast = () => {};
+  probe.sandbox.probexDesktop.showOpenDialog = async () => ({ filePaths: ['/tmp'] });
+  probe.sandbox.probexDesktop.statPaths = async (paths) => paths.map((path, index) => ({
+    path, exists: false, isDir: false, ...(index ? {} : { error: 'Permission denied' }),
+  }));
+  await probe.call('syncExplorerWithActiveSession');
+  await probe.call('explorerDownloadEntries', [
+    { path: '/old/a.txt', isDir: false },
+    { path: '/old/b.txt', isDir: false },
+  ]);
+  assert.ok(!requests.some((request) => request.url === '/api/sftp/download'));
+  assert.match(messages.at(-1), /Permission denied/);
+});
+
+test('a late operation refresh cannot replace the new SSH session tree', async (t) => {
+  const { probe } = await bootExplorer();
+  t.after(() => probe.cleanup());
+  await probe.call('syncExplorerWithActiveSession');
+  let finishOldListing;
+  probe.sandbox.requestJsonWithTimeout = (url, options) => {
+    if (options.body.sshSessionId === 'old') {
+      return new Promise((resolve) => { finishOldListing = resolve; });
+    }
+    return Promise.resolve({ path: '/new', entries: [] });
+  };
+  const refresh = probe.call('explorerRefreshAfter', []);
+  probe.read("Object.assign(state.sessionsCache[1], { state: 'connected', fileTransferReady: true }); state.sessionId = 'new'");
+  await probe.call('syncExplorerWithActiveSession');
+  probe.read("state.explorer.roots = [{ path: '/new/current' }]");
+  finishOldListing({ entries: [{ path: '/old/stale' }] });
+  await refresh;
+  assert.equal(probe.read('state.explorer.roots[0].path'), '/new/current');
+});
+
+test('an internal drag cannot move paths from an old SSH session on a new one', async (t) => {
+  const { probe, requests } = await bootExplorer();
+  t.after(() => probe.cleanup());
+  const messages = [];
+  probe.sandbox.setExplorerStatus = (message) => messages.push(message);
+  probe.sandbox.showEditorToast = () => {};
+  await probe.call('syncExplorerWithActiveSession');
+  const target = probe.call('captureExplorerSession');
+  const payload = JSON.stringify({ paths: ['/old/file.txt'], target });
+  probe.read("Object.assign(state.sessionsCache[1], { state: 'connected', fileTransferReady: true }); state.sessionId = 'new'");
+  await probe.call('syncExplorerWithActiveSession');
+  await probe.call('explorerDrop', {
+    preventDefault() {}, stopPropagation() {},
+    dataTransfer: { getData: () => payload, files: [] },
+  }, '/new');
+  assert.ok(!requests.some((request) => /\/api\/sftp\/(move|copy)/.test(request.url)));
+  assert.match(messages.at(-1), /session changed/i);
+});
+
 test('Follow tracks the selected terminal and notices cwd changes without parsing typed cd', async () => {
   const { probe, requests } = await bootExplorer();
   try {
@@ -370,4 +502,103 @@ test('terminal cells allow low glyphs and SSH sends Tab and underscores without 
   } finally {
     probe.cleanup();
   }
+});
+
+// A stand-in for the DOM node a drag is over: `closest` answers for a row
+// (with `path`) or for a folder's empty filler (with `dropDir`).
+function dragNode({ path, dropDir } = {}) {
+  return {
+    closest(selector) {
+      if (path && selector.startsWith('.explorer-row')) {
+        return { dataset: { path }, classList: { contains: () => true } };
+      }
+      if (dropDir && selector === '[data-drop-dir]') return { dataset: { dropDir } };
+      return null;
+    },
+  };
+}
+
+function seedExplorerTree(probe) {
+  probe.read(`
+    els.explorerPath.value = '/home/u';
+    state.explorer.index = new Map([
+      ['/home/u/src', { path: '/home/u/src', isDir: true }],
+      ['/home/u/src/lib', { path: '/home/u/src/lib', isDir: true }],
+      ['/home/u/src/main.c', { path: '/home/u/src/main.c', isDir: false }],
+      ['/home/u/README', { path: '/home/u/README', isDir: false }],
+    ]);
+  `);
+}
+
+test('a drop aims at the folder under the pointer, as in VS Code', async (t) => {
+  const { probe } = await bootExplorer();
+  t.after(() => probe.cleanup());
+  seedExplorerTree(probe);
+  const dirFor = (node) => probe.call('explorerDropDirFor', node);
+  assert.equal(dirFor(dragNode({ path: '/home/u/src' })), '/home/u/src');
+  assert.equal(dirFor(dragNode({ path: '/home/u/src/main.c' })), '/home/u/src', 'a file row stands for its folder');
+  assert.equal(dirFor(dragNode({ path: '/home/u/README' })), '/home/u', 'a top-level file is the browsed folder');
+  assert.equal(dirFor(dragNode({ dropDir: '/home/u/src/lib' })), '/home/u/src/lib', "an empty folder's filler row");
+  assert.equal(dirFor(dragNode()), '/home/u', 'blank space is the browsed folder');
+});
+
+test('files dragged in from the OS can be dropped on any row, not only blank space', async (t) => {
+  const { probe } = await bootExplorer();
+  t.after(() => probe.cleanup());
+  seedExplorerTree(probe);
+  probe.sandbox.applyExplorerDropHighlight = () => {};
+  probe.sandbox.setExplorerStatus = () => {};
+  for (const path of ['/home/u/src', '/home/u/src/main.c']) {
+    let accepted = false;
+    const event = {
+      target: dragNode({ path }), clientY: 100,
+      preventDefault() { accepted = true; },
+      dataTransfer: { types: ['Files'], dropEffect: '' },
+    };
+    probe.call('explorerTreeDragOver', event);
+    assert.equal(accepted, true, `drop allowed over ${path}`);
+    assert.equal(event.dataTransfer.dropEffect, 'copy');
+    assert.equal(probe.read('state.explorer.dropTarget'), '/home/u/src');
+  }
+});
+
+test('a folder cannot be dragged into itself or below itself', async (t) => {
+  const { probe, requests } = await bootExplorer();
+  t.after(() => probe.cleanup());
+  seedExplorerTree(probe);
+  probe.sandbox.applyExplorerDropHighlight = () => {};
+  const messages = [];
+  probe.sandbox.setExplorerStatus = (message) => messages.push(message);
+  await probe.call('syncExplorerWithActiveSession');
+  probe.read("state.explorer.dragging = { entries: [{ path: '/home/u/src', isDir: true }], target: captureExplorerSession() }");
+  let accepted = false;
+  probe.call('explorerTreeDragOver', {
+    target: dragNode({ path: '/home/u/src/lib' }), clientY: 100,
+    preventDefault() { accepted = true; },
+    dataTransfer: { types: ['application/x-probex-explorer'], dropEffect: '' },
+  });
+  assert.equal(accepted, false);
+  assert.equal(probe.read('state.explorer.dropTarget'), null);
+  const target = probe.call('captureExplorerSession');
+  const payload = JSON.stringify({ paths: ['/home/u/src'], target });
+  requests.length = 0;
+  await probe.call('explorerDrop', {
+    preventDefault() {}, stopPropagation() {},
+    dataTransfer: { getData: () => payload, files: [] },
+  }, '/home/u/src/lib');
+  assert.ok(!requests.some((request) => /\/api\/sftp\/(move|copy)/.test(request.url)));
+  assert.match(messages.at(-1), /into itself/);
+});
+
+test('paste and new-item actions land in the focused folder', async (t) => {
+  const { probe } = await bootExplorer();
+  t.after(() => probe.cleanup());
+  seedExplorerTree(probe);
+  const focusDir = (path) => {
+    probe.read(`state.explorer.selectedPath = ${JSON.stringify(path)}; state.explorer.selectedPaths = new Set([${JSON.stringify(path)}])`);
+    return probe.call('explorerFocusDir');
+  };
+  assert.equal(focusDir('/home/u/src/lib'), '/home/u/src/lib');
+  assert.equal(focusDir('/home/u/src/main.c'), '/home/u/src');
+  assert.equal(focusDir('/home/u/README'), '/home/u');
 });

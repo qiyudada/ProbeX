@@ -166,6 +166,22 @@ async fn open_shell(sshd: &Sshd) -> (SshSession, tokio::sync::mpsc::Receiver<Ssh
 }
 
 #[tokio::test]
+async fn required_live_session_does_not_fall_back_to_a_new_connection() {
+    let err = sftp::sftp_list(
+        &json!({
+            "host": "127.0.0.1",
+            "port": 1,
+            "sshSessionId": "missing",
+            "requireSshSession": true
+        }),
+        &SftpContext::default(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::SessionNotConnected);
+}
+
+#[tokio::test]
 async fn real_shell_follow_folder_and_sftp_routes() {
     let Some(sshd) = start_sshd() else {
         eprintln!("sshd unavailable; skipping");
@@ -236,6 +252,24 @@ async fn real_shell_follow_folder_and_sftp_routes() {
         body
     };
     let w = |name: &str| format!("{}/{name}", work.display());
+
+    let bound = live(json!({
+        "path": work.display().to_string(),
+        "port": sshd.port,
+        "username": whoami(),
+        "requireSshSession": true
+    }));
+    assert!(sftp::sftp_list(&bound, &ctx).await.is_ok());
+    for (field, wrong) in [
+        ("host", json!("other-host")),
+        ("port", json!(1)),
+        ("username", json!("other-user")),
+    ] {
+        let mut mismatched = bound.clone();
+        mismatched[field] = wrong;
+        let err = sftp::sftp_list(&mismatched, &ctx).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
 
     // write / read / list
     let written = sftp::sftp_write(

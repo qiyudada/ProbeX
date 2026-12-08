@@ -168,7 +168,12 @@ pub fn desktop_stat_paths(paths: Vec<String>) -> Vec<Value> {
         .into_iter()
         .map(|path| match std::fs::metadata(&path) {
             Ok(meta) => json!({ "path": path, "exists": true, "isDir": meta.is_dir() }),
-            Err(_) => json!({ "path": path, "exists": false, "isDir": false }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                json!({ "path": path, "exists": false, "isDir": false })
+            }
+            Err(error) => {
+                json!({ "path": path, "exists": false, "isDir": false, "error": error.to_string() })
+            }
         })
         .collect()
 }
@@ -217,6 +222,10 @@ pub async fn desktop_start_drag(
 
 /// Stage the bytes of a file dropped onto the page (the webview does not
 /// reveal its OS path) and return the local copy's path.
+///
+/// A dropped folder is rebuilt entry by entry: every call of one drop names
+/// the same `x-probex-stage-root` and its own `x-probex-relative-path`, and
+/// `x-probex-stage-kind: dir` creates a (possibly empty) directory.
 #[tauri::command]
 pub fn desktop_stage_file(
     core: State<'_, Arc<Core>>,
@@ -225,16 +234,32 @@ pub fn desktop_stage_file(
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err("expected raw file bytes".into());
     };
-    let name = request
-        .headers()
-        .get("x-probex-file-name")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| {
-            percent_encoding::percent_decode_str(v)
-                .decode_utf8_lossy()
-                .into_owned()
-        })
-        .unwrap_or_else(|| "dropped-file".into());
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| {
+                percent_encoding::percent_decode_str(v)
+                    .decode_utf8_lossy()
+                    .into_owned()
+            })
+    };
+    if let Some(root) = header("x-probex-stage-root") {
+        let relative = header("x-probex-relative-path").unwrap_or_default();
+        let is_dir = header("x-probex-stage-kind").as_deref() == Some("dir");
+        let path = staged_tree_path(&core.staging_dir, &root, &relative)?;
+        if is_dir {
+            std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        }
+        return Ok(path.display().to_string());
+    }
+    let name = header("x-probex-file-name").unwrap_or_else(|| "dropped-file".into());
     let safe: String = std::path::Path::new(&name)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -244,6 +269,42 @@ pub fn desktop_stage_file(
     let path = dir.join(safe);
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
+}
+
+/// Where one entry of a dropped folder tree is staged. The page names the
+/// paths, so anything that could climb out of the staging root is refused.
+fn staged_tree_path(
+    staging_dir: &std::path::Path,
+    root: &str,
+    relative: &str,
+) -> Result<std::path::PathBuf, String> {
+    if root.is_empty()
+        || root.len() > 64
+        || !root
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("invalid stage root".into());
+    }
+    let mut path = staging_dir.join(format!("drop-{root}"));
+    let mut parts = 0;
+    for part in relative.split(['/', '\\']) {
+        match part {
+            "" | "." => continue,
+            ".." => return Err("invalid relative path".into()),
+            _ if part.contains(':') || part.contains('\0') => {
+                return Err("invalid relative path".into())
+            }
+            _ => {
+                path.push(part);
+                parts += 1;
+            }
+        }
+    }
+    if parts == 0 {
+        return Err("relative path is required".into());
+    }
+    Ok(path)
 }
 
 fn chrono_like_stamp() -> u128 {
@@ -291,4 +352,31 @@ pub fn desktop_quit(app: AppHandle) {
         let _ = window.close();
     }
     app.exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{desktop_stat_paths, staged_tree_path};
+
+    #[test]
+    fn desktop_stat_paths_reports_invalid_paths_as_errors() {
+        let stats = desktop_stat_paths(vec!["\0".into()]);
+        assert!(stats[0]["error"].as_str().is_some());
+    }
+
+    #[test]
+    fn staged_tree_path_keeps_dropped_folders_inside_the_staging_root() {
+        let root = std::path::Path::new("/stage");
+        let path = staged_tree_path(root, "abc", "logs/2024/a.txt").unwrap();
+        assert_eq!(
+            path,
+            root.join("drop-abc")
+                .join("logs")
+                .join("2024")
+                .join("a.txt")
+        );
+        assert!(staged_tree_path(root, "abc", "logs/../../etc").is_err());
+        assert!(staged_tree_path(root, "../x", "a.txt").is_err());
+        assert!(staged_tree_path(root, "abc", "").is_err());
+    }
 }

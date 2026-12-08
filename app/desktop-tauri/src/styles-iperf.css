@@ -86,6 +86,20 @@
   white-space: nowrap;
 }
 
+/* An error is the one thing the user must read in full, so it wraps. */
+.iperf-env.is-error {
+  align-items: flex-start;
+  border-color: rgba(239, 95, 113, 0.34);
+}
+
+.iperf-env.is-error .iperf-env-dot { margin-top: 4px; }
+
+.iperf-env.is-error .iperf-env-detail {
+  color: #ffb3bd;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .iperf-env-helpers {
   flex-shrink: 0;
   display: inline-flex;

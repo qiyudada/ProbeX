@@ -203,6 +203,43 @@
     return staged;
   }
 
+  // A dropped folder only exists as a FileSystemEntry tree, so it is rebuilt
+  // in one staging root file by file; returns the staged top-level paths.
+  async function stageDroppedEntries(entries) {
+    const root = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+    const stage = (relative, buffer, kind) => invoke('desktop_stage_file', buffer, {
+      headers: {
+        'x-probex-stage-root': root,
+        'x-probex-relative-path': encodeURIComponent(relative),
+        'x-probex-stage-kind': kind,
+      },
+    });
+    const readAll = (dirEntry) => new Promise((resolve, reject) => {
+      const reader = dirEntry.createReader();
+      const out = [];
+      const next = () => reader.readEntries((batch) => {
+        if (!batch.length) { resolve(out); return; }
+        out.push(...batch);
+        next();
+      }, reject);
+      next();
+    });
+    const walk = async (entry, relative) => {
+      if (entry.isDirectory) {
+        const dirPath = await stage(relative, new ArrayBuffer(0), 'dir');
+        for (const child of await readAll(entry)) await walk(child, `${relative}/${child.name}`);
+        return dirPath;
+      }
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      return stage(relative, await file.arrayBuffer(), 'file');
+    };
+    const staged = [];
+    for (const entry of entries) {
+      if (entry) staged.push(await walk(entry, entry.name || 'dropped-item'));
+    }
+    return staged;
+  }
+
   // ── Title bar dragging (frameless Linux window) ───────────────────────
   if (config.hasCustomTitleBar) {
     const interactive = '.app-menu-trigger, .app-menu-popup, .titlebar-command, .window-dots, button, input, select, textarea, a, [role="menuitem"]';
@@ -236,6 +273,7 @@
     // falls back to stageDroppedFiles, which hands the bytes to the core.
     getPathForFile: () => '',
     stageDroppedFiles,
+    stageDroppedEntries,
     readClipboardFiles: () => invoke('desktop_read_clipboard_files'),
     readClipboardText: () => invoke('desktop_read_clipboard_text'),
     startDrag: (options) => invoke('desktop_start_drag', { files: (options && options.files) || [] }),

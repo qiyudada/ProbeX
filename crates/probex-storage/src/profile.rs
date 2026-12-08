@@ -215,6 +215,32 @@ fn truthy_items(value: Option<&Value>) -> Value {
     }
 }
 
+const SESSION_ALIAS_MAX_LENGTH: usize = 64;
+const SESSION_ALIAS_MAX_ENTRIES: usize = 200;
+
+/// User-given session names keyed by target ("serial:/dev/ttyUSB0"). Keys and
+/// names are trimmed, names capped in length, blanks dropped.
+fn sanitize_session_aliases(value: Option<&Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(Value::Object(items)) = value else {
+        return out;
+    };
+    for (key, name) in items {
+        if out.len() >= SESSION_ALIAS_MAX_ENTRIES {
+            break;
+        }
+        let key = key.trim();
+        let Value::String(name) = name else { continue };
+        let name: String = name.trim().chars().take(SESSION_ALIAS_MAX_LENGTH).collect();
+        let name = name.trim_end();
+        if key.is_empty() || name.is_empty() {
+            continue;
+        }
+        out.insert(key.to_string(), Value::String(name.to_string()));
+    }
+    out
+}
+
 pub fn sanitize_profile(value: &Value) -> Result<Value> {
     let defaults = default_profile();
     let serial = section(value, "serial");
@@ -309,6 +335,12 @@ pub fn sanitize_profile(value: &Value) -> Result<Value> {
         json!(!is_false(s("highlightRulesCollapsed")?)),
     );
     settings_out.insert("sessionOrder".into(), truthy_items(s("sessionOrder")?));
+    // Absent unless the user named a session, so existing profiles round-trip
+    // unchanged.
+    let aliases = sanitize_session_aliases(s("sessionAliases")?);
+    if !aliases.is_empty() {
+        settings_out.insert("sessionAliases".into(), Value::Object(aliases));
+    }
     if let Some(rules @ Value::Array(_)) = s("highlightRules")? {
         settings_out.insert(
             "highlightRules".into(),
@@ -893,6 +925,7 @@ pub fn apply_config_bundle_with(
                 "sidebarCollapsedBlocks",
                 "highlightRulesCollapsed",
                 "sessionOrder",
+                "sessionAliases",
             ] {
                 js::assign(&mut merged, key, prev.get(key));
             }
@@ -1144,6 +1177,32 @@ mod tests {
         assert_eq!(lang(r#"{"settings":{"language":"fr"}}"#), "en");
         assert_eq!(lang(r#"{"settings":{"language":1}}"#), "en");
         assert_eq!(lang(r#"{}"#), "en");
+    }
+
+    #[test]
+    fn session_aliases_are_sanitized_and_survive_a_save() {
+        let dir = crate::test_support::test_dir();
+        assert!(default_profile()["settings"].get("sessionAliases").is_none());
+        let long = "x".repeat(80);
+        let profile = sanitize_profile(&json!({"settings": {"sessionAliases": {
+            " serial:/dev/ttyUSB0 ": "  Board A  ",
+            "ssh:10.0.0.5:22:root": long,
+            "telnet:h:23": "   ",
+            "": "orphan",
+            "serial:COM3": 5,
+        }}}))
+        .unwrap();
+        let aliases = &profile["settings"]["sessionAliases"];
+        assert_eq!(aliases["serial:/dev/ttyUSB0"], "Board A");
+        assert_eq!(aliases["ssh:10.0.0.5:22:root"].as_str().unwrap().len(), 64);
+        assert_eq!(aliases.as_object().unwrap().len(), 2);
+        write_profile(dir.path(), &profile).unwrap();
+        assert_eq!(
+            read_profile(dir.path())["settings"]["sessionAliases"]["serial:/dev/ttyUSB0"],
+            "Board A"
+        );
+        let empty = sanitize_profile(&json!({"settings": {"sessionAliases": {"k": ""}}})).unwrap();
+        assert!(empty["settings"].get("sessionAliases").is_none());
     }
 
     #[test]

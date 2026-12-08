@@ -120,7 +120,13 @@ fn node_join(dir: &str, name: &str) -> String {
     Path::new(dir).join(name).to_string_lossy().into_owned()
 }
 
+/// A regular file that can be executed. Directories never qualify: an unpacked
+/// `iperf3\` folder sitting in a PATH directory used to be "found" and then
+/// fail to spawn with "Access is denied (os error 5)".
 fn is_executable(path: &str) -> bool {
+    if !Path::new(path).is_file() {
+        return false;
+    }
     #[cfg(unix)]
     {
         let Ok(c_path) = std::ffi::CString::new(path) else {
@@ -131,22 +137,30 @@ fn is_executable(path: &str) -> bool {
     }
     #[cfg(not(unix))]
     {
-        Path::new(path).exists()
+        true
+    }
+}
+
+fn executable_candidates(name: &str) -> Vec<String> {
+    if cfg!(windows) {
+        let lower = name.to_ascii_lowercase();
+        if [".exe", ".cmd", ".bat"].iter().any(|ext| lower.ends_with(ext)) {
+            vec![name.into()]
+        } else {
+            vec![
+                format!("{name}.exe"),
+                format!("{name}.cmd"),
+                format!("{name}.bat"),
+            ]
+        }
+    } else {
+        vec![name.into()]
     }
 }
 
 /// `findExecutable(name, extraDirs)`; empty when not found.
 pub fn find_executable(name: &str, extra_dirs: &[String]) -> String {
-    let candidates: Vec<String> = if cfg!(windows) {
-        vec![
-            name.into(),
-            format!("{name}.exe"),
-            format!("{name}.cmd"),
-            format!("{name}.bat"),
-        ]
-    } else {
-        vec![name.into()]
-    };
+    let candidates = executable_candidates(name);
     let path_var = std::env::var("PATH").unwrap_or_default();
     let delimiter = if cfg!(windows) { ';' } else { ':' };
     let dirs = path_var
@@ -165,9 +179,55 @@ pub fn find_executable(name: &str, extra_dirs: &[String]) -> String {
     String::new()
 }
 
-/// `iperfExecutable()`.
+/// Environment override: a full path to the iperf3 binary, or the folder it
+/// was unpacked into.
+pub const IPERF_PATH_ENV: &str = "PROBEX_IPERF3";
+
+/// Resolves an explicit path (file or folder holding the binary).
+fn executable_at(path: &str, name: &str) -> String {
+    let path = path.trim().trim_matches('"');
+    if path.is_empty() {
+        return String::new();
+    }
+    if is_executable(path) {
+        return path.to_string();
+    }
+    if Path::new(path).is_dir() {
+        for candidate in executable_candidates(name) {
+            let full = node_join(path, &candidate);
+            if is_executable(&full) {
+                return full;
+            }
+        }
+    }
+    String::new()
+}
+
+/// `iperfExecutable()`: `PROBEX_IPERF3`, then PATH and the usual unpack
+/// folders, then an `iperf3` sub-folder of any of those (the Windows zip is
+/// often unpacked next to other tools in a directory that is on PATH).
 pub fn iperf_executable() -> String {
-    find_executable("iperf3", &windows_extra_bin_dirs())
+    if let Ok(explicit) = std::env::var(IPERF_PATH_ENV) {
+        let found = executable_at(&explicit, "iperf3");
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    let extra = windows_extra_bin_dirs();
+    let found = find_executable("iperf3", &extra);
+    if !found.is_empty() {
+        return found;
+    }
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    let delimiter = if cfg!(windows) { ';' } else { ':' };
+    path_var
+        .split(delimiter)
+        .map(str::to_string)
+        .chain(extra)
+        .filter(|d| !d.is_empty())
+        .map(|dir| executable_at(&node_join(&dir, "iperf3"), "iperf3"))
+        .find(|found| !found.is_empty())
+        .unwrap_or_default()
 }
 
 // ── environment ──────────────────────────────────────────────────────
@@ -280,6 +340,21 @@ pub async fn status() -> Value {
             "versionInfo": iperf_version_info(""),
             "capabilities": iperf_capabilities_from_help(""),
             "message": "iperf3 executable was not found in PATH. Install iperf3 and retry.",
+            "install": iperf_install_plan(node_platform(), has_command),
+            "localAddresses": local_addresses,
+            "helpers": iperf_helper_tools(),
+        });
+    }
+    // Found is not the same as runnable: a blocked or broken binary must not
+    // be reported as "ready" only to fail on the first test.
+    if let Err(error) = capture(&executable, &["--version"], Duration::from_secs(3)).await {
+        return json!({
+            "available": false,
+            "executable": executable,
+            "version": "",
+            "versionInfo": iperf_version_info(""),
+            "capabilities": iperf_capabilities_from_help(""),
+            "message": format!("Found {executable} but it could not be started: {error}. Point {IPERF_PATH_ENV} at iperf3.exe or reinstall iperf3."),
             "install": iperf_install_plan(node_platform(), has_command),
             "localAddresses": local_addresses,
             "helpers": iperf_helper_tools(),

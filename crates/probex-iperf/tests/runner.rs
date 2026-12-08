@@ -201,6 +201,28 @@ fn json_stream_pump_survives_split_objects_and_braces_in_strings() {
 
 // ── fake iperf3 ──────────────────────────────────────────────────────
 
+#[cfg(unix)]
+#[test]
+fn executable_lookup_skips_directories_and_resolves_unpack_folders() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch();
+    let tool_dir = dir.path().join("iperf3");
+    std::fs::create_dir(&tool_dir).unwrap();
+    let extra = vec![dir.path().to_string_lossy().into_owned()];
+    // A folder named like the tool is what made spawning fail with os error 5.
+    assert_eq!(find_executable("iperf3-not-on-path", &extra), "");
+    std::fs::create_dir(dir.path().join("iperf3-not-on-path")).unwrap();
+    assert_eq!(find_executable("iperf3-not-on-path", &extra), "");
+
+    let binary = tool_dir.join("iperf3");
+    std::fs::write(&binary, "#!/bin/sh\necho 'iperf 3.17'\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var(IPERF_PATH_ENV, &tool_dir);
+    let found = iperf_executable();
+    std::env::remove_var(IPERF_PATH_ENV);
+    assert_eq!(found, binary.to_string_lossy());
+}
+
 /// Writes a fake `iperf3` script. Each script gets a fresh file: rewriting one
 /// that a concurrently forked test process still holds open fails with
 /// ETXTBSY, and the short pause lets such forks reach exec.

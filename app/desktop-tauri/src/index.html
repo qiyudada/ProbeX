@@ -54,6 +54,9 @@
       <symbol id="i-console" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 2.5 2.5L7 15"/><path d="M12.5 15H17"/></symbol>
       <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></symbol>
       <symbol id="i-folder" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></g></symbol>
+      <symbol id="i-file-plus" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><path d="M12 12v6M9 15h6"/></symbol>
+      <symbol id="i-folder-plus" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M12 10v6M9 13h6"/></symbol>
+      <symbol id="i-collapse-all" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16V5a1 1 0 0 1 1-1h11"/><path d="M11.5 14.5h6"/></symbol>
       <symbol id="i-crosshair" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/></symbol>
       <symbol id="i-activity" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></g></symbol>
       <symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
@@ -94,6 +97,27 @@
       <!-- The USB trident, for the device-tree mode. Drawn here rather than
            reusing i-link/i-activity because the rail is scanned by shape. -->
       <symbol id="i-usb" viewBox="0 0 24 24"><path d="M12 21V3"/><path d="m8 7 4-4 4 4"/><path d="M12 14H7.5A3.5 3.5 0 0 1 4 10.5V8"/><circle cx="4" cy="6" r="2"/><path d="M12 17h4.5A3.5 3.5 0 0 0 20 13.5V12"/><rect x="18" y="8" width="4" height="4"/></symbol>
+      <!-- USB tree glyphs: one per node kind and one per interface role, so an
+           AT port, a modem port and a network interface are told apart by shape
+           before the label is read. Colour comes from the .usb-ico tile. -->
+      <symbol id="i-usb-host" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/><path d="M9.5 3v3M14.5 3v3M9.5 18v3M14.5 18v3M3 9.5h3M3 14.5h3M18 9.5h3M18 14.5h3"/></symbol>
+      <symbol id="i-usb-hub" viewBox="0 0 24 24"><path d="M12 3v5"/><rect x="3" y="8" width="18" height="10" rx="2"/><path d="M6.5 13h2M11 13h2M15.5 13h2"/></symbol>
+      <symbol id="i-usb-port" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="2"/><rect x="6.5" y="10.5" width="11" height="3" rx=".5"/></symbol>
+      <symbol id="i-usb-module" viewBox="0 0 24 24"><path d="M8 8V3"/><rect x="4" y="8" width="16" height="13" rx="2"/><path d="M9 17.5v-1.5M12 17.5v-4M15 17.5V11"/></symbol>
+      <symbol id="i-usb-at" viewBox="0 0 24 24"><path d="m4 18 4-12 4 12M5.4 14h5.2"/><path d="M14 6h7M17.5 6v12"/></symbol>
+      <symbol id="i-usb-modem" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.86) translate(-12 -12)" stroke-width="2.3"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></g></symbol>
+      <symbol id="i-usb-diag" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+      <symbol id="i-usb-nmea" viewBox="0 0 24 24"><path d="M12 21s-7-6.1-7-11.4a7 7 0 0 1 14 0C19 14.9 12 21 12 21z"/><circle cx="12" cy="9.6" r="2.4"/></symbol>
+      <symbol id="i-usb-net" viewBox="0 0 24 24"><path d="M3 6h18v10h-4.5v3h-9v-3H3z"/><path d="M8 9.5v2M11 9.5v2M14 9.5v2M17 9.5v2"/></symbol>
+      <symbol id="i-usb-adb" viewBox="0 0 24 24"><path d="M4.5 18v-1a7.5 7.5 0 0 1 15 0v1z"/><path d="m8 10.5-2-3M16 10.5l2-3"/><path d="M9.5 14.5h.01M14.5 14.5h.01"/></symbol>
+      <symbol id="i-usb-serial" viewBox="0 0 24 24"><path d="M3 8h18l-2.5 8h-13z"/><path d="M7.5 10.8h.01M10.5 10.8h.01M13.5 10.8h.01M16.5 10.8h.01M9 13.4h.01M12 13.4h.01M15 13.4h.01"/></symbol>
+      <symbol id="i-usb-bt" viewBox="0 0 24 24"><path d="m7 7 10 10-5 5V2l5 5L7 17"/></symbol>
+      <symbol id="i-usb-audio" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></symbol>
+      <symbol id="i-usb-storage" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7.5" ry="3"/><path d="M4.5 6v12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3V6"/><path d="M4.5 12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3"/></symbol>
+      <symbol id="i-usb-hid" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M10.33 10h.01M13.67 10h.01M17 10h.01M8 14h8"/></symbol>
+      <symbol id="i-usb-video" viewBox="0 0 24 24"><rect x="3" y="6" width="12.5" height="12" rx="2"/><path d="m15.5 12 5.5-4v8z"/></symbol>
+      <symbol id="i-usb-printer" viewBox="0 0 24 24"><path d="M7 9V3h10v6"/><path d="M7 17H5a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2"/><rect x="7" y="14" width="10" height="7"/></symbol>
+      <symbol id="i-usb-unknown" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.3 9.2a2.8 2.8 0 0 1 5.4 1c0 1.9-2.7 2.5-2.7 2.5"/><path d="M12 16.6h.01"/></symbol>
     </svg>
   <div class="app-root" data-platform="linux">
     <nav class="system-menu" aria-label="Application menu">
@@ -174,7 +198,12 @@
             </div>
             <div class="block-body">
               <div id="explorer-target" class="explorer-target">SSH: none</div>
-              <input id="explorer-path" class="compact-input explorer-path-input" type="text" value="." placeholder="/home/user">
+              <div class="explorer-path-row">
+                <input id="explorer-path" class="compact-input explorer-path-input" type="text" value="." placeholder="/home/user">
+                <button id="explorer-new-file" class="icon-btn explorer-tree-action" title="New File… (in the selected folder)"><svg class="icon"><use href="#i-file-plus"/></svg></button>
+                <button id="explorer-new-folder" class="icon-btn explorer-tree-action" title="New Folder… (in the selected folder)"><svg class="icon"><use href="#i-folder-plus"/></svg></button>
+                <button id="explorer-collapse-all" class="icon-btn explorer-tree-action" title="Collapse Folders in Explorer"><svg class="icon"><use href="#i-collapse-all"/></svg></button>
+              </div>
               <div id="explorer-tree" class="explorer-tree" aria-label="Remote file explorer" tabindex="0" role="tree">
                 <div class="explorer-empty">Use an active SSH session, then refresh.</div>
               </div>
@@ -967,45 +996,47 @@
             <div class="file-xfer-grid">
               <!-- Connection block -->
               <div class="file-xfer-conn">
-                <div class="file-xfer-card-head">
+                <div class="file-xfer-card-head fx-connection-head">
                   <span class="section-label">Connection</span>
+                  <span id="fx-connection-mode" class="fx-mode">Manual target</span>
                 </div>
                 <div class="file-xfer-card-body">
                   <div class="fx-connection-status">
                     <span id="fx-connection-label">No remote target selected.</span>
-                    <button id="fx-use-active-ssh" class="action-btn action-small" type="button">Use Active SSH</button>
                   </div>
-                  <div class="ns-type-tabs" style="margin:0">
-                    <button class="ns-type-tab is-active" data-xfer-proto="ftp">FTP</button>
-                    <button class="ns-type-tab" data-xfer-proto="sftp">SFTP</button>
+                  <button id="fx-use-active-ssh" class="action-btn action-small" type="button">Use Active SSH</button>
+                  <p class="fx-hint">Manual targets connect per operation. Active SSH reuses the selected SSH session.</p>
+                  <div class="ns-type-tabs fx-proto-tabs">
+                    <button type="button" class="ns-type-tab is-active" data-xfer-proto="ftp">FTP</button>
+                    <button type="button" class="ns-type-tab" data-xfer-proto="sftp">SFTP</button>
                   </div>
-                  <div class="ns-config-row" style="margin-top:8px">
-                    <div class="ns-field ns-field-wide">
+                  <div class="ns-config-row fx-host-row">
+                    <label class="ns-field">
                       <span class="ns-field-label">Host</span>
                       <input id="fx-host" class="compact-input" type="text" placeholder="192.168.1.1">
-                    </div>
-                    <div class="ns-field">
+                    </label>
+                    <label class="ns-field">
                       <span class="ns-field-label">Port</span>
                       <input id="fx-port" class="compact-input" type="number" value="21" min="1" max="65535">
-                    </div>
+                    </label>
                   </div>
                   <div class="ns-config-row">
-                    <div class="ns-field">
+                    <label class="ns-field">
                       <span class="ns-field-label">Username</span>
                       <input id="fx-user" class="compact-input" type="text" placeholder="anonymous">
-                    </div>
-                    <div class="ns-field">
+                    </label>
+                    <label class="ns-field">
                       <span class="ns-field-label">Password</span>
                       <input id="fx-password" class="compact-input" type="password" placeholder="Password">
-                    </div>
+                    </label>
                   </div>
                   <!-- SFTP-only fields -->
                   <div id="fx-sftp-extra" class="hidden">
                     <div class="ns-config-row">
-                      <div class="ns-field ns-field-wide">
+                      <label class="ns-field ns-field-wide">
                         <span class="ns-field-label">Private Key Path (optional)</span>
                         <input id="fx-key-file" class="compact-input" type="text" placeholder="~/.ssh/id_rsa">
-                      </div>
+                      </label>
                     </div>
                     <div class="ns-config-row">
                       <div class="ns-field">
@@ -1020,6 +1051,7 @@
                         <label class="toggle-label"><input id="fx-passive" type="checkbox" checked> Passive Mode</label>
                       </div>
                     </div>
+                    <p class="fx-hint">FTP is unencrypted; use SFTP for sensitive files.</p>
                   </div>
                 </div>
               </div>
@@ -1028,35 +1060,34 @@
               <div class="file-xfer-ops">
                 <div class="file-xfer-card file-xfer-browser">
                   <div class="file-xfer-card-head fx-browser-head">
-                    <span class="section-label">Remote Explorer</span>
+                    <div class="fx-browser-title">
+                      <span class="section-label">Remote Explorer</span>
+                      <span class="fx-browser-caption">Browse and select files</span>
+                    </div>
                     <div class="fx-browser-actions">
-                      <button id="fx-up-btn" class="icon-btn" title="Parent directory"><svg class="icon"><use href="#i-arrow-up"/></svg></button>
-                      <button id="fx-refresh-btn" class="icon-btn" title="Refresh directory"><svg class="icon"><use href="#i-refresh"/></svg></button>
+                      <button id="fx-up-btn" type="button" class="icon-btn" title="Parent directory" aria-label="Parent directory"><svg class="icon"><use href="#i-arrow-up"/></svg></button>
+                      <button id="fx-refresh-btn" type="button" class="icon-btn" title="Refresh directory" aria-label="Refresh directory"><svg class="icon"><use href="#i-refresh"/></svg></button>
                     </div>
                   </div>
                   <div class="file-xfer-card-body">
-                    <label class="sms-field">
-                      <span>Current Path</span>
-                      <input id="fx-current-path" class="compact-input" type="text" value="." placeholder="/home/user">
-                    </label>
+                    <div class="fx-browser-toolbar">
+                      <label class="sms-field">
+                        <span>Current Path</span>
+                        <input id="fx-current-path" class="compact-input" type="text" value="." placeholder="/home/user">
+                      </label>
+                      <label class="sms-field">
+                        <span>Filter</span>
+                        <input id="fx-filter" class="compact-input" type="search" placeholder="Filter by name">
+                      </label>
+                    </div>
+                    <div class="fx-tree-info" aria-live="polite">
+                      <span id="fx-tree-count"></span>
+                      <span id="fx-selection">No item selected.</span>
+                    </div>
                     <div id="fx-tree" class="fx-tree" aria-label="Remote file tree">
                       <div class="fx-tree-empty">Connect and refresh to browse remote files.</div>
                     </div>
-                  </div>
-                </div>
-
-                <!-- List -->
-                <div class="file-xfer-card">
-                  <div class="file-xfer-card-head">
-                    <span class="section-label">List Directory</span>
-                  </div>
-                  <div class="file-xfer-card-body">
-                    <label class="sms-field">
-                      <span>Remote Path</span>
-                      <input id="fx-list-path" class="compact-input" type="text" value="." placeholder=".">
-                    </label>
-                    <button id="fx-list-btn" class="action-btn action-primary">List</button>
-                    <pre id="fx-list-output" class="fx-output hidden"></pre>
+                    <p class="fx-hint">Press Enter to open a path. Double-click or press Enter to open folders or SFTP files; select files to download or delete.</p>
                   </div>
                 </div>
 
@@ -1077,12 +1108,14 @@
                       <span>Remote File Path</span>
                       <input id="fx-upload-remote" class="compact-input" type="text" placeholder="/remote/path/file.name">
                     </label>
-                    <button id="fx-upload-btn" class="action-btn action-primary">Upload</button>
-                    <div id="fx-upload-progress" class="fx-progress hidden" aria-label="Upload progress">
+                    <p class="fx-hint">Existing remote files may be replaced. An interrupted upload may leave a partial file.</p>
+                    <button id="fx-upload-btn" type="button" class="action-btn action-primary">Upload</button>
+                    <div id="fx-upload-progress" class="fx-progress hidden is-indeterminate" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100">
                       <div class="fx-progress-bar"></div>
-                      <span>Uploading...</span>
+                      <span>Starting upload…</span>
+                      <span class="fx-progress-target"></span>
                     </div>
-                    <pre id="fx-upload-output" class="fx-output hidden"></pre>
+                    <pre id="fx-upload-output" class="fx-output hidden" role="status" aria-live="polite"></pre>
                   </div>
                 </div>
 
@@ -1103,12 +1136,14 @@
                         <button id="fx-download-local-browse" class="icon-btn" type="button" title="Choose save location"><svg class="icon"><use href="#i-folder"/></svg></button>
                       </div>
                     </label>
-                    <button id="fx-download-btn" class="action-btn action-primary">Download</button>
-                    <div id="fx-download-progress" class="fx-progress hidden" aria-label="Download progress">
+                    <p class="fx-hint">Existing local files may be replaced. An interrupted download may leave a partial file.</p>
+                    <button id="fx-download-btn" type="button" class="action-btn action-primary">Download</button>
+                    <div id="fx-download-progress" class="fx-progress hidden is-indeterminate" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100">
                       <div class="fx-progress-bar"></div>
-                      <span>Downloading...</span>
+                      <span>Starting download…</span>
+                      <span class="fx-progress-target"></span>
                     </div>
-                    <pre id="fx-download-output" class="fx-output hidden"></pre>
+                    <pre id="fx-download-output" class="fx-output hidden" role="status" aria-live="polite"></pre>
                   </div>
                 </div>
 
@@ -1122,22 +1157,53 @@
                       <span>Remote File Path</span>
                       <input id="fx-delete-remote" class="compact-input" type="text" placeholder="/remote/path/file.name">
                     </label>
-                    <button id="fx-delete-btn" class="action-btn action-danger">Delete</button>
-                    <pre id="fx-delete-output" class="fx-output hidden"></pre>
+                    <p class="fx-hint">Deletion requires confirmation and cannot be undone.</p>
+                    <button id="fx-delete-btn" type="button" class="action-btn action-danger">Delete</button>
+                    <pre id="fx-delete-output" class="fx-output hidden" role="status" aria-live="polite"></pre>
                   </div>
                 </div>
+                <details class="file-xfer-card fx-list-card">
+                  <summary class="file-xfer-card-head">
+                    <span class="section-label">List Directory</span>
+                    <span class="fx-browser-caption">Text output</span>
+                  </summary>
+                  <div class="file-xfer-card-body">
+                    <label class="sms-field">
+                      <span>Remote Path</span>
+                      <input id="fx-list-path" class="compact-input" type="text" value="." placeholder=".">
+                    </label>
+                    <button id="fx-list-btn" type="button" class="action-btn action-primary">List</button>
+                    <pre id="fx-list-output" class="fx-output hidden" role="status" aria-live="polite"></pre>
+                  </div>
+                </details>
               </div>
             </div>
           </section>
 
           <section class="panel" data-panel="editor">
-            <div class="editor-stage">
+            <div id="editor-stage" class="editor-stage">
               <div class="editor-body">
                 <div id="editor-empty" class="editor-empty">
                   <div class="editor-empty-title">Remote Text Editor</div>
                   <div class="editor-empty-copy">Double-click a file in the Explorer tree to open it here. Save writes changes back to the server over SFTP.</div>
+                  <div class="editor-empty-copy">Or drop a local log here (.log, .txt, or a capture's raw.bin / lines.jsonl) to view and search it read-only.</div>
                 </div>
                 <textarea id="editor-textarea" class="editor-textarea hidden" spellcheck="false" aria-label="File editor" wrap="off"></textarea>
+                <div id="editor-log-viewer" class="editor-log-viewer hidden">
+                  <div class="editor-log-toolbar" role="search">
+                    <svg class="icon editor-log-search-icon" aria-hidden="true"><use href="#i-search"/></svg>
+                    <input id="editor-log-search" class="compact-input editor-log-search" type="text" placeholder="Search log" spellcheck="false" aria-label="Search log">
+                    <label class="editor-log-case" title="Match case"><input id="editor-log-case" type="checkbox">Aa</label>
+                    <span id="editor-log-count" class="editor-log-count" role="status"></span>
+                    <button id="editor-log-prev" class="icon-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match"><svg class="icon"><use href="#i-chevron-up"/></svg></button>
+                    <button id="editor-log-next" class="icon-btn" type="button" title="Next match (Enter)" aria-label="Next match"><svg class="icon"><use href="#i-chevron-down"/></svg></button>
+                    <input id="editor-log-goto" class="compact-input editor-log-goto" type="text" inputmode="numeric" placeholder="Go to line" spellcheck="false" aria-label="Go to line">
+                  </div>
+                  <div id="editor-log-scroll" class="editor-log-scroll" tabindex="0" aria-label="Log content">
+                    <div id="editor-log-spacer" class="editor-log-spacer"></div>
+                    <div id="editor-log-rows" class="editor-log-rows" data-i18n-skip></div>
+                  </div>
+                </div>
               </div>
             </div>
           </section>
@@ -1159,6 +1225,7 @@
                     <button id="usb-tree-view-topology" type="button" class="usb-view-btn" data-usb-view="topology" title="Raw bus topology: controllers, hubs, ports, interfaces">拓扑</button>
                   </div>
                   <input id="usb-tree-filter" class="compact-input usb-filter" type="text" placeholder="Filter: name, tty, VID:PID…" aria-label="Filter USB devices">
+                  <button id="usb-tree-empty-ports" type="button" class="icon-btn has-label" aria-pressed="false" title="Show or hide hub ports with nothing plugged in"><svg class="icon"><use href="#i-usb-port"/></svg>空端口</button>
                   <button id="usb-tree-expand" class="icon-btn has-label" title="Expand all branches">Expand</button>
                   <button id="usb-tree-collapse" class="icon-btn has-label" title="Collapse to host controllers">Collapse</button>
                   <button id="usb-tree-copy" class="icon-btn" title="Copy the tree as indented text"><svg class="icon"><use href="#i-copy"/></svg></button>
@@ -1170,6 +1237,10 @@
                    not supply raw descriptors. Empty and hidden otherwise: the
                    degradation is stated, never implied. -->
               <div id="usb-tree-note" class="usb-note hidden"></div>
+
+              <!-- What each icon colour means, limited to the kinds actually on
+                   the bus so the strip stays one line. -->
+              <div id="usb-tree-legend" class="usb-legend hidden" aria-label="Icon legend"></div>
 
               <div class="usb-split">
                 <div id="usb-tree-list" class="usb-list" role="tree" aria-label="USB device tree"></div>
@@ -2178,6 +2249,14 @@
             <pre id="ns-rdp-command-text" class="ns-rdp-cmd"></pre>
           </div>
         </div><!-- /ns-rdp-fields -->
+
+        <!-- Optional display name; stored per target, shared with Recent -->
+        <div id="ns-name-row" class="ns-config-row ns-name-row">
+          <div class="ns-field ns-name-field">
+            <span class="ns-field-label">Session Name</span>
+            <input id="ns-session-name" class="compact-input" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="Optional, e.g. Board A debug port">
+          </div>
+        </div>
 
         <div class="ns-footer">
           <button id="ns-refresh" class="toolbar-btn"><svg class="icon"><use href="#i-refresh"/></svg>Refresh</button>

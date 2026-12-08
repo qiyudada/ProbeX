@@ -79,6 +79,318 @@ async fn health_and_auth_gate() {
 }
 
 #[tokio::test]
+async fn ftp_transfer_stream_reports_progress_and_terminal_result() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut send = |text: &str| writer.write_all(format!("{text}\r\n").as_bytes()).unwrap();
+        send("220 ready");
+        let mut data_listener = None;
+        let mut uploaded = Vec::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            let command = line.trim_end().to_string();
+            line.clear();
+            match command.split_whitespace().next().unwrap_or("") {
+                "USER" => send("331 password required"),
+                "PASS" => send("230 logged in"),
+                "TYPE" => send("200 type set"),
+                "PASV" => {
+                    let data = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let port = data.local_addr().unwrap().port();
+                    send(&format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{})",
+                        port >> 8,
+                        port & 0xff
+                    ));
+                    data_listener = Some(data);
+                }
+                "STOR" => {
+                    send("150 send data");
+                    data_listener
+                        .take()
+                        .unwrap()
+                        .accept()
+                        .unwrap()
+                        .0
+                        .read_to_end(&mut uploaded)
+                        .unwrap();
+                    send("226 stored");
+                }
+                "QUIT" => {
+                    send("221 bye");
+                    break;
+                }
+                other => panic!("unexpected FTP command: {other}"),
+            }
+        }
+        uploaded
+    });
+
+    let h = harness();
+    let local = h._dir.path().join("upload.bin");
+    let content = vec![7u8; 70_000];
+    std::fs::write(&local, &content).unwrap();
+    let (status, _, text) = call(
+        &h,
+        "POST",
+        "/api/ftp/upload-stream",
+        Some(TOKEN),
+        Some(json!({
+            "host": "127.0.0.1", "port": port, "username": "user",
+            "password": "pw", "localPath": local, "remotePath": "upload.bin"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let progress = text
+        .split("\n\n")
+        .filter_map(|block| block.strip_prefix("event: progress\ndata: "))
+        .map(|data| serde_json::from_str::<Value>(data).unwrap())
+        .last()
+        .expect("transfer must report byte progress");
+    assert_eq!(progress["bytesDone"], content.len());
+    assert_eq!(progress["bytesTotal"], content.len());
+    assert_eq!(progress["current"], "upload.bin");
+    assert!(text.contains("event: done\n"), "{text}");
+    assert!(!text.contains("event: error\n"), "{text}");
+    assert_eq!(server.join().unwrap(), content);
+}
+
+#[tokio::test]
+async fn ftp_download_stream_reports_progress_and_writes_the_received_bytes() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let content = vec![42u8; 70_000];
+    let served = content.clone();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut send = |text: &str| writer.write_all(format!("{text}\r\n").as_bytes()).unwrap();
+        send("220 ready");
+        let mut data_listener = None;
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            let command = line.trim_end().to_string();
+            line.clear();
+            match command.split_whitespace().next().unwrap_or("") {
+                "USER" => send("331 password required"),
+                "PASS" => send("230 logged in"),
+                "TYPE" => send("200 type set"),
+                "SIZE" => send(&format!("213 {}", served.len())),
+                "PASV" => {
+                    let data = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let port = data.local_addr().unwrap().port();
+                    send(&format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{})",
+                        port >> 8,
+                        port & 0xff
+                    ));
+                    data_listener = Some(data);
+                }
+                "RETR" => {
+                    send("150 opening data connection");
+                    data_listener
+                        .take()
+                        .unwrap()
+                        .accept()
+                        .unwrap()
+                        .0
+                        .write_all(&served)
+                        .unwrap();
+                    send("226 transfer complete");
+                }
+                "QUIT" => {
+                    send("221 bye");
+                    break;
+                }
+                other => panic!("unexpected FTP command: {other}"),
+            }
+        }
+    });
+
+    let h = harness();
+    let local = h._dir.path().join("download.bin");
+    let (status, _, text) = call(
+        &h,
+        "POST",
+        "/api/ftp/download-stream",
+        Some(TOKEN),
+        Some(json!({
+            "host": "127.0.0.1", "port": port, "username": "user",
+            "password": "pw", "remotePath": "download.bin", "localPath": local
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let progress = text
+        .split("\n\n")
+        .filter_map(|block| block.strip_prefix("event: progress\ndata: "))
+        .map(|data| serde_json::from_str::<Value>(data).unwrap())
+        .last()
+        .expect("transfer must report byte progress");
+    assert_eq!(progress["bytesDone"], content.len());
+    assert_eq!(progress["bytesTotal"], content.len());
+    assert_eq!(progress["current"], "download.bin");
+    assert!(text.contains("event: done\n"), "{text}");
+    assert!(!text.contains("event: error\n"), "{text}");
+    assert_eq!(std::fs::read(local).unwrap(), content);
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn ftp_transfer_stream_cancels_when_the_response_is_dropped() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut send = |text: &str| writer.write_all(format!("{text}\r\n").as_bytes()).unwrap();
+        send("220 ready");
+        let mut data_listener = None;
+        let mut received = 0u64;
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            let command = line.trim_end().to_string();
+            line.clear();
+            match command.split_whitespace().next().unwrap_or("") {
+                "USER" => send("331 password required"),
+                "PASS" => send("230 logged in"),
+                "TYPE" => send("200 type set"),
+                "PASV" => {
+                    let data = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let port = data.local_addr().unwrap().port();
+                    send(&format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{})",
+                        port >> 8,
+                        port & 0xff
+                    ));
+                    data_listener = Some(data);
+                }
+                "STOR" => {
+                    send("150 send data");
+                    let mut data = data_listener.take().unwrap().accept().unwrap().0;
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        let count = match data.read(&mut buf) {
+                            Ok(count) => count,
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::ConnectionAborted
+                                ) =>
+                            {
+                                break;
+                            }
+                            Err(error) => panic!("FTP data read failed: {error}"),
+                        };
+                        if count == 0 {
+                            break;
+                        }
+                        received += count as u64;
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    send("226 data connection closed");
+                }
+                "ABOR" => {
+                    let _ = result_tx.send((received, true));
+                    return;
+                }
+                "QUIT" => {
+                    send("221 bye");
+                    let _ = result_tx.send((received, false));
+                    return;
+                }
+                other => panic!("unexpected FTP command: {other}"),
+            }
+        }
+    });
+
+    let h = harness();
+    let local = h._dir.path().join("slow-upload.bin");
+    let total = 32 * 1024 * 1024;
+    std::fs::File::create(&local)
+        .unwrap()
+        .set_len(total)
+        .unwrap();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/ftp/upload-stream")
+        .header("x-probex-token", TOKEN)
+        .body(Body::from(
+            json!({
+                "host": "127.0.0.1", "port": port, "username": "user",
+                "password": "pw", "localPath": local, "remotePath": "slow-upload.bin"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = h.router.clone().oneshot(request).await.unwrap();
+    let mut body = response.into_body();
+    let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&frame).contains("event: progress"));
+    drop(body);
+
+    let (received, aborted) = tokio::time::timeout(Duration::from_secs(10), result_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(aborted, "FTP server did not receive an abort");
+    assert!(received < total, "the transfer continued to completion");
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn transfer_stream_reports_validation_failures_as_errors() {
+    let h = harness();
+    for protocol in ["ftp", "sftp"] {
+        let (status, _, text) = call(
+            &h,
+            "POST",
+            &format!("/api/{protocol}/download-stream"),
+            Some(TOKEN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("event: error\n"), "{text}");
+        assert!(text.contains("\"code\":\"BAD_REQUEST\""), "{text}");
+        assert!(!text.contains("event: done\n"), "{text}");
+    }
+}
+
+#[tokio::test]
 async fn profile_round_trip_and_config_bundle() {
     let h = harness();
     let (_, profile, _) = call(&h, "GET", "/api/profile", Some(TOKEN), None).await;

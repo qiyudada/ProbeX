@@ -140,3 +140,27 @@ test('event socket delivers JSON events and serial frames with gap detection', a
   assert.equal(messages[1].gap, 0);
   assert.equal(messages[2].gap, 2, 'two dropped chunks must be reported');
 });
+
+test('a dropped folder is rebuilt in one staging root, entry by entry', async () => {
+  const { window, calls } = loadBridge((cmd, args) => (cmd === 'desktop_stage_file' ? `/stage/${calls.length}` : null));
+  const file = (name, text) => ({
+    isDirectory: false, name, file: (resolve) => resolve({ arrayBuffer: async () => new TextEncoder().encode(text).buffer }),
+  });
+  const dir = (name, children) => ({
+    isDirectory: true, name,
+    createReader() {
+      let served = false;
+      return { readEntries(resolve) { const batch = served ? [] : children; served = true; resolve(batch); } };
+    },
+  });
+  const staged = await window.probexDesktop.stageDroppedEntries([
+    dir('logs', [file('a.txt', 'A'), dir('empty', [])]),
+  ]);
+  const stageCalls = calls.filter((call) => call.cmd === 'desktop_stage_file');
+  const headers = stageCalls.map((call) => call.options.headers);
+  assert.deepEqual(headers.map((h) => [decodeURIComponent(h['x-probex-relative-path']), h['x-probex-stage-kind']]), [
+    ['logs', 'dir'], ['logs/a.txt', 'file'], ['logs/empty', 'dir'],
+  ]);
+  assert.equal(new Set(headers.map((h) => h['x-probex-stage-root'])).size, 1, 'one root per drop');
+  assert.deepEqual([...staged], ['/stage/1'], 'only the top-level folder is returned for upload');
+});

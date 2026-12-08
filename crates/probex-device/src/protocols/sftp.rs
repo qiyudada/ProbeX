@@ -136,6 +136,28 @@ pub fn sftp_connect_options(
 
 async fn lease(body: &Value, ctx: &SftpContext) -> Result<Lease> {
     let named = ctx.named_session(body);
+    if body_truthy(body, "requireSshSession") {
+        let session = named.filter(|s| s.is_connected()).ok_or_else(|| {
+            ProbeXError::new(
+                ErrorCode::SessionNotConnected,
+                "The selected SSH session is not available for file transfer.",
+            )
+        })?;
+        let host_matches = optional_string(body, "host").is_none_or(|host| host == session.host());
+        let port_matches =
+            body_number(body, "port").is_none_or(|port| port == f64::from(session.port()));
+        let user_matches =
+            optional_string(body, "username").is_none_or(|user| user == session.username());
+        if !host_matches || !port_matches || !user_matches {
+            return Err(ProbeXError::bad_request(
+                "The selected SSH session does not match the requested target.",
+            ));
+        }
+        return Ok(Lease {
+            session,
+            owned: false,
+        });
+    }
     if let Some(session) = named.as_ref().filter(|s| s.is_connected()) {
         return Ok(Lease {
             session: session.clone(),

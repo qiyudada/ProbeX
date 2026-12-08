@@ -251,6 +251,10 @@ function runAppShortcut(id) {
         els.analysisConsole?.focus();
         return true;
       }
+      if (editorLogViewerActive()) {
+        focusEditorLogInput(els.editorLogSearch);
+        return true;
+      }
       openFindBar();
       return true;
     case 'palette':
@@ -272,10 +276,14 @@ function runAppShortcut(id) {
       els.terminalInput?.select();
       return true;
     case 'go-to-line':
+      if (editorLogViewerActive()) {
+        focusEditorLogInput(els.editorLogGoto);
+        return true;
+      }
       openLineJumpBar(0);
       return true;
     case 'save':
-      if (!state.editor.open) { return false; }
+      if (!state.editor.open || state.editor.local) { return false; }
       void saveEditorFile();
       return true;
     case 'send-command':
@@ -892,7 +900,22 @@ const state = {
   sessionsCache: [],
   recentSessions: [],
   fileTransferSshSessionId: '',
+  fileTransfer: {
+    mode: 'auto',
+    revision: 0,
+    browseId: 0,
+    entries: [],
+    listedPath: '',
+    message: '',
+    selectedPath: '',
+    suggestedUploadRemote: '',
+    busy: '',
+  },
   explorer: {
+    boundSessionId: '',
+    sessionGeneration: 0,
+    operationSessionId: '',
+    operationGeneration: 0,
     roots: [],
     children: new Map(),
     expanded: new Set(),
@@ -924,6 +947,13 @@ const state = {
     // Set while an internal drag is in flight so a dragover of our own rows
     // isn't mistaken for an OS drop.
     dragging: null,
+    // Folder the pointer would drop into (VS Code-style region highlight),
+    // or null while nothing droppable is over the tree.
+    dropTarget: null,
+    // Typed-prefix navigation, as in VS Code's tree: { text, at }.
+    typeAhead: { text: '', at: 0 },
+    // Status line text shown while a drag hovers the tree ('' otherwise).
+    dragHint: '',
   },
   sidebarCollapsed: false,
   activeTerminalKey: '',
@@ -934,6 +964,9 @@ const state = {
   // ("live:serial:/dev/ttyUSB0", "recent:<dedup key>"). Rows not listed keep
   // their natural order after the listed ones.
   sessionOrder: [],
+  // User-given names for session targets, keyed by sessionAliasKey(): one name
+  // covers the live session and its Recent entry ("serial:/dev/ttyUSB0").
+  sessionAliases: {},
   highlightCarryLength: 128,
   // Decode popup
   decodeEnabled: false,
@@ -995,10 +1028,18 @@ const state = {
   editor: {
     open: false,
     path: '',
+    target: null,
+    requestId: 0,
     content: '',
     savedContent: '',
     dirty: false,
     loading: false,
+    // A dropped local file: read-only, never saved or reloaded over SFTP.
+    local: false,
+    localNote: '',
+    localTitle: '',
+    // Lines and search state of the local log viewer.
+    log: null,
   },
   // External editor preferences
   editorPrefs: {
@@ -1193,6 +1234,9 @@ const els = {
   explorerTree: document.getElementById('explorer-tree'),
   explorerRefresh: document.getElementById('explorer-refresh'),
   explorerUp: document.getElementById('explorer-up'),
+  explorerNewFile: document.getElementById('explorer-new-file'),
+  explorerNewFolder: document.getElementById('explorer-new-folder'),
+  explorerCollapseAll: document.getElementById('explorer-collapse-all'),
   explorerUseActiveSsh: document.getElementById('explorer-use-active-ssh'),
   explorerCloseSession: document.getElementById('explorer-close-session'),
   explorerFollowTerminal: document.getElementById('explorer-follow-terminal'),
@@ -1275,6 +1319,7 @@ const els = {
   fxPort: document.getElementById('fx-port'),
   fxUser: document.getElementById('fx-user'),
   fxPassword: document.getElementById('fx-password'),
+  fxConnectionMode: document.getElementById('fx-connection-mode'),
   fxConnectionLabel: document.getElementById('fx-connection-label'),
   fxUseActiveSsh: document.getElementById('fx-use-active-ssh'),
   fxKeyFile: document.getElementById('fx-key-file'),
@@ -1283,6 +1328,9 @@ const els = {
   fxSftpExtra: document.getElementById('fx-sftp-extra'),
   fxFtpExtra: document.getElementById('fx-ftp-extra'),
   fxCurrentPath: document.getElementById('fx-current-path'),
+  fxFilter: document.getElementById('fx-filter'),
+  fxTreeCount: document.getElementById('fx-tree-count'),
+  fxSelection: document.getElementById('fx-selection'),
   fxTree: document.getElementById('fx-tree'),
   fxRefreshBtn: document.getElementById('fx-refresh-btn'),
   fxUpBtn: document.getElementById('fx-up-btn'),
@@ -1370,6 +1418,17 @@ const els = {
   editorSaveBtn: document.getElementById('editor-save-btn'),
   editorReloadBtn: document.getElementById('editor-reload-btn'),
   editorCloseBtn: document.getElementById('editor-close-btn'),
+  editorStage: document.getElementById('editor-stage'),
+  editorLogViewer: document.getElementById('editor-log-viewer'),
+  editorLogScroll: document.getElementById('editor-log-scroll'),
+  editorLogSpacer: document.getElementById('editor-log-spacer'),
+  editorLogRows: document.getElementById('editor-log-rows'),
+  editorLogSearch: document.getElementById('editor-log-search'),
+  editorLogCase: document.getElementById('editor-log-case'),
+  editorLogPrev: document.getElementById('editor-log-prev'),
+  editorLogNext: document.getElementById('editor-log-next'),
+  editorLogCount: document.getElementById('editor-log-count'),
+  editorLogGoto: document.getElementById('editor-log-goto'),
   editorEmpty: document.getElementById('editor-empty'),
   editorTextarea: document.getElementById('editor-textarea'),
   // External editor preferences
@@ -1396,6 +1455,8 @@ const els = {
   usbTreeRefresh: document.getElementById('usb-tree-refresh'),
   usbTreeViewDevices: document.getElementById('usb-tree-view-devices'),
   usbTreeViewTopology: document.getElementById('usb-tree-view-topology'),
+  usbTreeEmptyPorts: document.getElementById('usb-tree-empty-ports'),
+  usbTreeLegend: document.getElementById('usb-tree-legend'),
   // Open-session tabs in the terminal head
   terminalSessionTabs: document.getElementById('terminal-session-tabs'),
   // Decode popup
@@ -1489,6 +1550,9 @@ const nsModal = {
   portSignature: '',
   sessionType: 'serial',
   editingRecentKey: '',
+  sessionName: null,
+  // The user typed into the name field, so picking a target must not refill it.
+  nameTouched: false,
   // SSH fields
   sshHost: null,
   sshPort: null,
@@ -1790,7 +1854,7 @@ function appMenuEditTarget() {
 }
 
 function appMenuEditorOpen() {
-  return Boolean(state.editor.open && !state.editor.loading);
+  return Boolean(state.editor.open && !state.editor.loading && !state.editor.local);
 }
 
 // Clipboard text for Edit → Paste inside a field. The preload bridge is tried
@@ -2802,29 +2866,32 @@ function bindUi() {
   // File Transfer
   document.querySelectorAll('[data-xfer-proto]').forEach((tab) => {
     tab.addEventListener('click', () => {
-      setFxProto(tab.dataset.xferProto || 'ftp');
+      const proto = tab.dataset.xferProto || 'ftp';
+      if (proto !== fxProto()) {
+        setFxProto(proto);
+        onFxTargetEdited();
+      }
     });
   });
   [els.fxHost, els.fxPort, els.fxUser, els.fxPassword, els.fxKeyFile].forEach((input) => {
-    input?.addEventListener('input', () => updateFxConnectionStatus());
+    input?.addEventListener('input', onFxTargetEdited);
   });
+  [els.fxStrictCheck, els.fxPassive].forEach((input) => input?.addEventListener('change', onFxTargetEdited));
   els.fxListBtn?.addEventListener('click', () => void fxList());
   els.fxRefreshBtn?.addEventListener('click', () => void fxBrowse());
   els.fxUpBtn?.addEventListener('click', () => void fxBrowseParent());
+  els.fxFilter?.addEventListener('input', renderFxTreeRows);
   els.fxUseActiveSsh?.addEventListener('click', () => {
     const ok = hydrateFileTransferFromActiveSsh();
     if (ok) void fxBrowse();
   });
+  els.fxCurrentPath?.addEventListener('input', () => invalidateFxPath('Press Enter to open this path.'));
+  els.fxListPath?.addEventListener('input', () => invalidateFxPath('Press List to open this path.'));
   els.fxCurrentPath?.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') void fxBrowse();
   });
-  els.fxUploadLocal?.addEventListener('input', () => {
-    const filename = baseLocalName(els.fxUploadLocal?.value || '');
-    const currentPath = (els.fxCurrentPath?.value || els.fxListPath?.value || '.').trim() || '.';
-    if (filename && els.fxUploadRemote && !els.fxUploadRemote.value.trim()) {
-      els.fxUploadRemote.value = joinRemotePath(currentPath, filename);
-    }
-  });
+  els.fxUploadLocal?.addEventListener('input', suggestFxUploadPath);
+  els.fxUploadRemote?.addEventListener('input', () => { state.fileTransfer.suggestedUploadRemote = ''; });
   els.fxUploadLocalBrowse?.addEventListener('click', () => void chooseUploadLocalFile());
   els.fxDownloadLocalBrowse?.addEventListener('click', () => void chooseDownloadLocalFile());
   els.fxUploadBtn?.addEventListener('click', () => void fxUpload());
@@ -2833,11 +2900,14 @@ function bindUi() {
   bindIperfUi();
   els.explorerRefresh?.addEventListener('click', () => void explorerBrowse());
   els.explorerUp?.addEventListener('click', () => void explorerBrowseParent());
+  els.explorerNewFile?.addEventListener('click', () => void explorerCreateEntry(explorerFocusDir(), 'file'));
+  els.explorerNewFolder?.addEventListener('click', () => void explorerCreateEntry(explorerFocusDir(), 'dir'));
+  els.explorerCollapseAll?.addEventListener('click', () => explorerCollapseAll());
   els.explorerUseActiveSsh?.addEventListener('click', () => {
     if (hydrateExplorerFromActiveSsh()) void explorerBrowse();
   });
   els.explorerCloseSession?.addEventListener('click', () => {
-    if (state.fileTransferSshSessionId) void closeSession(state.fileTransferSshSessionId);
+    if (state.explorer.boundSessionId) void closeSession(state.explorer.boundSessionId);
   });
   els.explorerFollowTerminal?.addEventListener('click', () => void followTerminalFolder());
   els.explorerPath?.addEventListener('keydown', (event) => {
@@ -2850,6 +2920,8 @@ function bindUi() {
   els.editorSaveBtn?.addEventListener('click', () => void saveEditorFile());
   els.editorReloadBtn?.addEventListener('click', () => void reloadEditorFile());
   els.editorCloseBtn?.addEventListener('click', closeEditor);
+  bindEditorDropZone();
+  bindEditorLogViewer();
   els.editorTextarea?.addEventListener('input', markEditorDirty);
 
   document.addEventListener('keydown', (event) => {
@@ -2874,7 +2946,7 @@ function bindUi() {
       event.preventDefault();
       return;
     }
-    const clipboardAction = resolveTerminalClipboardAction(event, {
+    const clipboardAction = !editableElementFrom(event.target) && resolveTerminalClipboardAction(event, {
       hasSelection: activeTerminalHasSelection(),
     });
     if (clipboardAction && runTerminalClipboardAction(clipboardAction.id)) {
@@ -6083,8 +6155,9 @@ async function startSendFile() {
 // Consume an SSE endpoint with fetch + ReadableStream so the stream can be
 // aborted (EventSource cannot POST). Resolves once the server ends the stream.
 async function streamSse(pathname, body, options = {}) {
-  const controller = new AbortController();
-  sendFile.source = controller;
+  const controller = options.controller || new AbortController();
+  const serialStream = !options.controller;
+  if (serialStream) sendFile.source = controller;
   const onEvent = typeof options.onEvent === 'function' ? options.onEvent : function () {};
   const events = [];
   try {
@@ -6135,7 +6208,7 @@ async function streamSse(pathname, body, options = {}) {
     }
     throw error;
   } finally {
-    if (sendFile.source === controller) {
+    if (serialStream && sendFile.source === controller) {
       sendFile.source = null;
     }
   }
@@ -8206,6 +8279,7 @@ function applyAppSettings(settingsProfile) {
   setHighlightCardCollapsed(settingsProfile?.highlightRulesCollapsed !== false);
   state.sessionOrder = Array.isArray(settingsProfile?.sessionOrder)
     ? settingsProfile.sessionOrder.map(String).filter(Boolean) : [];
+  state.sessionAliases = sanitizeSessionAliases(settingsProfile?.sessionAliases);
   // Missing rules use defaults; an explicit empty list disables custom highlights.
   state.rawHighlightRules = (Array.isArray(settingsProfile?.highlightRules)
     ? settingsProfile.highlightRules : DEFAULT_HIGHLIGHT_RULES).map(rule => ({ ...rule }));
@@ -8288,6 +8362,7 @@ function readAppSettings() {
     // this object, so a key missing here is erased from the profile on save.
     highlightRulesCollapsed: Boolean(state.highlightRulesCollapsed),
     sessionOrder: Array.isArray(state.sessionOrder) ? state.sessionOrder.slice() : [],
+    sessionAliases: sanitizeSessionAliases(state.sessionAliases),
     // The editor is rendered lazily and can be empty or stale after an import.
     highlightRules: state.rawHighlightRules.filter(rule => rule.text.trim()).map(rule => ({ ...rule })),
     logMonitorKeywords: state.logMonitor.keywords.map(kw => ({
@@ -8436,13 +8511,15 @@ function setEditorTestStatus(text, ok) {
 
 async function openRemoteFileInExternalEditor(remotePath, editorName) {
   if (!remotePath) return;
-  const body = editorBuildBody();
-  if (body.proto !== 'sftp' || !body.body.host) {
-    showEditorToast('No SSH/SFTP target configured to read this file.', 'error');
+  let target;
+  try {
+    target = explorerBuildBody();
+  } catch (error) {
+    showEditorToast(String(error?.message || error), 'error');
     return;
   }
-  body.body.remotePath = remotePath;
-  await openFileInExternalEditor({ remoteBody: body.body, remotePath }, editorName);
+  target.body.remotePath = remotePath;
+  await openFileInExternalEditor({ remoteBody: target.body, remotePath }, editorName);
 }
 
 async function openFileInExternalEditor(options, editorName) {
@@ -8733,6 +8810,8 @@ function initNewSessionModal() {
   nsModal.lineSelect = document.getElementById('ns-line-ending');
   nsModal.rtsctsToggle = document.getElementById('ns-rtscts');
   nsModal.xonxoffToggle = document.getElementById('ns-xonxoff');
+  nsModal.sessionName = document.getElementById('ns-session-name');
+  nsModal.sessionName?.addEventListener('input', () => { nsModal.nameTouched = true; });
 
   // SSH fields
   nsModal.sshHost = document.getElementById('ns-ssh-host');
@@ -8834,6 +8913,8 @@ function switchNsSessionType(type) {
   document.getElementById('ns-ssh-fields')?.classList.toggle('hidden', type !== 'ssh');
   document.getElementById('ns-telnet-fields')?.classList.toggle('hidden', type !== 'telnet');
   document.getElementById('ns-rdp-fields')?.classList.toggle('hidden', type !== 'rdp');
+  // RDP hands off to an external client, so there is no session to name.
+  document.getElementById('ns-name-row')?.classList.toggle('hidden', type === 'rdp');
 
   // Show/hide refresh button (only serial has ports to refresh)
   const refreshBtn = document.getElementById('ns-refresh');
@@ -8897,6 +8978,8 @@ async function openNewSessionModal(initialType = 'serial', options = {}) {
   if (!nsModal.el) return;
   nsModal.editingRecentKey = String(options.editKey || '');
   nsModal.selectedPort = '';
+  nsModal.nameTouched = false;
+  if (nsModal.sessionName) nsModal.sessionName.value = '';
   nsModal.el.classList.remove('hidden');
   updateNewSessionMode();
 
@@ -9131,7 +9214,10 @@ function renderModalRecents() {
     } else {
       label = escapeHtml(entry.port || entry.host || '');
     }
-    return '<button class="ns-recent-chip' + (isSelected ? ' is-selected' : '') + '" data-recent-key="' + escapeHtml(dedupKey) + '">' + label + '</button>';
+    var alias = sessionAliasFor(entry);
+    var title = alias ? ' title="' + label + '"' : '';
+    if (alias) label = escapeHtml(alias);
+    return '<button class="ns-recent-chip' + (isSelected ? ' is-selected' : '') + '" data-recent-key="' + escapeHtml(dedupKey) + '"' + title + '>' + label + '</button>';
   }).join('');
   nsModal.recentList.querySelectorAll('[data-recent-key]').forEach(function (btn) {
     btn.addEventListener('click', function () {
@@ -9207,8 +9293,48 @@ function selectModalRecent(dedupKey) {
     if (nsModal.rdpUser) nsModal.rdpUser.value = entry.username || '';
   }
 
+  fillModalSessionName(entry);
   renderModalRecents();
   updateModalConnect();
+}
+
+/** Shows the saved name of the target just picked, unless the user has
+    already typed a name of their own into the field. */
+function fillModalSessionName(item) {
+  if (!nsModal.sessionName || nsModal.nameTouched) return;
+  nsModal.sessionName.value = sessionAliasFor(item);
+}
+
+/** The alias-key shaped target the modal's fields currently describe. */
+function modalSessionTarget() {
+  const type = String(nsModal.sessionType || '').toLowerCase();
+  if (type === 'serial') {
+    return nsModal.selectedPort ? { type, port: nsModal.selectedPort } : null;
+  }
+  if (type === 'ssh') {
+    const host = (nsModal.sshHost?.value || '').trim();
+    // Prompt-in-terminal logins connect without a username, so the session
+    // and its Recent entry are keyed without one too.
+    const username = (nsModal.sshAuthMethod?.value || 'password') === 'prompt'
+      ? '' : (nsModal.sshUser?.value || '').trim();
+    return host ? { type, host, sshPort: Number(nsModal.sshPort?.value || 22), username } : null;
+  }
+  if (type === 'telnet') {
+    const host = (nsModal.telnetHost?.value || '').trim();
+    return host ? { type, host, telnetPort: Number(nsModal.telnetPort?.value || 23) } : null;
+  }
+  return null;
+}
+
+/** Saves the modal's name field for its target. An empty field clears a name
+    only when the user emptied it (or is editing that entry); otherwise a quick
+    reconnect without retyping keeps the name the target already had. */
+function applyModalSessionName() {
+  const target = modalSessionTarget();
+  const key = sessionAliasKey(target);
+  if (!key || !nsModal.sessionName) return;
+  const name = nsModal.sessionName.value.trim();
+  if (name || nsModal.nameTouched || nsModal.editingRecentKey) setSessionAlias(key, name);
 }
 
 function editedRecentSessionPayload() {
@@ -9284,6 +9410,7 @@ async function saveEditedRecentSession(options = {}) {
       }),
     ];
     nsModal.editingRecentKey = savedKey;
+    applyModalSessionName();
     renderRecentDrawerSessions();
     renderHomeViewIfActive();
     if (options.close !== false) closeNewSessionModal();
@@ -9301,6 +9428,7 @@ async function saveEditedRecentSession(options = {}) {
 function selectModalPort(port) {
   nsModal.selectedPort = port;
   if (nsModal.sessionType !== 'serial') switchNsSessionType('serial');
+  fillModalSessionName({ type: 'serial', port });
   renderModalPorts();
   renderModalRecents();
   updateModalConnect();
@@ -9391,6 +9519,8 @@ async function connectFromModal() {
     const saved = await saveEditedRecentSession({ close: false, report: false });
     if (!saved) return;
   }
+  // Named before connecting, so the new session shows its name from the start.
+  applyModalSessionName();
   if (nsModal.sessionType === 'ssh') { await connectSshFromModal(); return; }
   if (nsModal.sessionType === 'telnet') { await connectTelnetFromModal(); return; }
   if (nsModal.sessionType === 'rdp') { await launchRdpFromModal(); return; }
@@ -10911,13 +11041,13 @@ function renderSessions(sessions) {
     const isConnected = stateLabel === 'connected';
     const isFailed = stateLabel === 'failed' || stateLabel === 'closed';
     const isRemote = session.type === 'ssh' || session.type === 'telnet';
-    const displayName = isRemote
-      ? `${escapeHtml(session.type || '')}://${escapeHtml(session.host || session.port || session.sessionId)}`
-      : escapeHtml(session.port || session.sessionId);
+    const alias = sessionAliasFor(session);
+    const targetName = escapeHtml(liveSessionTargetName(session));
+    const displayName = alias ? escapeHtml(alias) : targetName;
     const startupCommand = isRemote ? visibleStartupCommand(session.command) : '';
-    const displayMeta = startupCommand
+    const displayMeta = (alias ? targetName + ' · ' : '') + (startupCommand
       ? `${escapeHtml(session.state || '')} · ${escapeHtml(startupCommand)}`
-      : escapeHtml(session.state || '');
+      : escapeHtml(session.state || ''));
     return `
     <div class="session-item ${session.sessionId === state.sessionId ? 'is-active' : ''}" data-session-id="${escapeHtml(session.sessionId)}" role="button" tabindex="0">
       <span class="session-status-dot ${isConnected ? 'on' : isFailed ? 'off' : 'mid'}"></span>
@@ -11130,19 +11260,20 @@ function renderDrawerSessions(sessions) {
     const isConnected = stateLabel === 'connected';
     const isFailed = stateLabel === 'failed' || stateLabel === 'closed';
     const isRemote = session.type === 'ssh' || session.type === 'telnet';
-    const displayName = isRemote
-      ? `${escapeHtml(session.type)}://${escapeHtml(session.host || session.port || session.sessionId)}`
-      : escapeHtml(session.port || session.sessionId);
+    const alias = sessionAliasFor(session);
+    const targetName = escapeHtml(liveSessionTargetName(session));
+    const displayName = alias ? escapeHtml(alias) : targetName;
     // Duplicates share a name, so the meta line carries the session id tail.
     const idTag = escapeHtml(sessionInstanceTag(session, deduped));
     // The meta line names the transport state, not the startup command: every
     // SSH session launched without one carries the login-shell sentinel, which
     // says nothing about *this* session and crowded out the state. A command the
     // user actually typed still shows, since that is what distinguishes it.
+    // A renamed session leads its meta with the target it replaced.
     const startupCommand = isRemote ? visibleStartupCommand(session.command) : '';
-    const displayMeta = isRemote
+    const displayMeta = (alias ? targetName + ' · ' : '') + (isRemote
       ? `${escapeHtml(session.state || '')}${idTag}${startupCommand ? ' · ' + escapeHtml(startupCommand) : ''}`
-      : `${escapeHtml(session.state || '')}${idTag} · ${session.baudrate || ''} baud`;
+      : `${escapeHtml(session.state || '')}${idTag} · ${session.baudrate || ''} baud`);
     return `
     <div class="session-item ${session.sessionId === state.sessionId ? 'is-active' : ''}" data-session-id="${escapeHtml(session.sessionId)}" data-order-key="${escapeHtml(liveSessionOrderKey(session))}" role="button" tabindex="0" title="Double-click to open · right-click for actions">
       ${sessionDragHandleMarkup(isConnected ? 'on' : isFailed ? 'off' : 'mid')}
@@ -11303,6 +11434,7 @@ function liveSessionMenuSpecs(sessionId) {
     run: () => void duplicateSession(sessionId),
   });
   specs.push({ sep: true });
+  specs.push({ label: 'Rename…', hint: 'F2', run: () => void renameLiveSession(sessionId) });
   specs.push({ label: 'Copy Name', run: () => void navigator.clipboard?.writeText(name).catch(() => {}) });
   specs.push({ sep: true });
   specs.push({
@@ -11357,6 +11489,7 @@ function recentSessionMenuSpecs(key) {
   return [
     { label: 'Reconnect', hint: 'Double-click', run: () => void reconnectFromRecent(key) },
     { label: 'Edit Parameters…', run: () => void openRecentSessionModal(key) },
+    { label: 'Rename…', hint: 'F2', run: () => void renameRecentSession(key) },
     { sep: true },
     { label: 'Remove from History', hint: 'Del', danger: true, run: () => void removeRecentHistoryEntry(key) },
   ];
@@ -11448,6 +11581,11 @@ function bindSessionRowList(list) {
     } else if ((event.key === 'r' || event.key === 'R') && row.hasAttribute('data-session-id')) {
       event.preventDefault();
       void retrySession(row.getAttribute('data-session-id') || '');
+    } else if (event.key === 'F2') {
+      event.preventDefault();
+      const sid = row.getAttribute('data-session-id');
+      if (sid) void renameLiveSession(sid);
+      else void renameRecentSession(row.getAttribute('data-recent-key') || '');
     } else if (event.key === 'Delete' || event.key === 'Backspace') {
       event.preventDefault();
       const sid = row.getAttribute('data-session-id');
@@ -11529,9 +11667,21 @@ function visibleStartupCommand(command) {
 /**
  * The display name, meta and glyph for a recent-session entry. Shared by the
  * session drawer's rows and the home view's rows so the same session reads
- * identically in both lists. Raw strings; callers escape.
+ * identically in both lists. Raw strings; callers escape. A user-given name
+ * replaces the target as the name, and the target moves to the front of meta.
  */
 function recentEntryLabels(entry) {
+  var labels = recentEntryTargetLabels(entry);
+  var alias = sessionAliasFor(entry);
+  if (!alias) return labels;
+  return {
+    name: alias,
+    meta: labels.name + (labels.meta ? ' · ' + labels.meta : ''),
+    icon: labels.icon,
+  };
+}
+
+function recentEntryTargetLabels(entry) {
   var typeLabel = String(entry.type || '').toLowerCase();
   if (typeLabel === 'serial') {
     return { name: entry.port || '', meta: (entry.baudrate || '') + ' baud', icon: 'usb' };
@@ -11665,6 +11815,115 @@ function recentEntryDedupKey(entry) {
     return 'telnet:' + (entry.host || '').trim() + ':' + (entry.telnetPort || 23);
   }
   return '';
+}
+
+// ── Session names (aliases) ──────────────────────────────────────────
+
+const SESSION_ALIAS_MAX_LENGTH = 64;
+const SESSION_ALIAS_MAX_ENTRIES = 200;
+
+function sanitizeSessionAliases(value) {
+  const out = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+  for (const [rawKey, rawName] of Object.entries(value)) {
+    const key = String(rawKey || '').trim();
+    const name = String(rawName ?? '').trim().slice(0, SESSION_ALIAS_MAX_LENGTH).trim();
+    if (!key || !name) continue;
+    out[key] = name;
+    if (Object.keys(out).length >= SESSION_ALIAS_MAX_ENTRIES) break;
+  }
+  return out;
+}
+
+/**
+ * The key a session name is stored under. It names the target, not the
+ * session instance or its parameters, so a live session and its Recent entry
+ * share one name, a name survives a reconnect, and a serial port keeps its
+ * name across baud rates. Works on live sessions and on recent entries.
+ */
+function sessionAliasKey(item) {
+  if (!item) return '';
+  const type = String(item.type || 'serial').toLowerCase();
+  const portFromLabel = Number(String(item.port || '').split(':').pop()) || 0;
+  if (type === 'ssh') {
+    const host = String(item.host || '').trim();
+    if (!host) return '';
+    return `ssh:${host}:${Number(item.sshPort) || portFromLabel || 22}:${String(item.username || '').trim()}`;
+  }
+  if (type === 'telnet') {
+    const host = String(item.host || '').trim();
+    if (!host) return '';
+    return `telnet:${host}:${Number(item.telnetPort) || Number(item.sshPort) || portFromLabel || 23}`;
+  }
+  const port = String(item.port || '').trim();
+  return port ? `serial:${port}` : '';
+}
+
+function sessionAliasFor(item) {
+  const key = sessionAliasKey(item);
+  return key ? String((state.sessionAliases || {})[key] || '') : '';
+}
+
+/** Stores (or, with an empty name, clears) the name for a target key and
+    repaints every list that shows session names. */
+function setSessionAlias(key, name) {
+  if (!key) return;
+  const value = String(name ?? '').trim().slice(0, SESSION_ALIAS_MAX_LENGTH).trim();
+  const next = { ...(state.sessionAliases || {}) };
+  if (value) next[key] = value;
+  else delete next[key];
+  if (next[key] === (state.sessionAliases || {})[key]) return;
+  state.sessionAliases = sanitizeSessionAliases(next);
+  repaintSessionNames();
+  void saveProfile();
+}
+
+function repaintSessionNames() {
+  const sessions = state.sessionsCache || [];
+  renderSessions(sessions);
+  renderDrawerSessions(sessions);
+  renderRecentDrawerSessions();
+  renderSessionControls(sessions);
+  updateTerminalSessionBadge();
+  renderHomeViewIfActive();
+  if (nsModal.el && !nsModal.el.classList.contains('hidden')) renderModalRecents();
+}
+
+async function promptRenameSession(item, targetLabel) {
+  const key = sessionAliasKey(item);
+  if (!key) return;
+  const name = await promptExplorerInput({
+    label: 'Rename Session',
+    title: targetLabel || key,
+    value: sessionAliasFor(item),
+    placeholder: targetLabel || 'Session name',
+    confirmLabel: 'Rename',
+    note: 'Leave empty to show the original name.',
+    validate: (value) => (value.length > SESSION_ALIAS_MAX_LENGTH
+      ? `Name is limited to ${SESSION_ALIAS_MAX_LENGTH} characters.` : ''),
+  });
+  if (name === null) return;
+  setSessionAlias(key, name);
+}
+
+function renameLiveSession(sessionId) {
+  const session = (state.sessionsCache || []).find((item) => item.sessionId === sessionId);
+  if (!session) return Promise.resolve();
+  return promptRenameSession(session, liveSessionTargetName(session));
+}
+
+function renameRecentSession(key) {
+  const entry = (state.recentSessions || []).find((item) => recentEntryDedupKey(item) === key);
+  if (!entry) return Promise.resolve();
+  return promptRenameSession(entry, recentEntryTargetLabels(entry).name);
+}
+
+/** The transport-level name of a live session ("ssh://host", "/dev/ttyUSB0"). */
+function liveSessionTargetName(session) {
+  const isRemote = session.type === 'ssh' || session.type === 'telnet';
+  return isRemote
+    ? `${session.type}://${session.host || session.port || session.sessionId}`
+    : String(session.port || session.sessionId || '');
 }
 
 async function reconnectFromRecent(key) {
@@ -11885,9 +12144,12 @@ function renderSessionControls(sessions) {
     const isConnected = stateLabel === 'connected';
     const isFailed = stateLabel === 'failed' || stateLabel === 'closed' || stateLabel === 'disconnected';
     const isRemote = session.type === 'ssh' || session.type === 'telnet';
-    const displayName = isRemote
-      ? `${escapeHtml(session.type || '')}://${escapeHtml(session.host || session.port || session.sessionId)}`
-      : escapeHtml(session.port || session.sessionId);
+    const sessionAlias = sessionAliasFor(session);
+    const displayName = sessionAlias
+      ? escapeHtml(sessionAlias)
+      : isRemote
+        ? `${escapeHtml(session.type || '')}://${escapeHtml(session.host || session.port || session.sessionId)}`
+        : escapeHtml(session.port || session.sessionId);
     const stateText = escapeHtml(session.state || 'unknown');
     const typeBadge = isRemote ? `<span class="device-card-type-badge">${escapeHtml((session.type || '?').slice(0, 2).toUpperCase())}</span>` : '';
     const isActive = session.sessionId === state.sessionId;
@@ -11920,7 +12182,7 @@ function renderSessionControls(sessions) {
       <div class="device-card-head">
         <span class="device-card-status ${escapeHtml(stateLabel)}"></span>
         ${typeBadge}
-        <span class="device-card-name">${displayName}</span>
+        <span class="device-card-name" title="${escapeHtml(liveSessionTargetName(session))}">${displayName}</span>
         <span class="device-card-state ${escapeHtml(stateLabel)}">${stateText}</span>
       </div>
       <div class="device-card-body">
@@ -12056,11 +12318,24 @@ function bindIperfUi() {
   ]) {
     element?.addEventListener('change', () => {
       syncIperfCommand();
+      saveIperfForm();
     });
     element?.addEventListener('input', () => {
       syncIperfCommand();
     });
   }
+  // Enter in a text field starts the test, like submitting a form.
+  for (const element of [
+    els.iperfHost, els.iperfPort, els.iperfRemoteLabel, els.iperfLink, els.iperfDuration,
+    els.iperfInterval, els.iperfParallel, els.iperfBitrate, els.iperfOmit, els.iperfTitle,
+  ]) {
+    element?.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' || event.isComposing || iperfState().running) return;
+      event.preventDefault();
+      void runIperfTest();
+    });
+  }
+  restoreIperfForm();
 }
 
 function iperfState() {
@@ -12096,19 +12371,20 @@ async function refreshIperfStatus() {
     iperf.status = status;
     renderIperfEnvironment(status);
     const versionText = status.versionInfo?.text || status.version || '';
+    // The badges stay short; the full reason is said once, in the strip.
     if (status.available) {
       const recommended = status.versionInfo?.recommended === false
         ? ' · older than 3.7: live per-second progress may be unavailable'
         : '';
-      setIperfStatus(`iperf3 ready${versionText ? ` · ${versionText}` : ''}`, 'ok');
+      setIperfStatus(versionText ? `iperf3 ready · ${versionText}` : 'iperf3 ready', 'ok');
       setIperfEnv('ok', `${versionText || 'iperf3'} · ${status.executable}${recommended}`, status.versionInfo?.recommended === false ? 'warn' : 'ok');
     } else {
-      setIperfStatus(status.message || 'iperf3 not found', 'error');
+      setIperfStatus('iperf3 unavailable', 'error');
       setIperfEnv('error', status.message || 'iperf3 was not found on PATH');
     }
   } catch (error) {
     iperf.statusChecked = false;
-    setIperfStatus(`Check failed: ${error.message}`, 'error');
+    setIperfStatus('Check failed', 'error');
     setIperfEnv('error', `Environment check failed: ${error.message}`);
   }
   syncIperfCommand();
@@ -12120,7 +12396,48 @@ function setIperfEnv(level, detail, tone) {
     els.iperfEnv.classList.toggle('is-warn', level === 'warn' || tone === 'warn');
     els.iperfEnv.classList.toggle('is-error', level === 'error');
   }
-  if (els.iperfEnvDetail) els.iperfEnvDetail.textContent = String(detail || '');
+  if (els.iperfEnvDetail) {
+    els.iperfEnvDetail.textContent = String(detail || '');
+    els.iperfEnvDetail.title = String(detail || '');
+  }
+}
+
+// ── form persistence ─────────────────────────────────────────────────
+
+const IPERF_FORM_STORAGE_KEY = 'probex.iperf.form';
+const IPERF_FORM_FIELDS = [
+  'iperfRole', 'iperfHost', 'iperfPort', 'iperfRemoteLabel', 'iperfLink', 'iperfDirection',
+  'iperfProtocol', 'iperfDuration', 'iperfInterval', 'iperfParallel', 'iperfBitrate',
+  'iperfOmit', 'iperfTitle', 'iperfZerocopy',
+];
+
+function saveIperfForm() {
+  const values = {};
+  for (const key of IPERF_FORM_FIELDS) {
+    const element = els[key];
+    if (!element) continue;
+    values[key] = element.type === 'checkbox' ? Boolean(element.checked) : String(element.value ?? '');
+  }
+  try { window.localStorage?.setItem(IPERF_FORM_STORAGE_KEY, JSON.stringify(values)); } catch { /* storage unavailable */ }
+}
+
+function restoreIperfForm() {
+  let values = null;
+  try { values = JSON.parse(window.localStorage?.getItem(IPERF_FORM_STORAGE_KEY) || 'null'); } catch { values = null; }
+  if (!values || typeof values !== 'object') return;
+  for (const key of IPERF_FORM_FIELDS) {
+    const element = els[key];
+    if (!element || !(key in values)) continue;
+    if (element.type === 'checkbox') {
+      element.checked = Boolean(values[key]);
+    } else if (element.tagName === 'SELECT') {
+      // A saved value the select no longer offers is ignored, not forced in.
+      const value = String(values[key]);
+      if (Array.from(element.options || []).some((option) => option.value === value)) element.value = value;
+    } else {
+      element.value = String(values[key]);
+    }
+  }
 }
 
 function renderIperfEnvironment(status) {
@@ -12348,6 +12665,13 @@ function setIperfProbeStatus(text, tone) {
 async function runIperfTest() {
   const iperf = iperfState();
   if (iperf.running) return;
+  if (!iperf.statusChecked) await refreshIperfStatus();
+  if (iperf.statusChecked && !iperf.available) {
+    // Say why up front instead of letting the spawn fail mid-run.
+    renderIperfError(`iperf3 cannot run on this machine: ${iperf.status?.message || 'not found'}`);
+    setIperfRunStatus('iperf3 unavailable', 'error');
+    return;
+  }
   const body = iperfRequestBody();
   if (body.mode === 'client' && !body.host) {
     renderIperfError('Server Host is required.');
@@ -13155,7 +13479,135 @@ function usbTreeState() {
   state.usbTreeDefaultsApplied = state.usbTreeDefaultsApplied || false;
   state.usbTreeView = state.usbTreeView || 'devices';
   state.usbTreeShowOther = state.usbTreeShowOther || false;
+  state.usbTreeShowEmptyPorts = state.usbTreeShowEmptyPorts || false;
   return state;
+}
+
+// Icon key -> [sprite symbol, legend label]. A function rather than a module
+// const for the same boot-order reason as usbSplitLimits below.
+function usbIconMeta() {
+  return {
+    host: ['i-usb-host', '主机控制器'],
+    hub: ['i-usb-hub', '集线器'],
+    port: ['i-usb-port', 'USB 端口'],
+    module: ['i-usb-module', '模组'],
+    device: ['i-usb', 'USB 设备'],
+    at: ['i-usb-at', 'AT 命令'],
+    modem: ['i-usb-modem', 'Modem 拨号'],
+    diag: ['i-usb-diag', 'DIAG 诊断'],
+    nmea: ['i-usb-nmea', 'NMEA 定位'],
+    net: ['i-usb-net', '网卡'],
+    adb: ['i-usb-adb', 'ADB'],
+    serial: ['i-usb-serial', '串口'],
+    bt: ['i-usb-bt', '蓝牙'],
+    audio: ['i-usb-audio', '音频'],
+    storage: ['i-usb-storage', '存储'],
+    hid: ['i-usb-hid', 'HID'],
+    video: ['i-usb-video', '视频'],
+    printer: ['i-usb-printer', '打印机'],
+    unknown: ['i-usb-unknown', '未知'],
+  };
+}
+
+// The icon an interface gets from its role. A role the backend could not name
+// still gets the serial or network glyph when the interface carries a tty or a
+// netdev, because that much is a fact rather than a guess.
+function usbRoleIconKey(role, hasTty, hasNet) {
+  const direct = {
+    at: 'at', diag: 'diag', modem: 'modem', nmea: 'nmea', adb: 'adb',
+    data: 'net', ethernet: 'net', bridge: 'serial', 'cdc-acm': 'serial',
+    bluetooth: 'bt', audio: 'audio', storage: 'storage', hid: 'hid',
+    video: 'video', printer: 'printer', hub: 'hub',
+  }[role];
+  if (hasNet && direct !== 'adb') return 'net';
+  if (direct) return direct;
+  if (hasTty) return 'serial';
+  return 'unknown';
+}
+
+// A device is drawn as a module when any of its interfaces is a modem-style
+// function; otherwise it takes its interfaces' icon when they agree.
+function usbDeviceIconKey(keys) {
+  if (keys.some(function (key) { return ['at', 'diag', 'modem', 'nmea', 'adb'].includes(key); })) return 'module';
+  const distinct = Array.from(new Set(keys.filter(function (key) { return key !== 'unknown'; })));
+  if (distinct.length === 1) return distinct[0];
+  if (distinct.includes('serial')) return 'serial';
+  if (distinct.includes('net')) return 'net';
+  return 'device';
+}
+
+function usbInterfaceIconKey(node) {
+  const role = ((node.roles || [])[0] || {}).kind;
+  return usbRoleIconKey(role, (node.tty || []).length > 0, (node.net || []).length > 0);
+}
+
+function usbNodeIconKey(node) {
+  if (node.kind === 'host' || node.kind === 'hub' || node.kind === 'port') return node.kind;
+  if (node.kind === 'interface') return usbInterfaceIconKey(node);
+  return usbDeviceIconKey((node.children || [])
+    .filter(function (child) { return child.kind === 'interface'; })
+    .map(usbInterfaceIconKey));
+}
+
+function usbSummaryIconKey(entry) {
+  return usbDeviceIconKey((entry.interfaces || []).map(function (iface) {
+    return usbRoleIconKey(iface.role, (iface.tty || []).length > 0, (iface.net || []).length > 0);
+  }));
+}
+
+function usbIconHtml(key, title) {
+  const meta = usbIconMeta()[key] || usbIconMeta().unknown;
+  return '<span class="usb-ico is-' + escapeHtml(key) + '" title="' + escapeHtml(title || meta[1]) + '" aria-hidden="true">'
+    + '<svg class="icon"><use href="#' + meta[0] + '"/></svg></span>';
+}
+
+function usbSpeedText(speed) {
+  const mbps = Number(speed);
+  if (!Number.isFinite(mbps) || mbps <= 0) return '';
+  return mbps >= 1000 ? (mbps / 1000) + ' Gbps' : mbps + ' Mbps';
+}
+
+function usbTtyChipsHtml(names) {
+  return (names || []).map(function (name) {
+    return '<button type="button" class="usb-dev-tty" data-usb-open="' + escapeHtml(name)
+      + '" title="Open a serial session on ' + escapeHtml(name) + '">' + escapeHtml(name) + '</button>';
+  }).join('');
+}
+
+function usbNetChipsHtml(names) {
+  return (names || []).map(function (name) {
+    return '<span class="usb-dev-net" title="Network interface">' + escapeHtml(name) + '</span>';
+  }).join('');
+}
+
+// The topology as drawn, which is not the topology as enumerated. Two layers
+// of the raw tree carry no information a reader acts on, and together they
+// doubled the depth of every branch:
+//  - a hub's own interface node (`接口 0 · driver=hub`), which only exists to
+//    hold the hub's ports -- its ports are lifted onto the hub;
+//  - a port holding exactly one device, which is drawn as that device's row
+//    with a `P<n>` chip, the way USBView prints `[Port3] : Device`.
+// Empty ports are dropped unless asked for. Ids are untouched, so expansion,
+// selection and the detail pane keep working on the real nodes.
+function usbDisplayNodes(nodes, showEmpty) {
+  const out = [];
+  (nodes || []).forEach(function (node) {
+    const children = node.children || [];
+    const isHubInterface = node.kind === 'interface' && (
+      ((node.roles || [])[0] || {}).kind === 'hub'
+      || (children.length > 0 && children.every(function (child) { return child.kind === 'port'; })));
+    if (isHubInterface) {
+      usbDisplayNodes(children, showEmpty).forEach(function (item) { out.push(item); });
+      return;
+    }
+    if (node.kind === 'port' && children.length === 1) {
+      out.push({ node: children[0], port: node, children: usbDisplayNodes(children[0].children, showEmpty) });
+      return;
+    }
+    if (node.kind === 'port' && children.length === 0 && !showEmpty) return;
+    out.push({ node: node, port: null, children: usbDisplayNodes(children, showEmpty) });
+  });
+  return out;
 }
 
 async function loadUsbTree(force) {
@@ -13221,12 +13673,17 @@ function applyDefaultUsbExpansion(tree) {
 // Is this id still in the tree? Used after a rescan to notice that the node the
 // reader had selected is no longer on the bus.
 function usbTreeHasNode(tree, nodeId) {
-  if (!nodeId) return false;
-  let found = false;
+  return !!usbFindNode(tree, nodeId);
+}
+
+function usbFindNode(tree, nodeId) {
+  if (!tree || !nodeId) return null;
+  let found = null;
   (function walk(nodes) {
     (nodes || []).forEach(function (node) {
-      if (node.id === nodeId) found = true;
-      if (!found) walk(node.children);
+      if (found) return;
+      if (node.id === nodeId) found = node;
+      else walk(node.children);
     });
   })(tree.hosts || []);
   return found;
@@ -13271,7 +13728,10 @@ function setUsbTreeStatus() {
 // Function-scoped rather than module consts: the boot sequence calls the init
 // before this part of the file has been evaluated.
 function usbSplitLimits() {
-  return { storageKey: 'probex.usbTree.listWidth', listMin: 220, detailMin: 260 };
+  // v2 stores a fraction of the split, not pixels: a pixel width saved on a
+  // full-screen window put the divider in the wrong place once the window was
+  // snapped to half the screen.
+  return { storageKey: 'probex.usbTree.listRatio.v2', listMin: 220, detailMin: 260 };
 }
 
 // The list width is a pixel value clamped to what the split can hold, so a
@@ -13291,9 +13751,10 @@ function setUsbListWidth(width, persist) {
     return;
   }
   const total = split.getBoundingClientRect().width;
-  const next = total > 0 ? clampUsbListWidth(width, total) : Math.round(width);
-  split.style.setProperty('--usb-list-w', next + 'px');
-  if (persist) window.localStorage?.setItem(usbSplitLimits().storageKey, String(next));
+  if (!(total > 0)) return;
+  const ratio = clampUsbListWidth(width, total) / total;
+  split.style.setProperty('--usb-list-w', (ratio * 100).toFixed(2) + '%');
+  if (persist) window.localStorage?.setItem(usbSplitLimits().storageKey, ratio.toFixed(4));
 }
 
 function initUsbSplitResize() {
@@ -13301,7 +13762,9 @@ function initUsbSplitResize() {
   const list = els.usbTreeList;
   if (!handle || !list) return;
   const stored = Number(window.localStorage?.getItem(usbSplitLimits().storageKey));
-  if (Number.isFinite(stored) && stored > 0) setUsbListWidth(stored, false);
+  if (Number.isFinite(stored) && stored > 0 && stored < 1) {
+    handle.parentElement?.style.setProperty('--usb-list-w', (stored * 100).toFixed(2) + '%');
+  }
 
   let dragging = false;
   let startX = 0;
@@ -13348,17 +13811,18 @@ function usbFilterMatches(node, needle) {
   return haystack.includes(needle);
 }
 
-//: Ids that should be drawn: a node is drawn when it matches on its own or
+//: Ids that should be drawn: a row is drawn when it matches on its own or
 //: because something under it does. Building the set first is what keeps a
-//: match's ancestors visible without also dragging in its siblings.
-function usbVisibleIds(nodes, needle) {
+//: match's ancestors visible without also dragging in its siblings. A merged
+//: port row also matches on its port, so "端口 3" still finds the device in it.
+function usbVisibleIds(items, needle) {
   const visible = new Set();
-  (nodes || []).forEach(function walk(node) {
-    let hit = usbFilterMatches(node, needle);
-    (node.children || []).forEach(function (child) {
+  (items || []).forEach(function walk(item) {
+    let hit = usbFilterMatches(item.node, needle) || (item.port ? usbFilterMatches(item.port, needle) : false);
+    (item.children || []).forEach(function (child) {
       if (walk(child)) hit = true;
     });
-    if (hit) visible.add(node.id);
+    if (hit) visible.add(item.node.id);
     return hit;
   });
   return visible;
@@ -13385,16 +13849,16 @@ function renderUsbTree() {
   if (!tree || !els.usbTreeList) return;
   usbTreeState();
   syncUsbViewControls();
+  renderUsbCaveats(tree);
+  renderUsbLegend(tree);
   if (usbDeviceViewActive()) {
-    renderUsbCaveats(tree);
     renderUsbDevices(tree);
     return;
   }
 
-  renderUsbCaveats(tree);
-
   const needle = String(state.usbTreeFilterText || '').trim().toLowerCase();
-  const visible = usbVisibleIds(tree.hosts || [], needle);
+  const display = usbDisplayNodes(tree.hosts || [], state.usbTreeShowEmptyPorts);
+  const visible = usbVisibleIds(display, needle);
 
   // The connector lines are collected in the walk, because what they depend on
   // is only resolved here: collapsing and filtering decide which siblings are
@@ -13403,25 +13867,47 @@ function renderUsbTree() {
   // the last of *its* drawn siblings -- which is exactly what decides vertical
   // from blank, since nothing can follow the last one.
   const rows = [];
-  (function walk(nodes, lasts) {
-    const drawn = (nodes || []).filter(function (node) { return visible.has(node.id); });
-    drawn.forEach(function (node, index) {
+  (function walk(items, lasts) {
+    const drawn = (items || []).filter(function (item) { return visible.has(item.node.id); });
+    drawn.forEach(function (item, index) {
       const isLast = index === drawn.length - 1;
-      rows.push({ node: node, isLast: isLast, lasts: lasts });
+      rows.push({ item: item, node: item.node, isLast: isLast, lasts: lasts });
       // While a filter is on, the expansion state is read but not obeyed: the
       // whole matching branch is drawn. Otherwise typing "ttyUSB" would show the
       // ancestors of a match and stop at the collapsed node holding it -- a result
       // with the thing you searched for missing from it. This is deliberately a
       // read rather than an expand, so clearing the filter puts the tree back
       // exactly as the reader had it.
-      if (!needle && !state.usbTreeExpanded.has(node.id)) return;
-      walk(node.children, lasts.concat([isLast]));
+      if (!needle && !state.usbTreeExpanded.has(item.node.id)) return;
+      walk(item.children, lasts.concat([isLast]));
     });
-  })(tree.hosts, []);
+  })(display, []);
 
   els.usbTreeList.innerHTML = rows.length
     ? rows.map(usbRowHtml).join('')
     : '<div class="usb-detail-empty">没有匹配的节点。</div>';
+}
+
+// One chip per icon kind actually on the bus, so the strip explains exactly
+// what the reader can see and nothing else.
+function renderUsbLegend(tree) {
+  if (!els.usbTreeLegend) return;
+  const seen = new Set();
+  (function walk(nodes) {
+    (nodes || []).forEach(function (node) {
+      if (node.kind === 'interface' && ((node.roles || [])[0] || {}).kind !== 'hub') {
+        seen.add(usbInterfaceIconKey(node));
+      }
+      walk(node.children);
+    });
+  })(tree.hosts || []);
+  const order = ['at', 'modem', 'diag', 'nmea', 'net', 'adb', 'serial', 'bt', 'audio', 'storage', 'hid', 'video', 'printer', 'unknown'];
+  const meta = usbIconMeta();
+  const chips = order.filter(function (key) { return seen.has(key); }).map(function (key) {
+    return '<span class="usb-legend-item">' + usbIconHtml(key) + escapeHtml(meta[key][1]) + '</span>';
+  });
+  els.usbTreeLegend.innerHTML = chips.join('');
+  els.usbTreeLegend.classList.toggle('hidden', chips.length === 0);
 }
 
 function renderUsbCaveats(tree) {
@@ -13449,6 +13935,9 @@ function syncUsbViewControls() {
   // Expand/collapse only mean something for the nested topology.
   els.usbTreeExpand?.classList.toggle('hidden', devices);
   els.usbTreeCollapse?.classList.toggle('hidden', devices);
+  els.usbTreeEmptyPorts?.classList.toggle('hidden', devices);
+  els.usbTreeEmptyPorts?.classList.toggle('is-active', !!state.usbTreeShowEmptyPorts);
+  els.usbTreeEmptyPorts?.setAttribute('aria-pressed', state.usbTreeShowEmptyPorts ? 'true' : 'false');
   if (els.usbTreeList) {
     els.usbTreeList.setAttribute('role', devices ? 'list' : 'tree');
     els.usbTreeList.classList.toggle('is-device-view', devices);
@@ -13513,26 +14002,23 @@ function usbDeviceCardHtml(entry) {
   const sub = [
     entry.manufacturer,
     entry.serial ? 'SN ' + entry.serial : '',
-    entry.speed ? entry.speed + ' Mbps' : '',
+    usbSpeedText(entry.speed),
   ].filter(Boolean).join(' · ');
 
   const ifaces = (entry.interfaces || []).map(function (iface) {
     const ifSelected = iface.id === state.usbTreeSelected;
     const weak = iface.role_confidence && iface.role_confidence !== 'high';
+    const iconKey = usbRoleIconKey(iface.role, (iface.tty || []).length > 0, (iface.net || []).length > 0);
     const role = iface.role_label
-      ? '<span class="usb-role' + (weak ? ' is-weak' : '') + '">' + escapeHtml(iface.role_label)
+      ? '<span class="usb-role is-' + escapeHtml(iconKey) + (weak ? ' is-weak' : '') + '">' + escapeHtml(iface.role_label)
         + (weak ? '·' + usbConfidenceText(iface.role_confidence) : '') + '</span>'
       : '';
-    const endpoints = (iface.tty || []).map(function (name) {
-      return '<button type="button" class="usb-dev-tty" data-usb-open="' + escapeHtml(name)
-        + '" title="Open a serial session on ' + escapeHtml(name) + '">' + escapeHtml(name) + '</button>';
-    }).concat((iface.net || []).map(function (name) {
-      return '<span class="usb-dev-net" title="Network interface">' + escapeHtml(name) + '</span>';
-    }));
+    const endpoints = [usbTtyChipsHtml(iface.tty), usbNetChipsHtml(iface.net)].filter(Boolean);
     if (!endpoints.length) {
       endpoints.push('<span class="usb-dev-none">' + (iface.driver ? '—' : '无驱动') + '</span>');
     }
     return '<div class="usb-dev-iface' + (ifSelected ? ' is-selected' : '') + '" data-usb-node="' + escapeHtml(iface.id) + '">'
+      + usbIconHtml(iconKey, iface.role_label)
       + '<span class="usb-dev-ifnum">If ' + escapeHtml(iface.number != null ? String(iface.number) : '?') + '</span>'
       + '<span class="usb-dev-endpoints">' + endpoints.join('') + '</span>'
       + role
@@ -13544,6 +14030,7 @@ function usbDeviceCardHtml(entry) {
   return '<div class="usb-dev-card is-' + escapeHtml(entry.status || 'other') + (selected ? ' is-selected' : '') + '"'
     + ' data-usb-node="' + escapeHtml(entry.id) + '" role="listitem">'
     + '<div class="usb-dev-head">'
+    + usbIconHtml(usbSummaryIconKey(entry))
     + '<span class="usb-dev-name">' + escapeHtml(entry.label || entry.id) + '</span>'
     + (entry.vid_pid ? '<span class="usb-dev-chip">' + escapeHtml(entry.vid_pid) + '</span>' : '')
     + '<span class="usb-dev-chip is-path" title="' + escapeHtml(entry.location || '') + '">USB ' + escapeHtml(entry.usb_path || entry.id) + '</span>'
@@ -13573,12 +14060,16 @@ function usbDevicesAsText(tree) {
 
 function usbRowHtml(entry) {
   const node = entry.node;
-  const children = node.children || [];
+  const item = entry.item || { node: node, port: null, children: node.children || [] };
+  const port = item.port;
+  const children = item.children || [];
   const expanded = state.usbTreeExpanded.has(node.id);
   const toggle = children.length
     ? (expanded ? '▾' : '▸')
     : '·';
   const selected = node.id === state.usbTreeSelected;
+  const iconKey = usbNodeIconKey(node);
+  const emptyPort = node.kind === 'port' && !(node.children || []).length;
 
   const roles = (node.roles || []).map(function (role) {
     const weak = role.confidence && role.confidence !== 'high';
@@ -13588,13 +14079,22 @@ function usbRowHtml(entry) {
     // attribute value is collapsed to a space by the parser before the tooltip
     // ever sees it. The entity is the only spelling that survives both.
     const title = (role.basis || []).map(escapeHtml).join('&#10;');
-    return '<span class="usb-role' + (weak ? ' is-weak' : '') + '" title="' + title + '">'
+    return '<span class="usb-role is-' + escapeHtml(iconKey) + (weak ? ' is-weak' : '') + '" title="' + title + '">'
       + escapeHtml(role.label || role.kind) + (weak ? '·' + usbConfidenceText(role.confidence) : '')
       + '</span>';
   }).join('');
 
-  const tty = (node.tty || []).length
-    ? '<span class="usb-tty">' + escapeHtml(node.tty.join(' ')) + '</span>'
+  // Interfaces always show their own tty/netdev. A device or hub only shows the
+  // aggregate while collapsed: open, the same names are on the interface rows
+  // right below, and repeating them there is noise.
+  const showEndpoints = node.kind === 'interface' || !expanded || !children.length;
+  const endpoints = showEndpoints
+    ? usbTtyChipsHtml(node.tty) + (node.kind === 'interface' || node.kind === 'device' ? usbNetChipsHtml(node.net) : '')
+    : '';
+
+  const portChip = port
+    ? '<span class="usb-port-chip" title="' + escapeHtml([port.label, port.state].filter(Boolean).join(' · ')) + '">'
+      + 'P' + escapeHtml(port.port_number != null ? String(port.port_number) : '?') + '</span>'
     : '';
 
   // The toggle marker is on the triangle, not on the row: the click handler
@@ -13605,16 +14105,21 @@ function usbRowHtml(entry) {
     + (children.length ? ' data-usb-toggle="' + escapeHtml(node.id) + '"' : '')
     + '>' + toggle + '</span>';
 
-  return '<div class="usb-row' + (selected ? ' is-selected' : '')
+  return '<div class="usb-row is-kind-' + escapeHtml(node.kind) + (selected ? ' is-selected' : '') + (emptyPort ? ' is-dim' : '')
     + '" data-usb-node="' + escapeHtml(node.id) + '"'
-    + ' role="treeitem" aria-selected="' + (selected ? 'true' : 'false') + '">'
+    + ' role="treeitem" aria-selected="' + (selected ? 'true' : 'false') + '"'
+    + (children.length ? ' aria-expanded="' + (expanded ? 'true' : 'false') + '"' : '') + '>'
     + usbGuidesHtml(entry)
     + toggleHtml
-    + '<span class="usb-node-label">' + escapeHtml(node.label || node.id) + '</span>'
-    + '<span class="usb-node-summary">' + escapeHtml(usbNodeSummary(node)) + '</span>'
-    + roles + tty
+    + usbIconHtml(iconKey)
+    + portChip
+    + '<span class="usb-node-label" title="' + escapeHtml(node.label || node.id) + '">' + escapeHtml(node.label || node.id) + '</span>'
+    + endpoints
+    + roles
+    + '<span class="usb-node-summary">' + escapeHtml(emptyPort ? '空' : usbRowSummary(node)) + '</span>'
     + '</div>';
 }
+
 
 // The lines that make a flat indented list read as a tree, drawn as boxes rather
 // than as `├─` characters: the column of a box is fixed, so a font without the
@@ -13651,7 +14156,23 @@ function usbNodeSummary(node) {
   if (node.vid_pid && (node.kind === 'device' || node.kind === 'hub')) parts.push(node.vid_pid);
   if (node.class_triple) parts.push(node.class_triple);
   if (node.driver) parts.push('driver=' + node.driver);
-  if ((node.net || []).length) parts.push('net=' + node.net.join(','));
+  return parts.join(' · ');
+}
+
+// The muted tail of a topology row. Shorter than usbNodeSummary: the netdev is
+// already a chip on the row, and for a device the class triple says less than
+// its link speed.
+function usbRowSummary(node) {
+  const parts = [];
+  if (node.state && node.state !== 'configured') parts.push(node.state);
+  if (node.kind === 'interface') {
+    if (node.class_triple) parts.push(node.class_triple);
+    if (node.driver) parts.push(node.driver);
+  } else {
+    if (node.vid_pid && (node.kind === 'device' || node.kind === 'hub')) parts.push(node.vid_pid);
+    const speed = usbSpeedText(node.speed);
+    if (speed) parts.push(speed);
+  }
   return parts.join(' · ');
 }
 
@@ -13711,7 +14232,9 @@ function renderUsbNodeDetail(node) {
   if (!els.usbTreeDetailBody) return;
   const sections = [];
 
+  const treeNode = usbFindNode(state.usbTree, node.id) || node;
   const head = '<div class="usb-detail-head">'
+    + usbIconHtml(usbNodeIconKey(treeNode))
     + '<span class="usb-detail-title">' + escapeHtml(node.label || node.id) + '</span>'
     + '<span class="usb-detail-id">' + escapeHtml(node.id) + ' · ' + escapeHtml(node.kind) + '</span>'
     + '</div>';
@@ -13737,7 +14260,7 @@ function renderUsbNodeDetail(node) {
     usbFieldRow('接口号', node.interface_number != null ? String(node.interface_number) : ''),
     usbFieldRow('类别', node.class_triple),
     usbFieldRow('驱动', node.driver),
-    usbFieldRow('速率', node.speed ? node.speed + ' Mbps' : ''),
+    usbFieldRow('速率', usbSpeedText(node.speed)),
     usbFieldRow('状态', node.state),
     usbFieldRow('厂商', node.manufacturer),
     usbFieldRow('产品', node.product),
@@ -13929,6 +14452,11 @@ function bindUsbTree() {
   els.usbTreeViewTopology?.addEventListener('click', function () { setUsbTreeView('topology'); });
   els.usbTreeExpand?.addEventListener('click', function () { expandAllUsbNodes(true); });
   els.usbTreeCollapse?.addEventListener('click', function () { expandAllUsbNodes(false); });
+  els.usbTreeEmptyPorts?.addEventListener('click', function () {
+    usbTreeState();
+    state.usbTreeShowEmptyPorts = !state.usbTreeShowEmptyPorts;
+    renderUsbTree();
+  });
   els.usbTreeCopy?.addEventListener('click', function () {
     const text = usbDeviceViewActive() ? usbDevicesAsText(state.usbTree) : usbTreeAsText();
     if (text && navigator.clipboard?.writeText) {
@@ -14074,6 +14602,14 @@ function terminalSessionDisplay(session, peers) {
     displayText = shortPort + ' (' + stateLabel + ')';
   }
   if (instanceTag) titleText += ' (' + instanceTag + ')';
+  // A user-given name stands in for the port/host; the title keeps the target.
+  var alias = sessionAliasFor(session);
+  if (alias) {
+    if (stateLabel === 'connecting') displayText = alias + ' connecting';
+    else if (stateLabel === 'failed' || stateLabel === 'closed' || stateLabel === 'disconnected') displayText = alias + ' (' + stateLabel + ')';
+    else displayText = alias;
+    titleText = alias + ' · ' + titleText;
+  }
 
   return {
     sessionId,
@@ -16836,7 +17372,10 @@ function fxBuildBody() {
   if (proto === 'sftp') {
     const keyFile = (els.fxKeyFile?.value || '').trim();
     if (keyFile) body.keyFile = keyFile;
-    if (state.fileTransferSshSessionId) body.sshSessionId = state.fileTransferSshSessionId;
+    if (state.fileTransfer.mode === 'ssh' && state.fileTransferSshSessionId) {
+      body.sshSessionId = state.fileTransferSshSessionId;
+      body.requireSshSession = true;
+    }
     body.strictHostKeyChecking = els.fxStrictCheck?.checked ?? true;
   } else {
     body.passive = els.fxPassive?.checked ?? true;
@@ -16850,25 +17389,18 @@ function hydrateFileTransferFromSshModal() {
   if (els.fxPort) els.fxPort.value = nsModal.sshPort?.value || '22';
   if (els.fxUser) els.fxUser.value = (nsModal.sshUser?.value || '').trim();
   const auth = nsModal.sshAuthMethod?.value || 'password';
-  if (els.fxPassword && auth === 'password') els.fxPassword.value = nsModal.sshPassword?.value || '';
-  if (els.fxKeyFile && auth === 'key') els.fxKeyFile.value = (nsModal.sshKeyFile?.value || '').trim();
+  if (els.fxPassword) els.fxPassword.value = auth === 'password' ? nsModal.sshPassword?.value || '' : '';
+  if (els.fxKeyFile) els.fxKeyFile.value = auth === 'key' ? (nsModal.sshKeyFile?.value || '').trim() : '';
   if (els.fxStrictCheck) els.fxStrictCheck.checked = nsModal.sshStrictCheck?.checked ?? false;
-  if (els.fxCurrentPath) els.fxCurrentPath.value = '.';
-  if (els.fxListPath) els.fxListPath.value = '.';
   state.fileTransferSshSessionId = '';
+  state.fileTransfer.mode = 'manual';
+  resetFxTargetView();
   updateExplorerTarget();
   updateFxConnectionStatus();
 }
 
 function isConnectedSsh(session) {
   return session?.type === 'ssh' && String(session.state || '').toLowerCase() === 'connected';
-}
-
-// Explorer only ever shows the SSH session of the selected terminal tab.
-function resolveActiveSshForExplorer() {
-  const current = (state.sessionsCache || []).find((session) => session.sessionId === state.sessionId);
-  if (current?.type === 'ssh') return { session: current };
-  return { error: explorerIdleMessage() };
 }
 
 function explorerIdleMessage() {
@@ -16887,20 +17419,80 @@ function explorerReadySession() {
   return isConnectedSsh(current) && current.fileTransferReady !== false ? current : null;
 }
 
+function captureExplorerSession() {
+  const session = explorerReadySession();
+  return session ? { id: session.sessionId, generation: state.explorer.sessionGeneration } : null;
+}
+
+function explorerSessionMatches(target) {
+  return Boolean(target && explorerReadySession()?.sessionId === target.id
+    && state.explorer.sessionGeneration === target.generation);
+}
+
+function ensureExplorerSession(target) {
+  if (explorerSessionMatches(target)) return true;
+  const message = target
+    ? 'The active SSH session changed during the operation. Check the original server before retrying.'
+    : explorerIdleMessage();
+  setExplorerStatus(message, 'error');
+  showEditorToast(message, 'error');
+  return false;
+}
+
+function explorerBuildBody({ checkOperation = true } = {}) {
+  const session = explorerReadySession();
+  if (!session) throw new Error(explorerIdleMessage());
+  if (checkOperation && state.explorer.operationSessionId
+    && (state.explorer.operationSessionId !== session.sessionId
+      || state.explorer.operationGeneration !== state.explorer.sessionGeneration)) {
+    throw new Error('The active SSH session changed during the operation. Check the original server before retrying.');
+  }
+  if (!session.host) throw new Error('The selected SSH session has no host.');
+  return {
+    proto: 'sftp',
+    body: {
+      host: session.host,
+      port: Number(session.sshPort || 22),
+      username: session.username || '',
+      password: '',
+      sshSessionId: session.sessionId,
+      requireSshSession: true,
+    },
+  };
+}
+
+function resetExplorerSessionState() {
+  const explorer = state.explorer;
+  explorer.sessionGeneration++;
+  hideFileContextMenu();
+  explorer.selectedPath = '';
+  explorer.selectedPaths.clear();
+  explorer.anchorPath = '';
+  explorer.clipboard = null;
+  explorer.dragStage.clear();
+  explorer.dragging = null;
+}
+
 function syncExplorerWithActiveSession() {
   const ready = explorerReadySession();
   const current = (state.sessionsCache || []).find((session) => session.sessionId === state.sessionId);
   const key = ready ? `ssh:${ready.sessionId}` : `idle:${state.sessionId || ''}:${current?.type || ''}:${current?.state || ''}`;
   if (key === state.explorer.viewKey) return undefined;
   state.explorer.viewKey = key;
-  const previous = state.fileTransferSshSessionId;
+  const previous = state.explorer.boundSessionId;
   if (previous && previous !== ready?.sessionId && els.explorerPath?.value) {
     state.explorer.pathBySession.set(previous, els.explorerPath.value);
   }
+  if (previous !== (ready?.sessionId || '')) resetExplorerSessionState();
   if (!ready) {
     if (previous) {
-      state.fileTransferSshSessionId = '';
+      state.explorer.boundSessionId = '';
       explorerBrowseRequestId++;
+    }
+    if (state.fileTransfer.mode === 'ssh' && state.fileTransferSshSessionId) {
+      state.fileTransferSshSessionId = '';
+      resetFxTargetView('The selected SSH session is not available for file transfer.');
+      updateFxConnectionStatus(explorerIdleMessage());
     }
     renderExplorerTree([], explorerIdleMessage());
     updateExplorerCloseButton();
@@ -16910,12 +17502,14 @@ function syncExplorerWithActiveSession() {
     state.explorer.shownSessions.add(ready.sessionId);
     setBlockExpanded('sidebar-explorer');
   }
-  hydrateFileTransferFromSession(ready);
+  state.explorer.boundSessionId = ready.sessionId;
+  if (state.fileTransfer.mode !== 'manual') hydrateFileTransferFromSession(ready);
+  updateExplorerCloseButton();
   return explorerBrowse(state.explorer.pathBySession.get(ready.sessionId) || '.');
 }
 
 function explorerBoundSession() {
-  const id = state.fileTransferSshSessionId;
+  const id = state.explorer.boundSessionId;
   return id ? (state.sessionsCache || []).find((session) => session.sessionId === id) || { sessionId: id } : null;
 }
 
@@ -16946,26 +17540,26 @@ function updateExplorerTarget() {
 }
 
 function hydrateFileTransferFromActiveSsh() {
-  const { session: active, error } = resolveActiveSshForExplorer();
+  const active = explorerReadySession();
   if (!active) {
-    updateFxConnectionStatus(error);
+    updateFxConnectionStatus(explorerIdleMessage());
     return false;
   }
-  setFxProto('sftp');
-  if (els.fxHost) els.fxHost.value = active.host || '';
-  if (els.fxPort) els.fxPort.value = String(active.sshPort || 22);
-  if (els.fxUser) els.fxUser.value = active.username || '';
-  if (els.fxCurrentPath) els.fxCurrentPath.value = '.';
-  if (els.fxListPath) els.fxListPath.value = '.';
-  state.fileTransferSshSessionId = active.sessionId || '';
-  updateExplorerCloseButton();
-  updateFxConnectionStatus('Using active SSH connection.');
-  hydrateExplorerFromFileTransfer();
+  const path = state.explorer.boundSessionId === active.sessionId ? els.explorerPath?.value || '.' : '.';
+  hydrateFileTransferFromSession(active);
+  if (els.fxCurrentPath) els.fxCurrentPath.value = path;
+  if (els.fxListPath) els.fxListPath.value = path;
+  suggestFxUploadPath();
   return true;
 }
 
 function hydrateFileTransferFromSession(session) {
   if (!session || session.type !== 'ssh') return false;
+  const changed = state.fileTransfer.mode !== 'ssh'
+    || state.fileTransferSshSessionId !== session.sessionId
+    || (els.fxHost?.value || '') !== (session.host || '')
+    || (els.fxPort?.value || '') !== String(session.sshPort || 22)
+    || (els.fxUser?.value || '') !== (session.username || '');
   setFxProto('sftp');
   if (els.fxHost) els.fxHost.value = session.host || '';
   if (els.fxPort) els.fxPort.value = String(session.sshPort || 22);
@@ -16973,9 +17567,10 @@ function hydrateFileTransferFromSession(session) {
   if (els.fxPassword) els.fxPassword.value = '';
   if (els.fxKeyFile) els.fxKeyFile.value = '';
   state.fileTransferSshSessionId = session.sessionId || '';
+  state.fileTransfer.mode = 'ssh';
+  if (changed) resetFxTargetView();
   updateExplorerCloseButton();
   updateFxConnectionStatus('Using active SSH connection.');
-  hydrateExplorerFromFileTransfer();
   return true;
 }
 
@@ -16985,17 +17580,11 @@ function refreshExplorerForSshSession() {
 }
 
 function hydrateExplorerFromActiveSsh() {
-  const ok = hydrateFileTransferFromActiveSsh();
-  if (!ok) {
-    renderExplorerTree([], resolveActiveSshForExplorer().error || 'No active SSH session found.');
+  if (!explorerReadySession()) {
+    renderExplorerTree([], explorerIdleMessage());
     return false;
   }
-  hydrateExplorerFromFileTransfer();
   return true;
-}
-
-function hydrateExplorerFromFileTransfer() {
-  if (els.explorerPath && els.fxCurrentPath) els.explorerPath.value = els.fxCurrentPath.value || '.';
 }
 
 let explorerBrowseRequestId = 0;
@@ -17007,32 +17596,51 @@ async function explorerBrowse(pathOverride = null) {
     renderExplorerTree([], explorerIdleMessage());
     return;
   }
-  if (state.fileTransferSshSessionId !== ready.sessionId) hydrateFileTransferFromSession(ready);
-  setFxProto('sftp');
-  const pathValue = pathOverride ?? (els.explorerPath?.value || els.fxCurrentPath?.value || '.');
-  if (els.fxCurrentPath) els.fxCurrentPath.value = String(pathValue || '.').trim() || '.';
-  if (els.fxListPath) els.fxListPath.value = els.fxCurrentPath?.value || '.';
-  if (els.explorerPath) els.explorerPath.value = els.fxCurrentPath?.value || '.';
-  renderExplorerTree([], 'Loading...');
-  const { proto, body } = fxBuildBody();
-  if (proto !== 'sftp' || !body.host) {
-    renderExplorerTree([], 'Use an active SSH session or set an SFTP target in File Transfer first.');
-    return;
+  if (state.explorer.boundSessionId !== ready.sessionId) {
+    const previous = state.explorer.boundSessionId;
+    if (previous && els.explorerPath?.value) state.explorer.pathBySession.set(previous, els.explorerPath.value);
+    resetExplorerSessionState();
+    state.explorer.boundSessionId = ready.sessionId;
+    updateExplorerCloseButton();
   }
-  body.path = els.explorerPath?.value || '.';
+  if (state.fileTransfer.mode !== 'manual' && state.fileTransferSshSessionId !== ready.sessionId) {
+    hydrateFileTransferFromSession(ready);
+  }
+  const pathValue = String(pathOverride ?? (els.explorerPath?.value || '.')).trim() || '.';
+  if (els.explorerPath) els.explorerPath.value = pathValue;
+  const mirrorFx = state.fileTransfer.mode === 'ssh' && state.fileTransferSshSessionId === ready.sessionId;
+  const fxRequestId = mirrorFx ? ++state.fileTransfer.browseId : 0;
+  if (mirrorFx) {
+    state.fileTransfer.listedPath = '';
+    if (els.fxCurrentPath) els.fxCurrentPath.value = pathValue;
+    if (els.fxListPath) els.fxListPath.value = pathValue;
+    renderFxTree([], 'Loading...');
+  }
+  renderExplorerTree([], 'Loading...');
   try {
+    const { body } = explorerBuildBody({ checkOperation: false });
+    body.path = pathValue;
     const result = await requestJsonWithTimeout('/api/sftp/list', { method: 'POST', body }, 22000);
     if (requestId !== explorerBrowseRequestId) return;
+    if (!Array.isArray(result.entries)) throw new Error('The server returned an invalid directory listing.');
     if (els.explorerPath) els.explorerPath.value = result.path || body.path;
-    if (els.fxCurrentPath) els.fxCurrentPath.value = result.path || body.path;
-    if (els.fxListPath) els.fxListPath.value = result.path || body.path;
-    resetExplorerTree(result.entries || []);
+    resetExplorerTree(result.entries);
     renderExplorerTree(null, '');
-    renderFxTree(result.entries || [], '');
-    showFxOutput(els.fxListOutput, formatFxListing(result.entries || []));
+    if (mirrorFx && fxRequestId === state.fileTransfer.browseId
+      && state.fileTransfer.mode === 'ssh' && state.fileTransferSshSessionId === ready.sessionId) {
+      if (els.fxCurrentPath) els.fxCurrentPath.value = result.path || body.path;
+      if (els.fxListPath) els.fxListPath.value = result.path || body.path;
+      state.fileTransfer.listedPath = result.path || body.path;
+      renderFxTree(result.entries, '');
+      showFxOutput(els.fxListOutput, formatFxListing(result.entries));
+      suggestFxUploadPath();
+    }
   } catch (err) {
     if (requestId !== explorerBrowseRequestId) return;
     renderExplorerTree([], explorerErrorMessage(err));
+    if (mirrorFx && fxRequestId === state.fileTransfer.browseId) {
+      renderFxTree([], explorerErrorMessage(err));
+    }
   }
 }
 
@@ -17067,7 +17675,7 @@ async function requestJsonWithTimeout(pathname, options = {}, timeoutMs = 20000)
     return payload;
   } catch (error) {
     if (error && error.name === 'AbortError') {
-      throw new Error('SFTP browse timed out. Check password/key, network, and SFTP service.');
+      throw new Error(options.timeoutMessage || 'SFTP browse timed out. Check password/key, network, and SFTP service.');
     }
     throw error;
   } finally {
@@ -17114,8 +17722,7 @@ async function syncTerminalFolder() {
     if (!follow.followTerminal || generation !== follow.followGeneration || state.sessionId !== active.sessionId) return;
     const cwd = result.cwd;
     if (typeof cwd !== 'string' || !cwd.startsWith('/')) throw new Error('SSH returned an invalid terminal directory.');
-    if (state.fileTransferSshSessionId === active.sessionId && els.explorerPath?.value === cwd) return;
-    hydrateFileTransferFromSession(active);
+    if (state.explorer.boundSessionId === active.sessionId && els.explorerPath?.value === cwd) return;
     await explorerBrowse(cwd);
   } catch (err) {
     if (follow.followTerminal && generation === follow.followGeneration && state.sessionId === active.sessionId) {
@@ -17151,7 +17758,10 @@ function renderExplorerTree(entries, message) {
   }
   els.explorerTree.innerHTML = '';
   appendExplorerRows(items, 0);
-  renderExplorerSelectionStatus();
+  // A folder springing open mid-drag redraws the rows; the drop region has
+  // to be painted onto the new ones.
+  if (state.explorer.dropTarget || state.explorer.dragging) applyExplorerDropHighlight();
+  if (!state.explorer.dragHint) renderExplorerSelectionStatus();
 }
 
 function renderMaterialFileIcon(entry, options = {}) {
@@ -17274,13 +17884,10 @@ function appendExplorerRows(items, depth) {
       event.stopPropagation();
       showFileContextMenu(event.clientX, event.clientY, entry);
     });
+    // Drop targeting lives on the tree (bindExplorerDropZone), so a file row
+    // or a folder's empty filler is as good an aim as the folder row itself.
     row.addEventListener('dragstart', (event) => explorerDragStart(event, entry));
     row.addEventListener('dragend', clearExplorerDropTargets);
-    if (entry.isDir) {
-      row.addEventListener('dragover', (event) => explorerDragOver(event, remotePath));
-      row.addEventListener('dragleave', () => row.classList.remove('is-drop-target'));
-      row.addEventListener('drop', (event) => void explorerDrop(event, remotePath));
-    }
     els.explorerTree.appendChild(row);
     if (entry.isDir && isExpanded) {
       const error = state.explorer.errors?.get(remotePath);
@@ -17288,6 +17895,7 @@ function appendExplorerRows(items, depth) {
         const errorRow = document.createElement('div');
         errorRow.className = 'explorer-empty explorer-child-empty';
         errorRow.style.setProperty('--depth', String(depth + 1));
+        errorRow.dataset.dropDir = remotePath;
         errorRow.textContent = error;
         els.explorerTree.appendChild(errorRow);
         return;
@@ -17299,6 +17907,7 @@ function appendExplorerRows(items, depth) {
         const empty = document.createElement('div');
         empty.className = 'explorer-empty explorer-child-empty';
         empty.style.setProperty('--depth', String(depth + 1));
+        empty.dataset.dropDir = remotePath;
         empty.textContent = 'No files in this directory.';
         els.explorerTree.appendChild(empty);
       }
@@ -17323,23 +17932,23 @@ async function toggleExplorerDir(entry) {
   }
   state.explorer.loading.add(remotePath);
   renderExplorerTree(null, '');
-  const { proto, body } = fxBuildBody();
-  if (proto !== 'sftp' || !body.host) {
-    state.explorer.loading.delete(remotePath);
-    renderExplorerTree(null, '');
-    return;
-  }
-  body.path = remotePath;
+  const generation = state.explorer.sessionGeneration;
   try {
+    const { body } = explorerBuildBody();
+    body.path = remotePath;
     const result = await requestJsonWithTimeout('/api/sftp/list', { method: 'POST', body }, 22000);
+    if (generation !== state.explorer.sessionGeneration) return;
     state.explorer.errors?.delete(remotePath);
     state.explorer.children.set(remotePath, result.entries || []);
   } catch (err) {
+    if (generation !== state.explorer.sessionGeneration) return;
     state.explorer.errors?.set(remotePath, explorerErrorMessage(err));
     state.explorer.children.delete(remotePath);
   } finally {
-    state.explorer.loading.delete(remotePath);
-    renderExplorerTree(null, '');
+    if (generation === state.explorer.sessionGeneration) {
+      state.explorer.loading.delete(remotePath);
+      renderExplorerTree(null, '');
+    }
   }
 }
 
@@ -17349,10 +17958,9 @@ function selectExplorerEntry(entry) {
   state.explorer.selectedPath = remotePath;
   if (entry.isDir) {
     if (els.explorerPath) els.explorerPath.value = remotePath;
-    if (els.fxCurrentPath) els.fxCurrentPath.value = remotePath;
-    if (els.fxListPath) els.fxListPath.value = remotePath;
     return;
   }
+  if (state.fileTransfer.mode !== 'ssh' || state.fileTransferSshSessionId !== explorerReadySession()?.sessionId) return;
   if (els.fxDownloadRemote) els.fxDownloadRemote.value = remotePath;
   if (els.fxDeleteRemote) els.fxDeleteRemote.value = remotePath;
 }
@@ -17378,6 +17986,55 @@ function explorerDragStageBytes() {
 
 function explorerCurrentDir() {
   return (els.explorerPath?.value || '.').trim() || '.';
+}
+
+// The folder a keyboard or toolbar action lands in, as in VS Code: the
+// focused folder, the folder holding the focused file, else the browsed one.
+function explorerFocusDir() {
+  const entry = explorerEntry(state.explorer.selectedPath);
+  if (!entry || !state.explorer.selectedPaths.has(String(entry.path))) return explorerCurrentDir();
+  if (entry.isDir) return String(entry.path);
+  const parent = parentRemotePath(String(entry.path));
+  return explorerEntry(parent)?.isDir ? parent : explorerCurrentDir();
+}
+
+function explorerCollapseAll() {
+  if (!state.explorer.expanded.size) return;
+  state.explorer.expanded.forEach((pathValue) => pruneExplorerSelectionBelow(pathValue));
+  state.explorer.expanded.clear();
+  renderExplorerTree(null, '');
+}
+
+// Type-to-navigate: printable keys typed in quick succession build a prefix,
+// and focus moves to the next row whose name starts with it.
+function explorerTypeAhead(key) {
+  const now = Date.now();
+  const ahead = state.explorer.typeAhead;
+  const fresh = now - ahead.at > 900 || [...ahead.text].every((ch) => ch === key);
+  const text = fresh ? key : ahead.text + key;
+  state.explorer.typeAhead = { text, at: now };
+  const flat = state.explorer.flat;
+  if (!flat.length) return;
+  const needle = text.toLowerCase();
+  const start = Math.max(0, flat.indexOf(state.explorer.selectedPath));
+  // A repeated single letter cycles through matches; a longer prefix keeps
+  // the current row if it still matches.
+  const offset = text.length === 1 ? 1 : 0;
+  for (let step = 0; step < flat.length; step += 1) {
+    const pathValue = flat[(start + offset + step) % flat.length];
+    if (baseRemoteName(pathValue).toLowerCase().startsWith(needle)) {
+      explorerFocusRow(pathValue);
+      return;
+    }
+  }
+}
+
+function explorerFocusRow(pathValue, extend = false) {
+  const entry = explorerEntry(pathValue);
+  if (!entry) return;
+  selectExplorerRows(entry, extend ? { range: true } : {});
+  els.explorerTree?.querySelector(`.explorer-row[data-path="${cssEscapeAttribute(pathValue)}"]`)
+    ?.scrollIntoView({ block: 'nearest' });
 }
 
 function explorerEntry(pathValue) {
@@ -17534,6 +18191,7 @@ function cssEscapeAttribute(value) {
 // ── Input modal (Electron renderers have no window.prompt) ────────────
 
 let explorerInputResolve = null;
+let explorerInputValidate = null;
 
 function promptExplorerInput(options = {}) {
   return new Promise((resolve) => {
@@ -17547,6 +18205,7 @@ function promptExplorerInput(options = {}) {
       pending(null);
     }
     explorerInputResolve = resolve;
+    explorerInputValidate = typeof options.validate === 'function' ? options.validate : explorerNameError;
     if (els.explorerInputLabel) els.explorerInputLabel.textContent = options.label || 'Explorer';
     if (els.explorerInputTitle) els.explorerInputTitle.textContent = options.title || '';
     if (els.explorerInputConfirm) els.explorerInputConfirm.textContent = options.confirmLabel || 'OK';
@@ -17584,7 +18243,7 @@ function explorerNameError(name) {
 function bindExplorerInputModal() {
   const confirm = () => {
     const value = (els.explorerInputField?.value || '').trim();
-    const error = explorerNameError(value);
+    const error = (explorerInputValidate || explorerNameError)(value);
     if (error) { setExplorerInputError(error); return; }
     closeExplorerInput(value);
   };
@@ -17609,15 +18268,19 @@ function explorerProgress(done, total, verb, name) {
 
 // One file operation at a time: the CLI runs a fresh process per entry, and
 // two batches racing over the same directory would interleave their listings.
-async function explorerRun(label, task) {
+async function explorerRun(label, task, target = captureExplorerSession()) {
   if (state.explorer.busy) {
     setExplorerStatus('Another file operation is still running…', 'error');
     return false;
   }
+  if (!ensureExplorerSession(target)) return false;
   state.explorer.busy = true;
+  state.explorer.operationSessionId = target.id;
+  state.explorer.operationGeneration = target.generation;
   setExplorerStatus(label, 'busy');
   try {
     await task();
+    if (!ensureExplorerSession(target)) return false;
     return true;
   } catch (error) {
     setExplorerStatus(String(error?.message || error), 'error');
@@ -17625,35 +18288,39 @@ async function explorerRun(label, task) {
     return false;
   } finally {
     state.explorer.busy = false;
+    state.explorer.operationSessionId = '';
+    state.explorer.operationGeneration = 0;
   }
 }
 
 async function explorerList(dirPath) {
-  const { proto, body } = fxBuildBody();
-  if (proto !== 'sftp' || !body.host) {
-    throw new Error('No SFTP target. Use an active SSH session, or set the SFTP target in File Transfer.');
-  }
+  const { body } = explorerBuildBody();
   body.path = dirPath;
   const result = await requestJsonWithTimeout('/api/sftp/list', { method: 'POST', body }, 22000);
   return result;
 }
 
 async function explorerSftp(pathname, body, timeoutMs = 60000) {
-  const { proto } = fxBuildBody();
-  if (proto !== 'sftp') throw new Error('This operation needs SFTP.');
-  return requestJsonWithTimeout(`/api/${proto}/${pathname}`, { method: 'POST', body }, timeoutMs);
+  const { body: target } = explorerBuildBody();
+  if (body.sshSessionId !== target.sshSessionId) {
+    throw new Error('The active SSH session changed during the operation. Check the original server before retrying.');
+  }
+  return requestJsonWithTimeout(`/api/sftp/${pathname}`, { method: 'POST', body }, timeoutMs);
 }
 
 // Re-lists the folder on screen without the browse pass: `explorerBrowse`
 // resets the tree, which would fold every expanded folder back up after each
 // rename or upload.
-async function explorerReloadRoots() {
+async function explorerReloadRoots(target) {
+  if (!explorerSessionMatches(target)) return;
   const dir = explorerCurrentDir();
   try {
     const result = await explorerList(dir);
+    if (!explorerSessionMatches(target)) return;
     state.explorer.roots = result.entries || [];
     state.explorer.errors?.delete(dir);
   } catch (error) {
+    if (!explorerSessionMatches(target)) return;
     state.explorer.roots = [];
     state.explorer.errors?.set(dir, explorerErrorMessage(error));
   }
@@ -17662,33 +18329,37 @@ async function explorerReloadRoots() {
 
 // A directory that is on screen keeps its contents; one that was never listed
 // has nothing stale to fix.
-async function explorerRefreshDirs(dirPaths) {
+async function explorerRefreshDirs(dirPaths, target) {
   const wanted = new Set((dirPaths || []).filter(Boolean).map(String));
   for (const dir of wanted) {
+    if (!explorerSessionMatches(target)) return;
     if (dir === explorerCurrentDir()) {
-      await explorerReloadRoots();
+      await explorerReloadRoots(target);
       continue;
     }
     if (!state.explorer.children.has(dir)) continue;
     try {
       const result = await explorerList(dir);
+      if (!explorerSessionMatches(target)) return;
       state.explorer.children.set(dir, result.entries || []);
       state.explorer.errors?.delete(dir);
     } catch (error) {
+      if (!explorerSessionMatches(target)) return;
       state.explorer.errors?.set(dir, explorerErrorMessage(error));
       state.explorer.children.delete(dir);
     }
   }
-  renderExplorerTree(null, '');
+  if (explorerSessionMatches(target)) renderExplorerTree(null, '');
 }
 
-async function explorerRefreshAfter(paths) {
+async function explorerRefreshAfter(paths, target = captureExplorerSession()) {
+  if (!explorerSessionMatches(target)) return;
   const dirs = new Set([explorerCurrentDir()]);
   (paths || []).forEach((pathValue) => {
     const entry = explorerEntry(pathValue);
     dirs.add(entry?.isDir ? String(entry.path) : parentRemotePath(pathValue));
   });
-  await explorerRefreshDirs([...dirs]);
+  await explorerRefreshDirs([...dirs], target);
 }
 
 // Cached listings under a path that no longer exists (or moved) would render
@@ -17732,34 +18403,38 @@ function joinLocalPath(dir, name) {
   return `${base}${sep}${name}`;
 }
 
-async function explorerUploadPaths(localPaths, remoteDir, recursive) {
+async function explorerUploadPaths(localPaths, remoteDir, recursive, target = captureExplorerSession()) {
+  if (!ensureExplorerSession(target)) return false;
   const targets = localPaths.map((localPath) => ({
     localPath,
     name: baseLocalName(localPath),
   }));
-  if (!(await confirmExplorerOverwrite(remoteDir, targets.map((t) => t.name)))) return false;
+  const confirmed = await confirmExplorerOverwrite(remoteDir, targets.map((t) => t.name));
+  if (!ensureExplorerSession(target) || !confirmed) return false;
   const ok = await explorerRun(`Uploading ${targets.length} item(s) to ${remoteDir}…`, async () => {
     for (let index = 0; index < targets.length; index += 1) {
       const target = targets[index];
       explorerProgress(index + 1, targets.length, 'Uploading', target.name);
       await explorerSftp('upload', {
-        ...fxBuildBody().body,
+        ...explorerBuildBody().body,
         localPath: target.localPath,
         remotePath: joinRemotePath(remoteDir, target.name),
         recursive,
       }, 15 * 60 * 1000);
     }
-  });
+  }, target);
   if (ok) {
     showEditorToast(`Uploaded ${targets.length} item(s) to ${remoteDir}.`, 'success');
-    await explorerRefreshAfter([remoteDir]);
-    renderExplorerSelectionStatus();
+    await explorerRefreshAfter([remoteDir], target);
+    if (explorerSessionMatches(target)) renderExplorerSelectionStatus();
   }
   return ok;
 }
 
 async function explorerUploadDialog(remoteDir, kind) {
   if (!window.probexDesktop?.showOpenDialog) return;
+  const target = captureExplorerSession();
+  if (!ensureExplorerSession(target)) return;
   const isDir = kind === 'dir';
   const result = await window.probexDesktop.showOpenDialog({
     title: isDir ? 'Choose Folder to Upload' : 'Choose Files to Upload',
@@ -17768,7 +18443,20 @@ async function explorerUploadDialog(remoteDir, kind) {
   });
   const paths = result?.filePaths || [];
   if (!paths.length) return;
-  await explorerUploadPaths(paths, remoteDir || explorerCurrentDir(), isDir);
+  if (!ensureExplorerSession(target)) return;
+  await explorerUploadPaths(paths, remoteDir || explorerCurrentDir(), isDir, target);
+}
+
+async function explorerStatLocalPaths(paths) {
+  if (!window.probexDesktop?.statPaths) return [];
+  try {
+    return await checkLocalPaths(paths);
+  } catch (error) {
+    const message = String(error?.message || error);
+    setExplorerStatus(message, 'error');
+    showEditorToast(message, 'error');
+    return null;
+  }
 }
 
 // Download: a single file gets a Save dialog (its name is the user's to
@@ -17776,6 +18464,8 @@ async function explorerUploadDialog(remoteDir, kind) {
 async function explorerDownloadEntries(entries) {
   const items = (entries || []).filter(Boolean);
   if (!items.length) { setExplorerStatus('Select a file or folder first.', 'error'); return; }
+  const target = captureExplorerSession();
+  if (!ensureExplorerSession(target)) return;
   const singleFile = items.length === 1 && !items[0].isDir;
   let destFile = '';
   let destDir = '';
@@ -17795,6 +18485,7 @@ async function explorerDownloadEntries(entries) {
     destDir = result?.filePaths?.[0] || '';
     if (!destDir) return;
   }
+  if (!ensureExplorerSession(target)) return;
   const used = new Set();
   const localPaths = items.map((entry) => {
     if (singleFile) return destFile;
@@ -17809,7 +18500,9 @@ async function explorerDownloadEntries(entries) {
     return candidate;
   });
   if (!singleFile && window.probexDesktop?.statPaths) {
-    const stats = await window.probexDesktop.statPaths(localPaths);
+    const stats = await explorerStatLocalPaths(localPaths);
+    if (!stats) return;
+    if (!ensureExplorerSession(target)) return;
     const clashes = stats.filter((stat) => stat.exists).map((stat) => baseLocalName(stat.path));
     if (clashes.length) {
       const shown = clashes.slice(0, 4).join(', ');
@@ -17822,13 +18515,13 @@ async function explorerDownloadEntries(entries) {
       const entry = items[index];
       explorerProgress(index + 1, items.length, 'Downloading', baseRemoteName(entry.path));
       await explorerSftp('download', {
-        ...fxBuildBody().body,
+        ...explorerBuildBody().body,
         remotePath: String(entry.path),
         localPath: localPaths[index],
         recursive: Boolean(entry.isDir),
       }, 30 * 60 * 1000);
     }
-  });
+  }, target);
   if (ok) {
     showEditorToast(`Downloaded ${items.length} item(s)${singleFile ? ` to ${destFile}` : ` to ${destDir}`}.`, 'success');
     renderExplorerSelectionStatus();
@@ -17838,6 +18531,8 @@ async function explorerDownloadEntries(entries) {
 async function explorerDeleteEntries(entries) {
   const items = (entries || []).filter(Boolean);
   if (!items.length) return;
+  const target = captureExplorerSession();
+  if (!ensureExplorerSession(target)) return;
   const hasDir = items.some((entry) => entry.isDir);
   const label = items.length === 1 ? baseRemoteName(items[0].path) : `${items.length} items`;
   const extra = hasDir ? ' Folders are removed with everything inside them.' : '';
@@ -17847,23 +18542,25 @@ async function explorerDeleteEntries(entries) {
       const entry = items[index];
       explorerProgress(index + 1, items.length, 'Deleting', baseRemoteName(entry.path));
       await explorerSftp('delete', {
-        ...fxBuildBody().body,
+        ...explorerBuildBody().body,
         remotePath: String(entry.path),
         recursive: Boolean(entry.isDir),
       }, 15 * 60 * 1000);
     }
-  });
+  }, target);
   if (!ok) return;
   items.forEach((entry) => {
     state.explorer.dragStage.delete(String(entry.path));
     explorerForgetSubtree(String(entry.path));
   });
   showEditorToast(`Deleted ${items.length} item(s).`, 'success');
-  await explorerRefreshAfter(items.map((entry) => String(entry.path)));
-  renderExplorerSelectionStatus();
+  await explorerRefreshAfter(items.map((entry) => String(entry.path)), target);
+  if (explorerSessionMatches(target)) renderExplorerSelectionStatus();
 }
 
 async function explorerCreateEntry(dirPath, kind) {
+  const target = captureExplorerSession();
+  if (!ensureExplorerSession(target)) return;
   const isDir = kind === 'dir';
   const targetDir = dirPath || explorerCurrentDir();
   const name = await promptExplorerInput({
@@ -17873,8 +18570,10 @@ async function explorerCreateEntry(dirPath, kind) {
     placeholder: isDir ? 'folder-name' : 'file-name.txt',
   });
   if (!name) return;
+  if (!ensureExplorerSession(target)) return;
   const remotePath = joinRemotePath(targetDir, name);
   const existing = await explorerNamesIn(targetDir);
+  if (!ensureExplorerSession(target)) return;
   if (existing.has(name)) {
     setExplorerStatus(`"${name}" already exists in ${targetDir}.`, 'error');
     showEditorToast(`"${name}" already exists.`, 'error');
@@ -17882,16 +18581,17 @@ async function explorerCreateEntry(dirPath, kind) {
   }
   const ok = await explorerRun(`${isDir ? 'Creating folder' : 'Creating file'} ${name}…`, async () => {
     if (isDir) {
-      await explorerSftp('mkdir', { ...fxBuildBody().body, remotePath, parents: false });
+      await explorerSftp('mkdir', { ...explorerBuildBody().body, remotePath, parents: false });
       return;
     }
     // A new file is an empty write: SFTP has no create primitive of its own.
-    await explorerSftp('write', { ...fxBuildBody().body, remotePath, content: '' });
-  });
+    await explorerSftp('write', { ...explorerBuildBody().body, remotePath, content: '' });
+  }, target);
   if (!ok) return;
   showEditorToast(`${isDir ? 'Created folder' : 'Created file'} ${name}.`, 'success');
   state.explorer.expanded.add(targetDir);
-  await explorerRefreshAfter([remotePath]);
+  await explorerRefreshAfter([remotePath], target);
+  if (!explorerSessionMatches(target)) return;
   const created = explorerEntry(remotePath);
   if (created) {
     state.explorer.selectedPaths = new Set([remotePath]);
@@ -17904,6 +18604,8 @@ async function explorerCreateEntry(dirPath, kind) {
 async function explorerRenameEntry(entry) {
   const remotePath = String(entry?.path || '');
   if (!remotePath) return;
+  const target = captureExplorerSession();
+  if (!ensureExplorerSession(target)) return;
   const currentName = baseRemoteName(remotePath);
   const name = await promptExplorerInput({
     label: 'Rename',
@@ -17912,21 +18614,24 @@ async function explorerRenameEntry(entry) {
     confirmLabel: 'Rename',
   });
   if (!name || name === currentName) return;
+  if (!ensureExplorerSession(target)) return;
   const parent = parentRemotePath(remotePath);
   const newPath = joinRemotePath(parent, name);
   const existing = await explorerNamesIn(parent);
+  if (!ensureExplorerSession(target)) return;
   if (existing.has(name)) {
     setExplorerStatus(`"${name}" already exists in ${parent}.`, 'error');
     return;
   }
   const ok = await explorerRun(`Renaming ${currentName}…`, async () => {
-    await explorerSftp('rename', { ...fxBuildBody().body, remotePath, newPath });
-  });
+    await explorerSftp('rename', { ...explorerBuildBody().body, remotePath, newPath });
+  }, target);
   if (!ok) return;
   state.explorer.dragStage.delete(remotePath);
   explorerForgetSubtree(remotePath);
   showEditorToast(`Renamed to ${name}.`, 'success');
-  await explorerRefreshAfter([remotePath, newPath]);
+  await explorerRefreshAfter([remotePath, newPath], target);
+  if (!explorerSessionMatches(target)) return;
   state.explorer.selectedPaths = new Set([newPath]);
   state.explorer.anchorPath = newPath;
   const renamed = explorerEntry(newPath);
@@ -17969,21 +18674,24 @@ async function refreshExplorerOsClipboard() {
 }
 
 async function explorerPasteInto(targetDir) {
+  const target = captureExplorerSession();
+  if (!ensureExplorerSession(target)) return;
   const clip = state.explorer.clipboard;
   const dest = targetDir || explorerCurrentDir();
   if (!clip?.paths?.length) {
     // Nothing copied in the explorer: try the files the OS has on its
     // clipboard, which is how a file from the desktop gets in.
     const localPaths = await refreshExplorerOsClipboard();
+    if (!ensureExplorerSession(target)) return;
     if (!localPaths.length) { setExplorerStatus('Clipboard is empty.', 'error'); return; }
-    const stats = window.probexDesktop?.statPaths
-      ? await window.probexDesktop.statPaths(localPaths)
-      : [];
+    const stats = await explorerStatLocalPaths(localPaths);
+    if (!stats) return;
+    if (!ensureExplorerSession(target)) return;
     const isDir = new Map(stats.map((stat) => [stat.path, Boolean(stat.isDir)]));
     const files = localPaths.filter((pathValue) => !isDir.get(pathValue));
     const dirs = localPaths.filter((pathValue) => isDir.get(pathValue));
-    if (files.length) await explorerUploadPaths(files, dest, false);
-    if (dirs.length) await explorerUploadPaths(dirs, dest, true);
+    if (files.length && !(await explorerUploadPaths(files, dest, false, target))) return;
+    if (dirs.length) await explorerUploadPaths(dirs, dest, true, target);
     return;
   }
   if (clip.mode === 'cut' && clip.dir === dest) {
@@ -18002,20 +18710,21 @@ async function explorerPasteInto(targetDir) {
   })).filter((pair) => pair.from !== pair.to);
   if (!moves.length) { setExplorerStatus('Nothing to paste here.', 'error'); return; }
   const names = moves.map((pair) => baseRemoteName(pair.to));
-  if (!(await confirmExplorerOverwrite(dest, names))) return;
+  const confirmed = await confirmExplorerOverwrite(dest, names);
+  if (!ensureExplorerSession(target) || !confirmed) return;
   const verb = clip.mode === 'cut' ? 'move' : 'copy';
   const ok = await explorerRun(`${clip.mode === 'cut' ? 'Moving' : 'Copying'} ${moves.length} item(s) to ${dest}…`, async () => {
     for (let index = 0; index < moves.length; index += 1) {
       const pair = moves[index];
       explorerProgress(index + 1, moves.length, clip.mode === 'cut' ? 'Moving' : 'Copying', baseRemoteName(pair.to));
       await explorerSftp(verb, {
-        ...fxBuildBody().body,
+        ...explorerBuildBody().body,
         remotePath: pair.from,
         newPath: pair.to,
         recursive: true,
       }, 30 * 60 * 1000);
     }
-  });
+  }, target);
   if (!ok) return;
   if (clip.mode === 'cut') {
     moves.forEach((pair) => {
@@ -18026,8 +18735,8 @@ async function explorerPasteInto(targetDir) {
   }
   showEditorToast(`${clip.mode === 'cut' ? 'Moved' : 'Copied'} ${moves.length} item(s) to ${dest}.`, 'success');
   state.explorer.selectedPaths = new Set(moves.map((pair) => pair.to));
-  await explorerRefreshAfter([dest, ...moves.map((pair) => pair.from)]);
-  renderExplorerSelectionStatus();
+  await explorerRefreshAfter([dest, ...moves.map((pair) => pair.from)], target);
+  if (explorerSessionMatches(target)) renderExplorerSelectionStatus();
 }
 
 // ── Context menu ──────────────────────────────────────────────────────
@@ -18233,7 +18942,21 @@ function bindExplorerKeyboard() {
     if (mod && (key === 'v' || key === 'V')) {
       event.preventDefault();
       event.stopPropagation();
-      void explorerPasteInto(explorerCurrentDir());
+      void explorerPasteInto(explorerFocusDir());
+      return;
+    }
+    if (key === 'Home' || key === 'End') {
+      const flat = state.explorer.flat;
+      if (!flat.length) return;
+      event.preventDefault();
+      explorerFocusRow(key === 'Home' ? flat[0] : flat[flat.length - 1], event.shiftKey);
+      return;
+    }
+    if (key === 'PageDown' || key === 'PageUp') {
+      const rowHeight = tree.querySelector('.explorer-row')?.offsetHeight || 24;
+      const page = Math.max(1, Math.floor((tree.clientHeight || rowHeight) / rowHeight) - 1);
+      event.preventDefault();
+      moveExplorerSelection(key === 'PageDown' ? page : -page, event.shiftKey);
       return;
     }
     if (key === 'F2') {
@@ -18258,44 +18981,64 @@ function bindExplorerKeyboard() {
       else void openFileInEditor(String(entry.path));
       return;
     }
-    if (key === 'Escape') clearExplorerSelection();
+    if (key === 'Escape') { clearExplorerSelection(); return; }
+    if (key.length === 1 && !mod && !event.altKey && key.trim()) {
+      event.preventDefault();
+      explorerTypeAhead(key);
+    }
   });
 }
 
 // ── Drag and drop ─────────────────────────────────────────────────────
+//
+// Modelled on VS Code's explorer: the folder under the pointer is the target
+// (a file row stands for the folder it lives in, blank space for the folder
+// being browsed), that folder's whole region lights up, a collapsed folder
+// springs open after a short hover, and the tree scrolls when the pointer
+// nears its top or bottom edge. Everything hangs off listeners on the tree
+// itself, so rows re-rendered mid-drag (a folder springing open) keep working.
 
 const EXPLORER_DRAG_MIME = 'application/x-probex-explorer';
+const EXPLORER_DRAG_EXPAND_MS = 600;
+const EXPLORER_DRAG_SCROLL_EDGE = 28;
+const EXPLORER_DRAG_SCROLL_STEP = 14;
 let explorerDragStageTimer = null;
+const explorerDragExpand = { path: '', timer: null };
 
 function scheduleExplorerDragStaging(entries, delayMs = 250) {
   if (explorerDragStageTimer) clearTimeout(explorerDragStageTimer);
+  const target = captureExplorerSession();
   explorerDragStageTimer = setTimeout(() => {
     explorerDragStageTimer = null;
+    if (!explorerSessionMatches(target)) return;
     void stageExplorerDragOut(entries).catch(() => {});
   }, delayMs);
 }
 
 // Keeps local copies of the selection so a drag out to the desktop can hand
 // the window manager real files. Bounded by the per-file cap, and skipped
-// entirely when the cap is 0.
-async function stageExplorerDragOut(entries) {
+// entirely when the cap is 0. Directories have no cheap size, so they stage
+// only when a drag out actually asks for them (`includeDirs`).
+async function stageExplorerDragOut(entries, options = {}) {
   const cap = explorerDragStageBytes();
   if (!cap || !window.probexDesktop?.startDrag || state.explorer.busy) return;
+  const includeDirs = Boolean(options.includeDirs);
   const items = (entries || []).filter((entry) => {
     if (!entry || state.explorer.dragStage.has(String(entry.path))) return false;
-    // A directory has no cheap size; it stages only when the user drags.
-    if (entry.isDir) return false;
+    if (entry.isDir) return includeDirs;
     const size = Number(entry.size);
     return Number.isFinite(size) && size <= cap;
   });
   if (!items.length) return;
-  const total = items.reduce((sum, entry) => sum + Number(entry.size), 0);
+  const total = items.reduce((sum, entry) => sum + (entry.isDir ? 0 : Number(entry.size)), 0);
   if (total > cap) return;
+  const generation = state.explorer.sessionGeneration;
   try {
     const result = await explorerSftp('stage', {
-      ...fxBuildBody().body,
-      items: items.map((entry) => ({ remotePath: String(entry.path), isDir: false })),
+      ...explorerBuildBody().body,
+      items: items.map((entry) => ({ remotePath: String(entry.path), isDir: Boolean(entry.isDir) })),
     }, 5 * 60 * 1000);
+    if (generation !== state.explorer.sessionGeneration) return;
     const localPaths = result.localPaths || [];
     items.forEach((entry, index) => {
       if (localPaths[index]) {
@@ -18308,6 +19051,30 @@ async function stageExplorerDragOut(entries) {
   }
 }
 
+// The pointer left the window before the copies were on disk (a folder, or a
+// file picked up too fast). The gesture can't wait, so the copies are fetched
+// now and the next drag out of the window carries them.
+async function prepareExplorerDragOut(entries, target) {
+  const cap = explorerDragStageBytes();
+  if (!cap) {
+    setExplorerStatus('Drag-out is off (Settings → File Explorer); use Download… instead.', 'error');
+    return;
+  }
+  const tooBig = entries.find((entry) => !entry.isDir && !(Number(entry.size) <= cap));
+  const total = entries.reduce((sum, entry) => sum + (entry.isDir ? 0 : Number(entry.size) || 0), 0);
+  if (tooBig || total > cap) {
+    const mb = Math.round(cap / (1024 * 1024));
+    setExplorerStatus(`Over the ${mb} MB drag-out cap; use Download… instead.`, 'error');
+    return;
+  }
+  setExplorerStatus(`Preparing ${entries.length} item(s) for drag-out…`, 'busy');
+  await stageExplorerDragOut(entries, { includeDirs: true }).catch(() => {});
+  if (!explorerSessionMatches(target)) return;
+  const ready = entries.every((entry) => state.explorer.dragStage.has(String(entry.path)));
+  if (ready) setExplorerStatus('Ready · drag the selection out of the window again to drop it.', 'ok');
+  else setExplorerStatus('Could not prepare the drag-out; use Download… instead.', 'error');
+}
+
 // A directory can be huge, so it stages on demand: dragstart kicks the copy
 // off and the native drag starts only if it lands before the pointer leaves.
 function readExplorerDragPaths(event) {
@@ -18316,93 +19083,279 @@ function readExplorerDragPaths(event) {
     if (raw) {
       const parsed = JSON.parse(raw);
       const paths = Array.isArray(parsed?.paths) ? parsed.paths.map(String) : [];
-      if (paths.length) return paths;
+      if (paths.length) {
+        if (!ensureExplorerSession(parsed.target)) return null;
+        return paths;
+      }
     }
   } catch { /* fall through to the in-flight record */ }
   const dragging = state.explorer.dragging;
-  return dragging?.entries?.length ? dragging.entries.map((entry) => String(entry.path)) : [];
+  if (!dragging?.entries?.length) return [];
+  if (!ensureExplorerSession(dragging.target)) return null;
+  return dragging.entries.map((entry) => String(entry.path));
+}
+
+// VS Code drags a small label ("name" or "3 items") rather than a snapshot
+// of the row, which in a narrow sidebar is mostly empty space.
+function setExplorerDragImage(event, entries) {
+  try {
+    if (!event.dataTransfer?.setDragImage || !document.body?.appendChild) return;
+    const ghost = document.createElement('div');
+    ghost.className = 'explorer-drag-image';
+    ghost.textContent = entries.length === 1 ? baseRemoteName(String(entries[0].path)) : `${entries.length} items`;
+    document.body.appendChild(ghost);
+    event.dataTransfer.setDragImage(ghost, -10, -10);
+    setTimeout(() => ghost.remove(), 0);
+  } catch { /* the default row snapshot is fine */ }
 }
 
 function explorerDragStart(event, entry) {
+  const target = captureExplorerSession();
+  if (!ensureExplorerSession(target)) { event.preventDefault(); return; }
   const entries = explorerSelectionFor(entry);
-  state.explorer.dragging = { entries };
+  state.explorer.dragging = { entries, target };
   try {
     event.dataTransfer.effectAllowed = 'copyMove';
-    event.dataTransfer.setData(EXPLORER_DRAG_MIME, JSON.stringify({ paths: entries.map((item) => String(item.path)) }));
+    event.dataTransfer.setData(EXPLORER_DRAG_MIME, JSON.stringify({ paths: entries.map((item) => String(item.path)), target }));
     event.dataTransfer.setData('text/plain', entries.map((item) => String(item.path)).join('\n'));
   } catch { /* a platform that refuses custom types still gets the drop below */ }
+  setExplorerDragImage(event, entries);
+  // Dimming the sources inside dragstart would end up in the drag snapshot.
+  setTimeout(() => { if (state.explorer.dragging) applyExplorerDropHighlight(); }, 0);
   void stageExplorerDragOut(entries).catch(() => {});
-  scheduleNativeDragOut(entries);
+  scheduleNativeDragOut(entries, target);
 }
 
 // The desktop drop needs the copies already on disk, and the gesture can't be
 // paused to wait, so the native drag is started the moment the pointer leaves
 // the window. Inside the window the same gesture stays an in-app move/copy.
-function scheduleNativeDragOut(entries) {
+function scheduleNativeDragOut(entries, target) {
   if (!window.probexDesktop?.startDrag) return;
   const onLeave = async (leaveEvent) => {
     if (leaveEvent.relatedTarget) return;
     cleanup();
+    if (!explorerSessionMatches(target)) return;
     const staged = entries.map((entry) => state.explorer.dragStage.get(String(entry.path))).filter(Boolean);
-    if (staged.length !== entries.length || !staged.length) return;
+    if (staged.length !== entries.length || !staged.length) {
+      void prepareExplorerDragOut(entries, target);
+      return;
+    }
     const result = await window.probexDesktop.startDrag({ files: staged.map((item) => item.localPath) });
+    if (!explorerSessionMatches(target)) return;
     if (result?.ok) setExplorerStatus('Drop on the target to copy the staged file(s).', 'ok');
     else if (result?.error) setExplorerStatus(String(result.error), 'error');
   };
   const cleanup = () => {
     document.removeEventListener('dragleave', onLeave, true);
     document.removeEventListener('dragend', cleanup, true);
+    document.removeEventListener('drop', cleanup, true);
   };
   document.addEventListener('dragleave', onLeave, true);
   document.addEventListener('dragend', cleanup, true);
+  document.addEventListener('drop', cleanup, true);
 }
 
-function explorerDragOver(event, dirPath) {
-  if (!state.explorer.dragging) return;
-  event.preventDefault();
-  event.dataTransfer.dropEffect = event.ctrlKey || event.altKey ? 'copy' : 'move';
-  const row = event.currentTarget?.classList?.contains('explorer-row')
-    ? event.currentTarget
-    : els.explorerTree?.querySelector(`.explorer-row[data-path="${cssEscapeAttribute(dirPath)}"]`);
-  els.explorerTree?.querySelectorAll('.explorer-row.is-drop-target').forEach((el) => {
-    if (el !== row) el.classList.remove('is-drop-target');
+// 'internal' for our own rows, 'files' for a drag from the OS, '' otherwise.
+// The MIME type list is readable during dragover (the payload is not), so it
+// decides; the in-flight record covers webviews that hide custom types.
+function explorerDragKind(event) {
+  const types = Array.from(event?.dataTransfer?.types || []);
+  if (types.includes(EXPLORER_DRAG_MIME)) return 'internal';
+  if (state.explorer.dragging && !types.includes('Files')) return 'internal';
+  if (types.includes('Files')) return 'files';
+  return '';
+}
+
+function explorerDropIsCopy(event) {
+  return Boolean(event?.ctrlKey || event?.altKey);
+}
+
+// The folder a drop at `node` lands in: a folder row is itself, a file row is
+// the folder holding it, and anything else is the folder being browsed.
+function explorerDropDirFor(node) {
+  const root = explorerCurrentDir();
+  const el = node?.nodeType === 3 ? node.parentElement : node;
+  const row = el?.closest?.('.explorer-row');
+  if (row) {
+    const entry = explorerEntry(row.dataset.path);
+    if (!entry) return root;
+    if (entry.isDir) return String(entry.path);
+    const parent = parentRemotePath(String(entry.path));
+    return explorerEntry(parent)?.isDir ? parent : root;
+  }
+  const holder = el?.closest?.('[data-drop-dir]');
+  return holder?.dataset?.dropDir || root;
+}
+
+// Why our own rows can't land in `dest`, or '' when they can.
+function explorerDropRejection(sources, dest) {
+  if (sources.some((src) => dest === src || dest.startsWith(`${src.replace(/\/+$/, '')}/`))) {
+    return 'Cannot move a folder into itself.';
+  }
+  if (sources.every((src) => parentRemotePath(src) === dest)) return 'Already in that folder.';
+  return '';
+}
+
+function setExplorerDropTarget(dir) {
+  const next = dir || null;
+  if (state.explorer.dropTarget === next) return;
+  state.explorer.dropTarget = next;
+  applyExplorerDropHighlight();
+}
+
+// The target folder's row and every visible row under it share one tint, so
+// the drop region reads as a block; the browsed folder tints the whole tree.
+function applyExplorerDropHighlight() {
+  const tree = els.explorerTree;
+  if (!tree) return;
+  const dir = state.explorer.dropTarget;
+  const isRoot = Boolean(dir) && !explorerEntry(dir)?.isDir;
+  tree.classList?.toggle('is-drop-target', isRoot);
+  const prefix = dir ? `${dir.replace(/\/+$/, '')}/` : '';
+  const dragged = new Set((state.explorer.dragging?.entries || []).map((entry) => String(entry.path)));
+  tree.querySelectorAll?.('.explorer-row, [data-drop-dir]')?.forEach((el) => {
+    const isRow = el.classList.contains('explorer-row');
+    const own = (isRow ? el.dataset.path : el.dataset.dropDir) || '';
+    const scoped = Boolean(dir) && !isRoot;
+    const head = scoped && isRow && own === dir;
+    const inside = scoped && !head && (own.startsWith(prefix) || (!isRow && own === dir));
+    el.classList.toggle('is-drop-target', head);
+    el.classList.toggle('is-drop-zone', inside);
+    if (isRow) el.classList.toggle('is-drag-source', dragged.has(own));
   });
-  row?.classList.add('is-drop-target');
+}
+
+function setExplorerDragHint(text) {
+  if (text === state.explorer.dragHint || state.explorer.busy) return;
+  state.explorer.dragHint = text;
+  setExplorerStatus(text, text ? 'busy' : '');
+}
+
+function cancelExplorerDragExpand() {
+  if (explorerDragExpand.timer) clearTimeout(explorerDragExpand.timer);
+  explorerDragExpand.timer = null;
+  explorerDragExpand.path = '';
+}
+
+// Hovering a collapsed folder opens it, so a drop can reach any depth
+// without letting go first.
+function armExplorerDragExpand(node) {
+  const el = node?.nodeType === 3 ? node.parentElement : node;
+  const pathValue = el?.closest?.('.explorer-row.is-dir')?.dataset?.path || '';
+  if (pathValue === explorerDragExpand.path) return;
+  cancelExplorerDragExpand();
+  const entry = explorerEntry(pathValue);
+  if (!entry?.isDir || state.explorer.expanded.has(pathValue)) return;
+  explorerDragExpand.path = pathValue;
+  explorerDragExpand.timer = setTimeout(() => {
+    explorerDragExpand.timer = null;
+    if (state.explorer.dropTarget !== pathValue || state.explorer.expanded.has(pathValue)) return;
+    void toggleExplorerDir(entry);
+  }, EXPLORER_DRAG_EXPAND_MS);
+}
+
+function autoScrollExplorerTree(event) {
+  const tree = els.explorerTree;
+  if (!tree?.getBoundingClientRect) return;
+  const rect = tree.getBoundingClientRect();
+  if (event.clientY < rect.top + EXPLORER_DRAG_SCROLL_EDGE) tree.scrollTop -= EXPLORER_DRAG_SCROLL_STEP;
+  else if (event.clientY > rect.bottom - EXPLORER_DRAG_SCROLL_EDGE) tree.scrollTop += EXPLORER_DRAG_SCROLL_STEP;
+}
+
+function explorerTreeDragOver(event) {
+  const kind = explorerDragKind(event);
+  if (!kind) return;
+  autoScrollExplorerTree(event);
+  const dir = explorerDropDirFor(event.target);
+  armExplorerDragExpand(event.target);
+  const label = dir === explorerCurrentDir() ? dir : baseRemoteName(dir);
+  if (kind === 'internal') {
+    const sources = (state.explorer.dragging?.entries || []).map((entry) => String(entry.path));
+    const rejection = sources.length ? explorerDropRejection(sources, dir) : '';
+    if (rejection) {
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+      setExplorerDropTarget(null);
+      setExplorerDragHint(rejection);
+      return;
+    }
+    const copy = explorerDropIsCopy(event);
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = copy ? 'copy' : 'move';
+    setExplorerDropTarget(dir);
+    const count = sources.length === 1 ? baseRemoteName(sources[0]) : `${sources.length} items`;
+    setExplorerDragHint(`${copy ? 'Copy' : 'Move'} ${count} to ${label}${copy ? '' : ' · hold Ctrl to copy'}`);
+    return;
+  }
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+  setExplorerDropTarget(dir);
+  setExplorerDragHint(`Upload to ${label}`);
 }
 
 function clearExplorerDropTargets() {
+  const hadHint = Boolean(state.explorer.dragHint);
   state.explorer.dragging = null;
-  els.explorerTree?.classList.remove('is-drop-target');
-  els.explorerTree?.querySelectorAll('.explorer-row.is-drop-target').forEach((el) => el.classList.remove('is-drop-target'));
+  state.explorer.dropTarget = null;
+  cancelExplorerDragExpand();
+  state.explorer.dragHint = '';
+  els.explorerTree?.classList?.remove('is-drop-target');
+  els.explorerTree?.querySelectorAll?.('.is-drop-target, .is-drop-zone, .is-drag-source')
+    ?.forEach((el) => el.classList.remove('is-drop-target', 'is-drop-zone', 'is-drag-source'));
+  if (hadHint && !state.explorer.busy) renderExplorerSelectionStatus();
+}
+
+// What was dropped, read synchronously: the DataTransfer is emptied once the
+// drop handler yields.
+function explorerDropSnapshot(event) {
+  const dt = event?.dataTransfer;
+  const files = Array.from(dt?.files || []);
+  let entries = [];
+  try {
+    entries = Array.from(dt?.items || [])
+      .filter((item) => item.kind === 'file')
+      .map((item) => (typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null));
+  } catch {
+    entries = [];
+  }
+  return { files, entries };
 }
 
 async function explorerDrop(event, targetDir) {
   event.preventDefault();
   event.stopPropagation();
-  const mode = event.ctrlKey || event.altKey ? 'copy' : 'move';
+  const snapshot = explorerDropSnapshot(event);
+  const target = captureExplorerSession();
+  if (!ensureExplorerSession(target)) { clearExplorerDropTargets(); return; }
+  const mode = explorerDropIsCopy(event) ? 'copy' : 'move';
   const internalPaths = readExplorerDragPaths(event);
-  const localPaths = internalPaths.length ? [] : await explorerDroppedLocalPaths(event);
+  if (!internalPaths) { clearExplorerDropTargets(); return; }
   clearExplorerDropTargets();
+  const localPaths = internalPaths.length ? [] : await explorerDroppedLocalPaths(snapshot);
+  if (!ensureExplorerSession(target)) return;
   if (internalPaths.length) {
     const dest = targetDir || explorerCurrentDir();
+    const rejection = explorerDropRejection(internalPaths, dest);
+    if (rejection) { setExplorerStatus(rejection, 'error'); return; }
     const moves = internalPaths
+      .filter((pathValue) => dest !== pathValue && !dest.startsWith(`${pathValue}/`))
       .map((pathValue) => ({ from: pathValue, to: joinRemotePath(dest, baseRemoteName(pathValue)) }))
       .filter((pair) => pair.from !== pair.to && parentRemotePath(pair.from) !== dest);
     if (!moves.length) { setExplorerStatus('Already in that folder.', 'error'); return; }
-    if (!(await confirmExplorerOverwrite(dest, moves.map((pair) => baseRemoteName(pair.to))))) return;
+    const confirmed = await confirmExplorerOverwrite(dest, moves.map((pair) => baseRemoteName(pair.to)));
+    if (!ensureExplorerSession(target) || !confirmed) return;
     const verb = mode === 'copy' ? 'copy' : 'move';
     const ok = await explorerRun(`${mode === 'copy' ? 'Copying' : 'Moving'} ${moves.length} item(s) to ${dest}…`, async () => {
       for (let index = 0; index < moves.length; index += 1) {
         const pair = moves[index];
         explorerProgress(index + 1, moves.length, mode === 'copy' ? 'Copying' : 'Moving', baseRemoteName(pair.to));
         await explorerSftp(verb, {
-          ...fxBuildBody().body,
+          ...explorerBuildBody().body,
           remotePath: pair.from,
           newPath: pair.to,
           recursive: true,
         }, 30 * 60 * 1000);
       }
-    });
+    }, target);
     if (!ok) return;
     if (mode === 'move') {
       moves.forEach((pair) => {
@@ -18412,15 +19365,15 @@ async function explorerDrop(event, targetDir) {
     }
     showEditorToast(`${mode === 'copy' ? 'Copied' : 'Moved'} ${moves.length} item(s) to ${dest}.`, 'success');
     state.explorer.selectedPaths = new Set(moves.map((pair) => pair.to));
-    await explorerRefreshAfter([dest, ...moves.map((pair) => pair.from)]);
-    renderExplorerSelectionStatus();
+    await explorerRefreshAfter([dest, ...moves.map((pair) => pair.from)], target);
+    if (explorerSessionMatches(target)) renderExplorerSelectionStatus();
     return;
   }
   if (localPaths.length) {
     // Dropped from the OS file manager: directories come along recursively.
-    const dirs = await (window.probexDesktop?.statPaths
-      ? window.probexDesktop.statPaths(localPaths)
-      : Promise.resolve([]));
+    const dirs = await explorerStatLocalPaths(localPaths);
+    if (!dirs) return;
+    if (!ensureExplorerSession(target)) return;
     const isDir = new Map(dirs.map((stat) => [stat.path, Boolean(stat.isDir)]));
     const remoteDir = targetDir || explorerCurrentDir();
     const recursive = localPaths.some((pathValue) => isDir.get(pathValue));
@@ -18429,29 +19382,37 @@ async function explorerDrop(event, targetDir) {
       // and directories flat.
       const filePaths = localPaths.filter((pathValue) => !isDir.get(pathValue));
       const dirPaths = localPaths.filter((pathValue) => isDir.get(pathValue));
-      if (filePaths.length && !(await explorerUploadPaths(filePaths, remoteDir, false))) return;
-      if (dirPaths.length) await explorerUploadPaths(dirPaths, remoteDir, true);
+      if (filePaths.length && !(await explorerUploadPaths(filePaths, remoteDir, false, target))) return;
+      if (dirPaths.length) await explorerUploadPaths(dirPaths, remoteDir, true, target);
       return;
     }
-    await explorerUploadPaths(localPaths, remoteDir, false);
+    await explorerUploadPaths(localPaths, remoteDir, false, target);
   }
 }
 
-async function explorerDroppedLocalPaths(event) {
-  const files = Array.from(event.dataTransfer?.files || []);
-  if (!files.length) return [];
-  const direct = files
-    .map((file) => (window.probexDesktop?.getPathForFile ? window.probexDesktop.getPathForFile(file) : ''));
-  if (direct.every(Boolean)) return direct;
+async function explorerDroppedLocalPaths(snapshot) {
+  const files = snapshot?.files || [];
+  const entries = snapshot?.entries || [];
+  if (!files.length && !entries.some(Boolean)) return [];
+  const desktop = window.probexDesktop;
+  const direct = files.map((file) => (desktop?.getPathForFile ? desktop.getPathForFile(file) : ''));
+  if (files.length && direct.every(Boolean)) return direct;
   // A webview that does not expose the OS path of a dropped file (Tauri) hands
   // the bytes to the core instead, which stages a local copy to upload from.
-  if (window.probexDesktop?.stageDroppedFiles) {
-    try {
-      const staged = await window.probexDesktop.stageDroppedFiles(files.filter((_, i) => !direct[i]));
-      return [...direct.filter(Boolean), ...staged.filter(Boolean)];
-    } catch (error) {
-      setExplorerStatus(`Cannot read dropped file: ${error?.message || error}`, 'error');
+  // Folders only come through as FileSystemEntry trees, so those are walked.
+  try {
+    if (desktop?.stageDroppedEntries && entries.length && entries.every(Boolean)) {
+      setExplorerStatus(`Reading ${entries.length} dropped item(s)…`, 'busy');
+      const staged = await desktop.stageDroppedEntries(entries);
+      return staged.filter(Boolean);
     }
+    if (desktop?.stageDroppedFiles) {
+      const staged = await desktop.stageDroppedFiles(files.filter((_, i) => !direct[i]));
+      return [...direct.filter(Boolean), ...staged.filter(Boolean)];
+    }
+  } catch (error) {
+    setExplorerStatus(`Cannot read dropped item: ${error?.message || error}`, 'error');
+    return [];
   }
   return direct.filter(Boolean);
 }
@@ -18459,29 +19420,32 @@ async function explorerDroppedLocalPaths(event) {
 function bindExplorerDropZone() {
   const tree = els.explorerTree;
   if (!tree) return;
-  tree.addEventListener('dragover', (event) => {
-    // A row's own handler owns drags over it; this one is for the blank areas
-    // of the tree, which drop into the folder being browsed.
-    if (event.target?.closest?.('.explorer-row')) return;
-    if (state.explorer.dragging) {
-      explorerDragOver(event, explorerCurrentDir());
-      return;
-    }
-    if (!event.dataTransfer?.types?.includes('Files')) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = 'copy';
-    tree.classList.add('is-drop-target');
+  tree.addEventListener('dragenter', (event) => {
+    if (explorerDragKind(event)) event.preventDefault();
   });
+  tree.addEventListener('dragover', explorerTreeDragOver);
   tree.addEventListener('dragleave', (event) => {
     if (event.relatedTarget && tree.contains(event.relatedTarget)) return;
-    tree.classList.remove('is-drop-target');
+    // WebKit reports no relatedTarget for moves between children, so the
+    // pointer position decides whether the drag really left the tree.
+    if (!event.relatedTarget) {
+      const rect = tree.getBoundingClientRect();
+      if (event.clientX > rect.left && event.clientX < rect.right
+        && event.clientY > rect.top && event.clientY < rect.bottom) return;
+    }
+    setExplorerDropTarget(null);
+    cancelExplorerDragExpand();
+    setExplorerDragHint('');
+    if (!state.explorer.busy) renderExplorerSelectionStatus();
   });
   tree.addEventListener('drop', (event) => {
-    tree.classList.remove('is-drop-target');
-    const target = event.target?.closest?.('.explorer-row.is-dir');
-    if (target) return; // the row's own handler owns this drop
-    void explorerDrop(event, explorerCurrentDir());
+    void explorerDrop(event, explorerDropDirFor(event.target));
   });
+  // The source row may be re-rendered away mid-drag (a folder springing
+  // open), and then its own dragend never reaches the tree.
+  document.addEventListener('dragend', () => {
+    if (state.explorer.dragging || state.explorer.dropTarget) clearExplorerDropTargets();
+  }, true);
   tree.addEventListener('contextmenu', (event) => {
     if (event.target?.closest?.('.explorer-row')) return; // rows have their own menu
     event.preventDefault();
@@ -18494,19 +19458,24 @@ function bindExplorerDropZone() {
 // ═══════════════════════════════════════════════════════════════
 
 function editorBuildBody() {
-  setFxProto('sftp');
-  return fxBuildBody();
+  return { proto: 'sftp', body: { ...(state.editor.target || {}) } };
+}
+
+function sameEditorTarget(left, right) {
+  return ['host', 'port', 'username', 'password', 'keyFile', 'sshSessionId', 'strictHostKeyChecking', 'requireSshSession']
+    .every((key) => left?.[key] === right?.[key]);
 }
 
 function renderEditorChrome(note = '') {
   if (els.editorPath) {
     els.editorPath.textContent = state.editor.path || 'No file open';
-    els.editorPath.title = state.editor.path || '';
+    els.editorPath.title = (state.editor.local && state.editor.localTitle) || state.editor.path || '';
   }
   let status = note;
   if (!status) {
     if (state.editor.loading) status = 'Loading…';
     else if (!state.editor.open) status = '';
+    else if (state.editor.local) status = state.editor.localNote || 'Read-only local file';
     else if (state.editor.dirty) status = 'Unsaved changes';
     else status = 'Saved';
   }
@@ -18516,21 +19485,42 @@ function renderEditorChrome(note = '') {
     els.editorStatus.classList.toggle('is-loading', state.editor.loading);
     els.editorStatus.classList.toggle('is-error', /fail|error/i.test(status));
   }
-  if (els.editorSaveBtn) els.editorSaveBtn.disabled = !state.editor.open || state.editor.loading;
-  if (els.editorReloadBtn) els.editorReloadBtn.disabled = !state.editor.open || state.editor.loading;
+  const remoteActionsOff = !state.editor.open || state.editor.loading || state.editor.local;
+  if (els.editorSaveBtn) els.editorSaveBtn.disabled = remoteActionsOff;
+  if (els.editorReloadBtn) els.editorReloadBtn.disabled = remoteActionsOff;
   const hasContent = state.editor.open && !state.editor.loading;
+  const showViewer = hasContent && state.editor.local;
   if (els.editorEmpty) els.editorEmpty.classList.toggle('hidden', hasContent);
-  if (els.editorTextarea) els.editorTextarea.classList.toggle('hidden', !hasContent);
+  if (els.editorTextarea) els.editorTextarea.classList.toggle('hidden', !hasContent || showViewer);
+  if (els.editorLogViewer) els.editorLogViewer.classList.toggle('hidden', !showViewer);
+  if (showViewer) renderEditorLogRows();
 }
 
-async function openFileInEditor(remotePath) {
+async function openFileInEditor(remotePath, targetOverride = null) {
   const pathValue = String(remotePath || '').trim();
   if (!pathValue) return;
-  if (state.editor.open && state.editor.dirty && state.editor.path !== pathValue) {
+  let target;
+  try {
+    target = targetOverride || explorerBuildBody();
+  } catch (error) {
+    setExplorerStatus(String(error?.message || error), 'error');
+    return;
+  }
+  if (target.proto !== 'sftp' || !target.body?.host) {
+    setExplorerStatus('No SSH/SFTP target configured to read this file.', 'error');
+    return;
+  }
+  if (state.editor.open && state.editor.dirty
+    && (state.editor.path !== pathValue || !sameEditorTarget(state.editor.target, target.body))) {
     if (!confirm(`Discard unsaved changes to ${state.editor.path}?`)) return;
   }
+  const requestId = ++state.editor.requestId;
   state.editor.open = true;
+  state.editor.local = false;
+  state.editor.localNote = '';
+  state.editor.log = null;
   state.editor.path = pathValue;
+  state.editor.target = { ...target.body };
   state.editor.content = '';
   state.editor.savedContent = '';
   state.editor.dirty = false;
@@ -18547,6 +19537,7 @@ async function openFileInEditor(remotePath) {
   body.remotePath = pathValue;
   try {
     const result = await requestJsonWithTimeout('/api/sftp/read', { method: 'POST', body }, 22000);
+    if (requestId !== state.editor.requestId) return;
     state.editor.content = result.content ?? '';
     state.editor.savedContent = state.editor.content;
     if (els.editorTextarea) els.editorTextarea.value = state.editor.content;
@@ -18554,13 +19545,405 @@ async function openFileInEditor(remotePath) {
     renderEditorChrome();
     if (els.editorTextarea) els.editorTextarea.focus();
   } catch (err) {
+    if (requestId !== state.editor.requestId) return;
     state.editor.loading = false;
     renderEditorChrome(`Open failed: ${editorErrorMessage(err)}`);
   }
 }
 
+// Dropped local files are streamed into a line array and shown by a virtual
+// viewer, so only the rows on screen exist in the DOM. Mutable for tests.
+const editorLocalLimits = {
+  maxBytes: 256 * 1024 * 1024,
+  chunkBytes: 4 * 1024 * 1024,
+  // Beyond this a row is clipped on screen; search still sees the whole line.
+  maxRenderChars: 4000,
+};
+const EDITOR_LOG_ROW_PX = 18;
+// Browsers cap element heights (~33M px in Chromium); past this the scrollbar
+// maps proportionally onto the line range instead of one pixel per pixel.
+const EDITOR_LOG_MAX_SCROLL_PX = 8_000_000;
+
+function emptyEditorLog() {
+  return { lines: [], encoding: 'utf-8', query: '', caseSensitive: false, matches: [], current: -1, focusLine: -1 };
+}
+
+function formatEditorBytes(bytes) {
+  const value = Number(bytes) || 0;
+  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  if (value >= 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${value} B`;
+}
+
+// Most bytes are control characters other than tab/CR/LF/ESC: not a log.
+function looksBinary(bytes) {
+  const sample = bytes.subarray(0, 64 * 1024);
+  if (!sample.length) return false;
+  let control = 0;
+  for (const byte of sample) {
+    if (byte < 0x20 && byte !== 0x09 && byte !== 0x0a && byte !== 0x0d && byte !== 0x1b) control += 1;
+  }
+  return control / sample.length > 0.3;
+}
+
+// UTF-8 unless the head is not valid UTF-8, which for module logs means GBK.
+function detectLogEncoding(bytes) {
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, 256 * 1024), { stream: true });
+    return 'utf-8';
+  } catch {
+    try { new TextDecoder('gb18030'); return 'gb18030'; } catch { return 'utf-8'; }
+  }
+}
+
+function cleanLogText(text) {
+  return String(text || '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[@-Z\\-_]/g, '')
+    .replace(/\r+\n/g, '\n')
+    .replace(/\n\r/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+}
+
+// A capture's lines.jsonl record ({"line","ts","text"}) as "[ts] text".
+function captureRecordText(row) {
+  let record;
+  try { record = JSON.parse(row); } catch { return null; }
+  if (!record || typeof record !== 'object' || typeof record.text !== 'string') return null;
+  return record.ts ? `[${record.ts}] ${record.text}` : record.text;
+}
+
+// Splits decoded text into display lines. `push(text)` gets more text,
+// `finish(truncated)` flushes the tail.
+function createLogLineSink(fileName) {
+  const lines = [];
+  const jsonl = /\.jsonl$/i.test(fileName);
+  let carry = '';
+  const pushRaw = (raw) => {
+    if (jsonl) {
+      if (!raw.trim()) return;
+      const formatted = captureRecordText(raw);
+      if (formatted !== null) { lines.push(formatted); return; }
+    }
+    const cleaned = cleanLogText(raw.replace(/^\r+|\r+$/g, ''));
+    for (const line of cleaned.split('\n')) lines.push(line);
+  };
+  return {
+    lines,
+    push(text) {
+      carry += text;
+      const parts = carry.split('\n');
+      carry = parts.pop();
+      for (const part of parts) pushRaw(part);
+    },
+    finish(truncated) {
+      // A cut file may end mid-record; a complete one ends mid-line at most.
+      if (carry && !(truncated && jsonl)) pushRaw(carry);
+      carry = '';
+    },
+  };
+}
+
+async function openLocalFileInEditor(file) {
+  if (!file) return;
+  if (state.editor.open && state.editor.dirty) {
+    if (!confirm(`Discard unsaved changes to ${state.editor.path}?`)) return;
+  }
+  const requestId = ++state.editor.requestId;
+  const name = String(file.name || 'dropped file');
+  const size = Number(file.size) || 0;
+  state.editor.open = true;
+  state.editor.local = true;
+  state.editor.localNote = '';
+  state.editor.localTitle = `Local file: ${name} (${formatEditorBytes(size)})`;
+  state.editor.path = name;
+  state.editor.target = null;
+  state.editor.content = '';
+  state.editor.savedContent = '';
+  state.editor.dirty = false;
+  state.editor.loading = true;
+  state.editor.log = emptyEditorLog();
+  if (els.editorTextarea) els.editorTextarea.value = '';
+  setActiveTab('editor');
+  renderEditorChrome();
+  const fail = (message) => {
+    state.editor.loading = false;
+    state.editor.open = false;
+    state.editor.local = false;
+    state.editor.path = '';
+    state.editor.log = emptyEditorLog();
+    renderEditorChrome(message);
+  };
+  try {
+    const limit = editorLocalLimits.maxBytes;
+    const truncated = size > limit;
+    const readable = Math.min(size, limit);
+    const sink = createLogLineSink(name);
+    let decoder = null;
+    for (let offset = 0; offset < readable || (offset === 0 && readable === 0); ) {
+      const end = Math.min(readable, offset + editorLocalLimits.chunkBytes);
+      const bytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+      if (requestId !== state.editor.requestId) return;
+      if (!decoder) {
+        if (looksBinary(bytes)) {
+          fail(`Open failed: ${name} is a binary file, not a text log.`);
+          return;
+        }
+        state.editor.log.encoding = detectLogEncoding(bytes);
+        decoder = new TextDecoder(state.editor.log.encoding, { fatal: false });
+      }
+      offset = end;
+      sink.push(decoder.decode(bytes, { stream: offset < readable }));
+      if (readable > editorLocalLimits.chunkBytes) {
+        renderEditorChrome(`Loading… ${Math.floor((offset / readable) * 100)}%`);
+      }
+      if (offset >= readable) break;
+    }
+    sink.finish(truncated);
+    const lines = sink.lines;
+    if (!truncated && lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+    state.editor.log.lines = lines;
+    state.editor.loading = false;
+    const encoding = state.editor.log.encoding === 'utf-8' ? '' : ` · ${state.editor.log.encoding.toUpperCase()}`;
+    state.editor.localNote = truncated
+      ? `Read-only · first ${formatEditorBytes(limit)} of ${formatEditorBytes(size)}${encoding}`
+      : `Read-only · ${lines.length.toLocaleString('en-US')} lines${encoding}`;
+    if (els.editorLogSearch) els.editorLogSearch.value = '';
+    if (els.editorLogGoto) els.editorLogGoto.value = '';
+    renderEditorChrome();
+    // Reset once visible: a hidden scroller ignores scrollTop and keeps the last file's offset.
+    if (els.editorLogScroll) els.editorLogScroll.scrollTop = 0;
+    renderEditorLogRows();
+    updateEditorLogSearchUi();
+    els.editorLogScroll?.focus?.();
+  } catch (err) {
+    if (requestId !== state.editor.requestId) return;
+    fail(`Open failed: ${String(err?.message || err)}`);
+  }
+}
+
+// ── Virtual log viewer ───────────────────────────────────────────────
+
+function editorLogGeometry() {
+  const lines = state.editor.log?.lines || [];
+  const viewport = Math.max(EDITOR_LOG_ROW_PX, Number(els.editorLogScroll?.clientHeight) || 600);
+  const total = lines.length * EDITOR_LOG_ROW_PX;
+  const spacer = Math.min(total, EDITOR_LOG_MAX_SCROLL_PX);
+  const maxReal = Math.max(0, spacer - viewport);
+  const maxVirtual = Math.max(0, total - viewport);
+  return { viewport, total, spacer, maxReal, maxVirtual };
+}
+
+function editorLogVirtualTop(geometry = editorLogGeometry()) {
+  const scrollTop = Number(els.editorLogScroll?.scrollTop) || 0;
+  if (geometry.maxReal <= 0) return 0;
+  return Math.min(geometry.maxVirtual, (scrollTop / geometry.maxReal) * geometry.maxVirtual);
+}
+
+function editorLogFirstVisibleLine() {
+  return Math.floor(editorLogVirtualTop() / EDITOR_LOG_ROW_PX);
+}
+
+function highlightLogLine(text, query, caseSensitive) {
+  if (!query) return escapeHtml(text);
+  const hay = caseSensitive ? text : text.toLowerCase();
+  const needle = caseSensitive ? query : query.toLowerCase();
+  let out = '';
+  let from = 0;
+  for (let at = hay.indexOf(needle); at >= 0; at = hay.indexOf(needle, at + needle.length)) {
+    out += `${escapeHtml(text.slice(from, at))}<mark>${escapeHtml(text.slice(at, at + needle.length))}</mark>`;
+    from = at + needle.length;
+  }
+  return out + escapeHtml(text.slice(from));
+}
+
+function renderEditorLogRows() {
+  const log = state.editor.log;
+  const rowsEl = els.editorLogRows;
+  if (!log || !rowsEl) return;
+  const geometry = editorLogGeometry();
+  if (els.editorLogSpacer) els.editorLogSpacer.style.height = `${geometry.spacer}px`;
+  const virtualTop = editorLogVirtualTop(geometry);
+  const first = Math.floor(virtualTop / EDITOR_LOG_ROW_PX);
+  const offset = virtualTop - first * EDITOR_LOG_ROW_PX;
+  const count = Math.ceil(geometry.viewport / EDITOR_LOG_ROW_PX) + 2;
+  const last = Math.min(log.lines.length, first + count);
+  const scrollTop = Number(els.editorLogScroll?.scrollTop) || 0;
+  const digits = String(log.lines.length || 1).length;
+  rowsEl.style.transform = `translateY(${scrollTop - offset}px)`;
+  rowsEl.style.setProperty?.('--editor-log-gutter', `${digits + 1}ch`);
+  const query = log.query;
+  let html = '';
+  for (let index = first; index < last; index += 1) {
+    const full = log.lines[index];
+    const clipped = full.length > editorLocalLimits.maxRenderChars;
+    const text = clipped ? full.slice(0, editorLocalLimits.maxRenderChars) : full;
+    const classes = ['editor-log-row'];
+    if (index === log.focusLine) classes.push('is-current');
+    html += `<div class="${classes.join(' ')}" data-line="${index + 1}">`
+      + `<span class="editor-log-gutter">${index + 1}</span>`
+      + `<span class="editor-log-text">${highlightLogLine(text, query, log.caseSensitive)}${clipped ? '<span class="editor-log-clip">…</span>' : ''}</span></div>`;
+  }
+  rowsEl.innerHTML = html;
+}
+
+// Scroll so 0-based `index` sits in the middle of the viewport.
+function scrollEditorLogToLine(index) {
+  const log = state.editor.log;
+  if (!log?.lines.length) return;
+  const line = Math.max(0, Math.min(log.lines.length - 1, Math.floor(index)));
+  log.focusLine = line;
+  const geometry = editorLogGeometry();
+  const wanted = line * EDITOR_LOG_ROW_PX - (geometry.viewport - EDITOR_LOG_ROW_PX) / 2;
+  const virtual = Math.max(0, Math.min(geometry.maxVirtual, wanted));
+  if (els.editorLogScroll) {
+    els.editorLogScroll.scrollTop = geometry.maxVirtual > 0 ? (virtual / geometry.maxVirtual) * geometry.maxReal : 0;
+  }
+  renderEditorLogRows();
+}
+
+function runEditorLogSearch() {
+  const log = state.editor.log;
+  if (!log) return;
+  log.query = String(els.editorLogSearch?.value || '');
+  log.caseSensitive = Boolean(els.editorLogCase?.checked);
+  log.matches = [];
+  log.current = -1;
+  if (log.query) {
+    const needle = log.caseSensitive ? log.query : log.query.toLowerCase();
+    for (let index = 0; index < log.lines.length; index += 1) {
+      const line = log.caseSensitive ? log.lines[index] : log.lines[index].toLowerCase();
+      if (line.includes(needle)) log.matches.push(index);
+    }
+  }
+  if (log.matches.length) {
+    // Start from the first hit at or below what is on screen.
+    const top = editorLogFirstVisibleLine();
+    const next = log.matches.findIndex((line) => line >= top);
+    log.current = next >= 0 ? next : 0;
+    scrollEditorLogToLine(log.matches[log.current]);
+  } else {
+    renderEditorLogRows();
+  }
+  updateEditorLogSearchUi();
+}
+
+function stepEditorLogMatch(direction) {
+  const log = state.editor.log;
+  if (!log) return;
+  if (String(els.editorLogSearch?.value || '') !== log.query
+    || Boolean(els.editorLogCase?.checked) !== log.caseSensitive) {
+    runEditorLogSearch();
+    return;
+  }
+  if (!log.matches.length) return;
+  log.current = (log.current + direction + log.matches.length) % log.matches.length;
+  scrollEditorLogToLine(log.matches[log.current]);
+  updateEditorLogSearchUi();
+}
+
+function updateEditorLogSearchUi() {
+  const log = state.editor.log;
+  if (!els.editorLogCount) return;
+  if (!log?.query) els.editorLogCount.textContent = '';
+  else if (!log.matches.length) els.editorLogCount.textContent = 'No matches';
+  else els.editorLogCount.textContent = `${log.current + 1} / ${log.matches.length.toLocaleString('en-US')}`;
+  els.editorLogCount.classList?.toggle('is-error', Boolean(log?.query) && !log.matches.length);
+}
+
+function goToEditorLogLine() {
+  const log = state.editor.log;
+  const value = parseInt(String(els.editorLogGoto?.value || '').replace(/[,\s]/g, ''), 10);
+  if (!log?.lines.length || !Number.isFinite(value)) return;
+  scrollEditorLogToLine(value - 1);
+}
+
+function editorLogViewerActive() {
+  return Boolean(state.activeTab === 'editor' && state.editor.open && state.editor.local && !state.editor.loading);
+}
+
+function focusEditorLogInput(input) {
+  input?.focus?.();
+  input?.select?.();
+}
+
+function bindEditorLogViewer() {
+  let frame = 0;
+  els.editorLogScroll?.addEventListener('scroll', () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => { frame = 0; renderEditorLogRows(); }) || 0;
+    if (!frame) renderEditorLogRows();
+  });
+  let searchTimer = 0;
+  els.editorLogSearch?.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(runEditorLogSearch, 250);
+  });
+  els.editorLogSearch?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      clearTimeout(searchTimer);
+      stepEditorLogMatch(event.shiftKey ? -1 : 1);
+    } else if (event.key === 'Escape') {
+      els.editorLogScroll?.focus?.();
+    }
+  });
+  els.editorLogCase?.addEventListener('change', runEditorLogSearch);
+  els.editorLogPrev?.addEventListener('click', () => stepEditorLogMatch(-1));
+  els.editorLogNext?.addEventListener('click', () => stepEditorLogMatch(1));
+  els.editorLogGoto?.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    goToEditorLogLine();
+  });
+  if (typeof ResizeObserver === 'function' && els.editorLogScroll) {
+    new ResizeObserver(() => { if (editorLogViewerActive()) renderEditorLogRows(); }).observe(els.editorLogScroll);
+  }
+}
+
+function editorDragHasFiles(event) {
+  const types = event?.dataTransfer?.types;
+  return Boolean(types && Array.from(types).includes('Files'));
+}
+
+function bindEditorDropZone() {
+  const stage = els.editorStage;
+  if (!stage) return;
+  const setActive = (on) => stage.classList.toggle('is-drop-target', on);
+  stage.addEventListener('dragenter', (event) => {
+    if (!editorDragHasFiles(event)) return;
+    event.preventDefault();
+    setActive(true);
+  });
+  stage.addEventListener('dragover', (event) => {
+    if (!editorDragHasFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+    setActive(true);
+  });
+  stage.addEventListener('dragleave', (event) => {
+    if (event.relatedTarget && stage.contains(event.relatedTarget)) return;
+    // WebKit reports no relatedTarget for moves between children.
+    if (!event.relatedTarget && typeof stage.getBoundingClientRect === 'function') {
+      const rect = stage.getBoundingClientRect();
+      if (event.clientX > rect.left && event.clientX < rect.right
+        && event.clientY > rect.top && event.clientY < rect.bottom) return;
+    }
+    setActive(false);
+  });
+  stage.addEventListener('drop', (event) => {
+    if (!editorDragHasFiles(event)) return;
+    event.preventDefault();
+    setActive(false);
+    const file = event.dataTransfer?.files?.[0];
+    if (file) void openLocalFileInEditor(file);
+  });
+}
+
 function markEditorDirty() {
-  if (!state.editor.open) return;
+  if (!state.editor.open || state.editor.local) return;
   state.editor.content = els.editorTextarea ? els.editorTextarea.value : '';
   state.editor.dirty = state.editor.content !== state.editor.savedContent;
   renderEditorChrome();
@@ -18571,7 +19954,12 @@ function closeEditor() {
     if (!confirm(`Discard unsaved changes to ${state.editor.path || 'file'}?`)) return;
   }
   state.editor.open = false;
+  state.editor.requestId++;
+  state.editor.local = false;
+  state.editor.localNote = '';
+  state.editor.log = null;
   state.editor.path = '';
+  state.editor.target = null;
   state.editor.content = '';
   state.editor.savedContent = '';
   state.editor.dirty = false;
@@ -18581,9 +19969,10 @@ function closeEditor() {
 }
 
 async function saveEditorFile() {
-  if (!state.editor.open) return;
+  if (!state.editor.open || state.editor.local) return;
   const pathValue = state.editor.path;
   if (!pathValue) return;
+  const requestId = state.editor.requestId;
   state.editor.content = els.editorTextarea ? els.editorTextarea.value : '';
   const { proto, body } = editorBuildBody();
   if (proto !== 'sftp' || !body.host) {
@@ -18596,22 +19985,24 @@ async function saveEditorFile() {
   renderEditorChrome('Saving…');
   try {
     await requestJsonWithTimeout('/api/sftp/write', { method: 'POST', body }, 30000);
-    state.editor.savedContent = state.editor.content;
+    if (requestId !== state.editor.requestId) return;
+    state.editor.savedContent = body.content;
     state.editor.dirty = false;
     state.editor.loading = false;
     renderEditorChrome();
   } catch (err) {
+    if (requestId !== state.editor.requestId) return;
     state.editor.loading = false;
     renderEditorChrome(`Save failed: ${editorErrorMessage(err)}`);
   }
 }
 
 async function reloadEditorFile() {
-  if (!state.editor.open || !state.editor.path) return;
+  if (!state.editor.open || !state.editor.path || state.editor.local) return;
   if (state.editor.dirty) {
     if (!confirm(`Discard unsaved changes to ${state.editor.path}?`)) return;
   }
-  await openFileInEditor(state.editor.path);
+  await openFileInEditor(state.editor.path, editorBuildBody());
 }
 
 function editorErrorMessage(err) {
@@ -18638,38 +20029,114 @@ function setFxProto(proto) {
 }
 
 function updateFxConnectionStatus(note = '') {
+  if (els.fxConnectionMode) {
+    els.fxConnectionMode.textContent = state.fileTransfer.mode === 'ssh' ? 'Active SSH' : 'Manual target';
+  }
   if (!els.fxConnectionLabel) return;
-  const proto = fxProto().toUpperCase();
-  const host = (els.fxHost?.value || '').trim();
-  const port = els.fxPort?.value || (proto === 'SFTP' ? '22' : '21');
-  const user = (els.fxUser?.value || '').trim();
-  if (!host) {
+  const { proto, body } = fxBuildBody();
+  if (!body.host) {
     els.fxConnectionLabel.textContent = note || 'No remote target selected.';
+    els.fxConnectionLabel.title = els.fxConnectionLabel.textContent;
     return;
   }
-  const target = `${proto.toLowerCase()}://${user ? user + '@' : ''}${host}:${port}`;
+  const target = fxTargetLabel(proto, body);
   els.fxConnectionLabel.textContent = note ? `${target} · ${note}` : target;
+  els.fxConnectionLabel.title = els.fxConnectionLabel.textContent;
+}
+
+function fxTargetLabel(proto, body) {
+  return `${proto}://${body.username ? `${body.username}@` : ''}${body.host}:${body.port}`;
+}
+
+function fxTargetError(proto, body) {
+  if (!body.host) return 'Please enter a host.';
+  if (!Number.isInteger(body.port) || body.port < 1 || body.port > 65535) {
+    return 'Port must be between 1 and 65535.';
+  }
+  if (state.fileTransfer.mode === 'ssh') {
+    const session = (state.sessionsCache || []).find((item) => item.sessionId === body.sshSessionId);
+    if (proto !== 'sftp' || !isConnectedSsh(session) || session.fileTransferReady === false) {
+      return 'The selected SSH session is not available for file transfer.';
+    }
+    if (body.host !== session.host || body.port !== Number(session.sshPort || 22)
+      || body.username !== (session.username || '')) {
+      return 'The selected SSH session does not match the requested target.';
+    }
+  }
+  return '';
+}
+
+function onFxTargetEdited() {
+  state.fileTransfer.mode = 'manual';
+  state.fileTransferSshSessionId = '';
+  resetFxTargetView();
+  updateFxConnectionStatus();
+}
+
+function invalidateFxPath(message) {
+  state.fileTransfer.browseId++;
+  state.fileTransfer.listedPath = '';
+  renderFxTree([], message);
+}
+
+function resetFxTargetView(message = 'Connect and refresh to browse remote files.') {
+  const fx = state.fileTransfer;
+  fx.revision++;
+  fx.browseId++;
+  fx.listedPath = '';
+  fx.selectedPath = '';
+  fx.suggestedUploadRemote = '';
+  if (els.fxCurrentPath) els.fxCurrentPath.value = '.';
+  if (els.fxListPath) els.fxListPath.value = '.';
+  if (els.fxFilter) els.fxFilter.value = '';
+  if (els.fxUploadRemote) els.fxUploadRemote.value = '';
+  if (els.fxDownloadRemote) els.fxDownloadRemote.value = '';
+  if (els.fxDownloadLocal) els.fxDownloadLocal.value = '';
+  if (els.fxDeleteRemote) els.fxDeleteRemote.value = '';
+  [els.fxListOutput, els.fxUploadOutput, els.fxDownloadOutput, els.fxDeleteOutput].forEach((el) => {
+    if (!el) return;
+    el.textContent = '';
+    el.classList.add('hidden');
+  });
+  renderFxTree([], message);
+  suggestFxUploadPath();
 }
 
 async function fxBrowse(pathOverride = null) {
+  const requestId = ++state.fileTransfer.browseId;
   const { proto, body } = fxBuildBody();
-  if (!body.host) {
-    renderFxTree([], 'Please enter a host.');
+  const targetError = fxTargetError(proto, body);
+  if (targetError) {
+    renderFxTree([], targetError);
+    showFxOutput(els.fxListOutput, targetError, 'error');
     return;
   }
   const pathValue = pathOverride ?? (els.fxCurrentPath?.value || els.fxListPath?.value || '.');
   body.path = String(pathValue || '.').trim() || '.';
+  if (state.fileTransfer.listedPath !== body.path && els.fxFilter) els.fxFilter.value = '';
+  state.fileTransfer.listedPath = '';
   if (els.fxCurrentPath) els.fxCurrentPath.value = body.path;
   if (els.fxListPath) els.fxListPath.value = body.path;
   renderFxTree([], 'Loading...');
   try {
-    const result = await requestJson(`/api/${proto}/list`, { method: 'POST', body });
+    const result = await requestJsonWithTimeout(`/api/${proto}/list`, {
+      method: 'POST',
+      body,
+      timeoutMessage: 'Directory listing timed out. Check the target and network.',
+    }, 22000);
+    if (requestId !== state.fileTransfer.browseId) return;
+    if (!Array.isArray(result.entries)) throw new Error('The server returned an invalid directory listing.');
     if (els.fxCurrentPath) els.fxCurrentPath.value = result.path || body.path;
     if (els.fxListPath) els.fxListPath.value = result.path || body.path;
-    renderFxTree(result.entries || [], '');
-    showFxOutput(els.fxListOutput, formatFxListing(result.entries || []));
+    state.fileTransfer.listedPath = result.path || body.path;
+    renderFxTree(result.entries, '');
+    showFxOutput(els.fxListOutput, formatFxListing(result.entries));
+    suggestFxUploadPath();
   } catch (err) {
-    renderFxTree([], `Error: ${err.message}`);
+    if (requestId !== state.fileTransfer.browseId) return;
+    const message = `Error: ${err.message}`;
+    renderFxTree([], localizeFxOutput(message));
+    showFxOutput(els.fxListOutput, message, 'error');
   }
 }
 
@@ -18679,15 +20146,18 @@ function fxBrowseParent() {
 }
 
 async function fxList() {
-  const { proto, body } = fxBuildBody();
-  if (!body.host) { showFxOutput(els.fxListOutput, 'Please enter a host.'); return; }
-  body.path = (els.fxListPath?.value || '').trim() || '.';
-  try {
-    const result = await requestJsonWithTimeout(`/api/${proto}/list`, { method: 'POST', body }, 22000);
-    if (els.fxCurrentPath) els.fxCurrentPath.value = result.path || body.path;
-    renderFxTree(result.entries || [], '');
-    showFxOutput(els.fxListOutput, formatFxListing(result.entries || []));
-  } catch (err) { showFxOutput(els.fxListOutput, `Error: ${err.message}`); }
+  await fxBrowse((els.fxListPath?.value || '').trim() || '.');
+}
+
+function suggestFxUploadPath() {
+  if (!els.fxUploadRemote) return;
+  const current = els.fxUploadRemote.value.trim();
+  if (current && current !== state.fileTransfer.suggestedUploadRemote) return;
+  const filename = baseLocalName((els.fxUploadLocal?.value || '').trim());
+  const directory = (els.fxCurrentPath?.value || '.').trim() || '.';
+  const suggested = filename ? joinRemotePath(directory, filename) : '';
+  els.fxUploadRemote.value = suggested;
+  state.fileTransfer.suggestedUploadRemote = suggested;
 }
 
 async function chooseUploadLocalFile() {
@@ -18695,18 +20165,18 @@ async function chooseUploadLocalFile() {
     els.fxUploadLocal?.focus();
     return;
   }
-  const result = await window.probexDesktop.showOpenDialog({
-    title: 'Choose File to Upload',
-    properties: ['openFile'],
-    filters: [{ name: 'All Files', extensions: ['*'] }],
-  });
-  const filePath = result?.filePaths?.[0] || '';
-  if (!filePath) return;
-  if (els.fxUploadLocal) els.fxUploadLocal.value = filePath;
-  const filename = baseLocalName(filePath);
-  const currentPath = (els.fxCurrentPath?.value || els.fxListPath?.value || '.').trim() || '.';
-  if (filename && els.fxUploadRemote && !els.fxUploadRemote.value.trim()) {
-    els.fxUploadRemote.value = joinRemotePath(currentPath, filename);
+  try {
+    const result = await window.probexDesktop.showOpenDialog({
+      title: 'Choose File to Upload',
+      properties: ['openFile'],
+      filters: [{ name: 'All Files', extensions: ['*'] }],
+    });
+    const filePath = result?.filePaths?.[0] || '';
+    if (!filePath) return;
+    if (els.fxUploadLocal) els.fxUploadLocal.value = filePath;
+    suggestFxUploadPath();
+  } catch (error) {
+    showFxOutput(els.fxUploadOutput, `Error: ${error.message}`, 'error');
   }
 }
 
@@ -18716,103 +20186,307 @@ async function chooseDownloadLocalFile() {
     els.fxDownloadLocal?.focus();
     return;
   }
-  const result = await window.probexDesktop.showSaveDialog({
-    title: 'Save Downloaded File',
-    defaultPath: baseRemoteName(remotePath) || baseRemoteName(state.explorer.selectedPath) || 'download.bin',
-    filters: [{ name: 'All Files', extensions: ['*'] }],
-  });
-  const filePath = result?.filePath || '';
-  if (!filePath) return;
-  if (els.fxDownloadLocal) els.fxDownloadLocal.value = filePath;
+  try {
+    const result = await window.probexDesktop.showSaveDialog({
+      title: 'Save Downloaded File',
+      defaultPath: remotePath ? baseRemoteName(remotePath) : 'download.bin',
+      filters: [{ name: 'All Files', extensions: ['*'] }],
+    });
+    const filePath = result?.filePath || '';
+    if (!filePath) return;
+    if (els.fxDownloadLocal) els.fxDownloadLocal.value = filePath;
+  } catch (error) {
+    showFxOutput(els.fxDownloadOutput, `Error: ${error.message}`, 'error');
+  }
 }
 
 async function fxUpload() {
+  if (state.fileTransfer.busy) return;
   const { proto, body } = fxBuildBody();
   const localPath = (els.fxUploadLocal?.value || '').trim();
   const remotePath = (els.fxUploadRemote?.value || '').trim();
-  if (!body.host || !localPath || !remotePath) { showFxOutput(els.fxUploadOutput, 'Please fill host, local path, and remote path.'); return; }
+  const targetError = fxTargetError(proto, body);
+  if (targetError || !localPath || !remotePath) {
+    showFxOutput(els.fxUploadOutput, targetError || 'Please fill host, local path, and remote path.', 'error');
+    return;
+  }
   body.localPath = localPath;
   body.remotePath = remotePath;
-  setFxTransferProgress('upload', true, `Uploading ${baseLocalName(localPath)}...`);
+  const revision = state.fileTransfer.revision;
+  const browseId = state.fileTransfer.browseId;
+  setFxBusy('upload');
   try {
-    const result = await requestJson(`/api/${proto}/upload`, { method: 'POST', body });
-    showFxOutput(els.fxUploadOutput, result.output || 'Upload successful.');
-    await fxBrowse(els.fxCurrentPath?.value || els.fxListPath?.value || '.');
-  } catch (err) { showFxOutput(els.fxUploadOutput, `Error: ${err.message}`); }
-  finally { setFxTransferProgress('upload', false); }
+    if (!confirmFxUpload(proto, body)) return;
+    els.fxUploadOutput?.classList.add('hidden');
+    setFxTransferProgress('upload', true, null, fxTargetLabel(proto, body));
+    const result = await streamFxTransfer('upload', proto, body);
+    showFxOperationOutput(els.fxUploadOutput, result.output || 'Upload successful.', 'success', proto, body, revision);
+    if (revision === state.fileTransfer.revision && browseId === state.fileTransfer.browseId) {
+      await fxBrowse(els.fxCurrentPath?.value || '.');
+    }
+  } catch (err) {
+    showFxOperationOutput(els.fxUploadOutput, `Error: ${err.message}`, 'error', proto, body, revision);
+  } finally {
+    setFxTransferProgress('upload', false);
+    setFxBusy('');
+  }
 }
 
 async function fxDownload() {
+  if (state.fileTransfer.busy) return;
   const { proto, body } = fxBuildBody();
   const remotePath = (els.fxDownloadRemote?.value || '').trim();
   const localPath = (els.fxDownloadLocal?.value || '').trim();
-  if (!body.host || !remotePath || !localPath) { showFxOutput(els.fxDownloadOutput, 'Please fill host, remote path, and local path.'); return; }
+  const targetError = fxTargetError(proto, body);
+  if (targetError || !remotePath || !localPath) {
+    showFxOutput(els.fxDownloadOutput, targetError || 'Please fill host, remote path, and local path.', 'error');
+    return;
+  }
   body.remotePath = remotePath;
   body.localPath = localPath;
-  setFxTransferProgress('download', true, `Downloading ${baseRemoteName(remotePath)}...`);
+  const revision = state.fileTransfer.revision;
+  setFxBusy('download');
   try {
-    const result = await requestJson(`/api/${proto}/download`, { method: 'POST', body });
-    showFxOutput(els.fxDownloadOutput, result.output || 'Download successful.');
-  } catch (err) { showFxOutput(els.fxDownloadOutput, `Error: ${err.message}`); }
-  finally { setFxTransferProgress('download', false); }
+    if (!(await confirmFxDownloadDestination(localPath))) return;
+    if (revision !== state.fileTransfer.revision) {
+      throw new Error('The transfer target changed. Review the paths and try again.');
+    }
+    els.fxDownloadOutput?.classList.add('hidden');
+    setFxTransferProgress('download', true, null, fxTargetLabel(proto, body));
+    const result = await streamFxTransfer('download', proto, body);
+    showFxOperationOutput(els.fxDownloadOutput, result.output || 'Download successful.', 'success', proto, body, revision);
+  } catch (err) {
+    showFxOperationOutput(els.fxDownloadOutput, `Error: ${err.message}`, 'error', proto, body, revision);
+  } finally {
+    setFxTransferProgress('download', false);
+    setFxBusy('');
+  }
 }
 
-function setFxTransferProgress(kind, active, label = '') {
+function comparableFxPath(value) {
+  const path = String(value || '.').trim();
+  const normalized = path.replace(/^\.\//, '').replace(/\/+$/, '');
+  return normalized || (path.startsWith('/') ? '/' : '.');
+}
+
+function confirmFxUpload(proto, body) {
+  const parent = parentRemotePath(body.remotePath);
+  const hasListing = state.fileTransfer.listedPath
+    && comparableFxPath(state.fileTransfer.listedPath) === comparableFxPath(parent);
+  const existing = hasListing && state.fileTransfer.entries.find((entry) => (
+    comparableFxPath(entry.path) === comparableFxPath(body.remotePath)
+  ));
+  if (existing?.isDir) throw new Error('The remote destination is a folder. Choose a file path.');
+  if (existing) {
+    return window.confirm(`Replace remote file ${body.remotePath} on ${fxTargetLabel(proto, body)}?`);
+  }
+  if (!hasListing) {
+    return window.confirm(`Upload to ${fxTargetLabel(proto, body)} at ${body.remotePath}? Existing files may be replaced.`);
+  }
+  return true;
+}
+
+async function confirmFxDownloadDestination(localPath) {
+  if (!window.probexDesktop?.statPaths) {
+    return window.confirm(`Download to ${localPath}? An existing file will be replaced.`);
+  }
+  const stats = await checkLocalPaths([localPath]);
+  if (stats[0].isDir) throw new Error('The local destination is a folder. Choose a file path.');
+  return !stats[0].exists || window.confirm(`Replace existing local file ${localPath}?`);
+}
+
+async function checkLocalPaths(paths) {
+  const stats = await window.probexDesktop.statPaths(paths);
+  if (!Array.isArray(stats) || stats.length !== paths.length) throw new Error('Could not check local paths.');
+  stats.forEach((stat, index) => {
+    if (stat?.error) throw new Error(`Could not check local path ${paths[index]}: ${stat.error}`);
+    if (!stat || typeof stat.exists !== 'boolean' || typeof stat.isDir !== 'boolean') {
+      throw new Error('Could not check local paths.');
+    }
+  });
+  return stats;
+}
+
+function setFxBusy(kind) {
+  state.fileTransfer.busy = kind;
+  const busy = Boolean(kind);
+  [
+    els.fxHost, els.fxPort, els.fxUser, els.fxPassword, els.fxKeyFile, els.fxStrictCheck, els.fxPassive,
+    els.fxUseActiveSsh, els.fxCurrentPath, els.fxFilter, els.fxRefreshBtn, els.fxUpBtn, els.fxListPath,
+    els.fxListBtn, els.fxUploadLocal, els.fxUploadRemote, els.fxUploadLocalBrowse, els.fxUploadBtn,
+    els.fxDownloadRemote, els.fxDownloadLocal, els.fxDownloadLocalBrowse, els.fxDownloadBtn,
+    els.fxDeleteRemote, els.fxDeleteBtn,
+  ].forEach((el) => { if (el) el.disabled = busy; });
+  document.querySelectorAll('[data-xfer-proto]').forEach((tab) => { tab.disabled = busy; });
+  els.fxTree?.querySelectorAll('.fx-tree-row').forEach((row) => { row.disabled = busy; });
+  els.fxTree?.setAttribute('aria-busy', String(busy));
+  if (els.fxDeleteBtn) els.fxDeleteBtn.textContent = kind === 'delete' ? 'Deleting…' : 'Delete';
+}
+
+async function streamFxTransfer(kind, proto, body) {
+  const result = await streamSse(`/api/${proto}/${kind}-stream`, body, {
+    controller: new AbortController(),
+    onEvent(event, data) {
+      if (event === 'progress') setFxTransferProgress(kind, true, data, fxTargetLabel(proto, body));
+    },
+  });
+  const terminal = result.events.find((item) => ['done', 'cancelled', 'error'].includes(item.event));
+  if (terminal?.event === 'error') throw new Error(terminal.data?.message || 'Transfer failed.');
+  if (terminal?.event === 'cancelled') throw new Error('Transfer was interrupted; the destination may be incomplete.');
+  if (terminal?.event !== 'done' || terminal.data?.ok !== true) {
+    throw new Error('Transfer ended without confirmation. Check the destination before retrying.');
+  }
+  return terminal.data;
+}
+
+function setFxTransferProgress(kind, active, data = null, target = '') {
   const isUpload = kind === 'upload';
   const progress = isUpload ? els.fxUploadProgress : els.fxDownloadProgress;
-  const button = isUpload ? els.fxUploadBtn : els.fxDownloadBtn;
-  const browseButton = isUpload ? els.fxUploadLocalBrowse : els.fxDownloadLocalBrowse;
   progress?.classList.toggle('hidden', !active);
+  if (!active || !progress) return;
+  const done = Number(data?.bytesDone);
+  const total = Number(data?.bytesTotal);
+  const known = Number.isFinite(done) && done >= 0 && Number.isFinite(total) && total > 0;
+  const percent = known ? Math.max(0, Math.min(100, Math.floor(done / total * 100))) : 0;
+  progress.classList.toggle('is-indeterminate', !known);
+  const bar = progress.querySelector('.fx-progress-bar');
+  if (bar) bar.style.width = known ? `${percent}%` : '';
+  if (known) progress.setAttribute('aria-valuenow', String(percent));
+  else progress.removeAttribute('aria-valuenow');
   const labelEl = progress?.querySelector('span');
-  if (labelEl && label) labelEl.textContent = label;
-  if (button) button.disabled = active;
-  if (browseButton) browseButton.disabled = active;
+  if (labelEl) {
+    const verb = isUpload ? 'Uploading' : 'Downloading';
+    labelEl.textContent = known
+      ? `${verb} ${formatByteSize(done)} / ${formatByteSize(total)} · ${percent}%`
+      : Number.isFinite(done) && done > 0
+        ? `${verb} ${formatByteSize(done)} · total unknown`
+        : isUpload ? 'Starting upload…' : 'Starting download…';
+  }
+  const targetEl = progress.querySelector('.fx-progress-target');
+  if (targetEl) {
+    targetEl.textContent = target;
+    targetEl.title = target;
+  }
 }
 
 async function fxDelete() {
+  if (state.fileTransfer.busy) return;
   const { proto, body } = fxBuildBody();
   const remotePath = (els.fxDeleteRemote?.value || '').trim();
-  if (!body.host || !remotePath) { showFxOutput(els.fxDeleteOutput, 'Please fill host and remote path.'); return; }
+  const targetError = fxTargetError(proto, body);
+  if (targetError || !remotePath) {
+    showFxOutput(els.fxDeleteOutput, targetError || 'Please fill host and remote path.', 'error');
+    return;
+  }
+  if (!window.confirm(`Delete ${remotePath} from ${fxTargetLabel(proto, body)}? This cannot be undone.`)) return;
   body.remotePath = remotePath;
+  const revision = state.fileTransfer.revision;
+  const browseId = state.fileTransfer.browseId;
+  setFxBusy('delete');
   try {
-    const result = await requestJson(`/api/${proto}/delete`, { method: 'POST', body });
-    showFxOutput(els.fxDeleteOutput, result.output || 'Delete successful.');
-    await fxBrowse(els.fxCurrentPath?.value || els.fxListPath?.value || '.');
-  } catch (err) { showFxOutput(els.fxDeleteOutput, `Error: ${err.message}`); }
+    const result = await requestJsonWithTimeout(`/api/${proto}/delete`, {
+      method: 'POST',
+      body,
+      timeoutMessage: 'Delete timed out. Check the remote path before retrying.',
+    }, 60000);
+    if (result.ok !== true) throw new Error('The server did not confirm deletion.');
+    showFxOperationOutput(els.fxDeleteOutput, result.output || 'Delete successful.', 'success', proto, body, revision);
+    if (revision === state.fileTransfer.revision && browseId === state.fileTransfer.browseId) {
+      if (els.fxDeleteRemote) els.fxDeleteRemote.value = '';
+      if (els.fxDownloadRemote?.value === remotePath) {
+        els.fxDownloadRemote.value = '';
+        if (els.fxDownloadLocal) els.fxDownloadLocal.value = '';
+      }
+      await fxBrowse(els.fxCurrentPath?.value || '.');
+    }
+  } catch (err) {
+    showFxOperationOutput(els.fxDeleteOutput, `Error: ${err.message}`, 'error', proto, body, revision);
+  } finally {
+    setFxBusy('');
+  }
 }
 
-function showFxOutput(el, text) {
+function showFxOutput(el, text, tone = '') {
   if (!el) return;
-  el.textContent = text;
+  el.textContent = localizeFxOutput(text);
+  el.classList.toggle('is-error', tone === 'error');
+  el.classList.toggle('is-success', tone === 'success');
   el.classList.remove('hidden');
 }
 
+function showFxOperationOutput(el, text, tone, proto, body, revision) {
+  showFxOutput(el, text, tone);
+  if (el && revision !== state.fileTransfer.revision) {
+    const label = window.probexI18n?.t?.('Operation target:') ?? 'Operation target:';
+    el.textContent += `\n${label} ${fxTargetLabel(proto, body)} · ${body.remotePath}`;
+  }
+}
+
+function localizeFxOutput(text) {
+  const translate = (value) => window.probexI18n?.t?.(value) ?? value;
+  const value = String(text || '');
+  if (value.startsWith('Error: ')) return `${translate('Error:')} ${translate(value.slice(7))}`;
+  return translate(value);
+}
+
 function renderFxTree(entries, message) {
+  const fx = state.fileTransfer;
+  fx.entries = Array.isArray(entries) ? entries : [];
+  fx.message = message || '';
+  if (!fx.entries.some((entry) => String(entry.path || '') === fx.selectedPath)) fx.selectedPath = '';
+  renderFxTreeRows();
+}
+
+function renderFxTreeRows() {
   if (!els.fxTree) return;
-  const items = Array.isArray(entries) ? entries : [];
-  if (message) {
-    els.fxTree.innerHTML = `<div class="fx-tree-empty">${escapeHtml(message)}</div>`;
+  const fx = state.fileTransfer;
+  const items = fx.entries;
+  const filter = (els.fxFilter?.value || '').trim().toLocaleLowerCase();
+  const visible = items.filter((entry) => baseRemoteName(entry.path || '').toLocaleLowerCase().includes(filter));
+  visible.sort((a, b) => Number(Boolean(b.isDir)) - Number(Boolean(a.isDir))
+    || baseRemoteName(a.path || '').localeCompare(baseRemoteName(b.path || ''), undefined, { numeric: true, sensitivity: 'base' }));
+  if (els.fxTreeCount) els.fxTreeCount.textContent = fx.message ? '' : `${visible.length} / ${items.length} items`;
+  updateFxSelection();
+  if (fx.message) {
+    els.fxTree.innerHTML = `<div class="fx-tree-empty">${escapeHtml(fx.message)}</div>`;
     return;
   }
-  if (!items.length) {
-    els.fxTree.innerHTML = '<div class="fx-tree-empty">No files in this directory.</div>';
+  if (!visible.length) {
+    const message = items.length ? 'No matching files.' : 'No files in this directory.';
+    els.fxTree.innerHTML = `<div class="fx-tree-empty">${message}</div>`;
     return;
   }
   els.fxTree.innerHTML = '';
-  items.forEach((entry) => {
+  visible.forEach((entry) => {
     const pathValue = String(entry.path || '');
     const row = document.createElement('button');
     row.type = 'button';
     row.className = 'fx-tree-row' + (entry.isDir ? ' is-dir' : ' is-file');
+    row.dataset.path = pathValue;
+    row.title = pathValue;
+    row.disabled = Boolean(fx.busy);
+    row.classList.toggle('is-selected', fx.selectedPath === pathValue);
+    row.setAttribute('aria-pressed', String(fx.selectedPath === pathValue));
     row.innerHTML = `
       <span class="fx-tree-icon">${renderMaterialFileIcon(entry)}</span>
       <span class="fx-tree-name">${escapeHtml(baseRemoteName(pathValue))}</span>
       <span class="fx-tree-meta">${escapeHtml(formatFxMeta(entry))}</span>
     `;
     row.addEventListener('click', () => selectFxEntry(entry));
-    row.addEventListener('dblclick', () => {
+    const open = () => {
+      selectFxEntry(entry);
       if (entry.isDir) void fxBrowse(pathValue);
-      else void openFileInEditor(pathValue);
+      else {
+        const target = fxBuildBody();
+        const error = fxTargetError(target.proto, target.body);
+        if (error) showFxOutput(els.fxDownloadOutput, error, 'error');
+        else if (target.proto === 'sftp') void openFileInEditor(pathValue, target);
+        else showFxOutput(els.fxDownloadOutput, 'The editor supports SFTP files only. Select a local destination to download this file.');
+      }
+    };
+    row.addEventListener('dblclick', open);
+    row.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') { event.preventDefault(); open(); }
     });
     els.fxTree.appendChild(row);
   });
@@ -18821,14 +20495,28 @@ function renderFxTree(entries, message) {
 function selectFxEntry(entry) {
   const remotePath = String(entry.path || '');
   if (!remotePath) return;
+  state.fileTransfer.selectedPath = remotePath;
+  updateFxSelection();
   if (entry.isDir) {
-    if (els.fxCurrentPath) els.fxCurrentPath.value = remotePath;
-    if (els.fxListPath) els.fxListPath.value = remotePath;
-    if (els.fxUploadRemote) els.fxUploadRemote.value = joinRemotePath(remotePath, baseLocalName(els.fxUploadLocal?.value || ''));
+    if (els.fxDownloadRemote) els.fxDownloadRemote.value = '';
+    if (els.fxDownloadLocal) els.fxDownloadLocal.value = '';
+    if (els.fxDeleteRemote) els.fxDeleteRemote.value = '';
     return;
   }
+  const previous = (els.fxDownloadRemote?.value || '').trim();
+  if (previous && previous !== remotePath && els.fxDownloadLocal) els.fxDownloadLocal.value = '';
   if (els.fxDownloadRemote) els.fxDownloadRemote.value = remotePath;
   if (els.fxDeleteRemote) els.fxDeleteRemote.value = remotePath;
+}
+
+function updateFxSelection() {
+  const selected = state.fileTransfer.selectedPath;
+  if (els.fxSelection) els.fxSelection.textContent = selected ? `Selected: ${selected}` : 'No item selected.';
+  els.fxTree?.querySelectorAll('.fx-tree-row').forEach((row) => {
+    const active = row.dataset.path === selected;
+    row.classList.toggle('is-selected', active);
+    row.setAttribute('aria-pressed', String(active));
+  });
 }
 
 function formatFxListing(entries) {
@@ -18842,7 +20530,7 @@ function formatFxListing(entries) {
 }
 
 function formatFxMeta(entry) {
-  if (entry.isDir) return 'folder';
+  if (entry.isDir) return 'Folder';
   if (entry.size === null || entry.size === undefined) return '';
   const size = Number(entry.size);
   if (!Number.isFinite(size)) return '';
@@ -18868,7 +20556,7 @@ function baseRemoteName(value) {
 
 function baseLocalName(value) {
   const normalized = String(value || '').replace(/\\/g, '/');
-  return baseRemoteName(normalized);
+  return normalized ? baseRemoteName(normalized) : '';
 }
 
 function joinRemotePath(dir, name) {

@@ -1145,6 +1145,79 @@ test('a terminal that is not laid out yet is not fitted at creation', () => {
   }
 });
 
+test('clipboard shortcuts in editable fields never reach the terminal', async (t) => {
+  for (const platform of ['linux', 'win32', 'darwin']) {
+    const probe = bootRenderer({ platform });
+    t.after(() => probe.cleanup());
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.read('els.xtermHost').contains = () => false;
+    const actions = [];
+    probe.sandbox.activeTerminalHasSelection = () => true;
+    probe.sandbox.runTerminalClipboardAction = (action) => { actions.push(action); return true; };
+    const targets = [
+      { tagName: 'INPUT', type: 'text' },
+      { tagName: 'INPUT', type: 'password' },
+      { tagName: 'TEXTAREA' },
+      { tagName: 'SPAN', isContentEditable: true },
+    ];
+    for (const target of targets) {
+      for (const combo of [
+        { key: 'c' }, { key: 'x' }, { key: 'v' }, { key: 'a' },
+        { key: 'c', shiftKey: true }, { key: 'x', shiftKey: true },
+        { key: 'v', shiftKey: true }, { key: 'a', shiftKey: true },
+        { key: 'Insert', shiftKey: true, ctrlKey: false, metaKey: false },
+      ]) {
+        let prevented = false;
+        const event = {
+          target, ctrlKey: platform !== 'darwin', metaKey: platform === 'darwin',
+          ...combo,
+          preventDefault() { prevented = true; },
+        };
+        for (const handler of probe.documentHandlers.get('keydown')) { handler(event); }
+        assert.equal(prevented, false, `${platform}: ${target.tagName} ${JSON.stringify(combo)}`);
+      }
+    }
+    assert.deepEqual(actions, [], `${platform}: even a stale terminal selection must not claim field editing`);
+  }
+});
+
+test('terminal helper textarea retains terminal clipboard shortcuts and device control keys', async (t) => {
+  for (const platform of ['linux', 'win32', 'darwin']) {
+    const target = { tagName: 'TEXTAREA' };
+    const probe = bootRenderer({ platform });
+    t.after(() => probe.cleanup());
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.read('els.xtermHost').contains = (node) => node === target;
+    const actions = [];
+    let hasSelection = true;
+    probe.sandbox.activeTerminalHasSelection = () => hasSelection;
+    probe.sandbox.runTerminalClipboardAction = (action) => { actions.push(action); return true; };
+    const dispatch = (combo) => {
+      let prevented = false;
+      const event = {
+        target, ctrlKey: platform !== 'darwin', metaKey: platform === 'darwin',
+        ...combo,
+        preventDefault() { prevented = true; },
+      };
+      for (const handler of probe.documentHandlers.get('keydown')) { handler(event); }
+      return prevented;
+    };
+    assert.equal(dispatch({ key: 'c' }), true);
+    for (const key of ['c', 'x', 'v', 'a']) {
+      assert.equal(dispatch({ key, shiftKey: platform === 'linux' }), true);
+    }
+    assert.equal(dispatch({ key: 'Insert', shiftKey: true, ctrlKey: false, metaKey: false }), true);
+    assert.deepEqual(actions, ['copy', 'copy', 'cut', 'paste', 'select-all', 'paste']);
+    actions.length = 0;
+    hasSelection = false;
+    assert.equal(dispatch({ key: 'c' }), false, 'no selection leaves interrupt with the device');
+    if (platform === 'linux') {
+      for (const key of ['x', 'v', 'a']) { assert.equal(dispatch({ key }), false); }
+    }
+    assert.deepEqual(actions, []);
+  }
+});
+
 // ── Terminal text zoom ────────────────────────────────────────────────
 
 test('zoom keys map to actions, and every other key does not', () => {

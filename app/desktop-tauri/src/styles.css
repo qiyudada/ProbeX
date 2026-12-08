@@ -843,6 +843,33 @@ button {
   height: 13px;
 }
 
+/* New File / New Folder / Collapse All sit beside the path box: the header
+   row is already full, and these act on the tree right below them. */
+.explorer-path-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.explorer-path-row .explorer-path-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.explorer-path-row .explorer-tree-action {
+  flex: 0 0 auto;
+  min-width: 24px;
+  width: 24px;
+  min-height: 24px;
+  height: 24px;
+}
+
+.explorer-path-row .explorer-tree-action .icon {
+  width: 13px;
+  height: 13px;
+}
+
 .sidebar-explorer #explorer-follow-terminal.is-active {
   color: var(--accent);
   border-color: rgba(var(--accent-rgb), 0.65);
@@ -1005,14 +1032,49 @@ button {
   box-shadow: inset 2px 0 0 #6ab0f3;
 }
 
+/* Drop region, VS Code style: the target folder's row and everything drawn
+   under it share one tint, so the area a drop lands in reads as a block. */
+.explorer-row.is-drop-target,
+.explorer-row.is-drop-target:hover,
+.explorer-row.is-drop-zone,
+.explorer-row.is-drop-zone:hover,
+.explorer-child-empty.is-drop-zone {
+  background: rgba(var(--accent-rgb), 0.16);
+}
+
 .explorer-row.is-drop-target {
-  background: rgba(var(--accent-rgb), 0.2);
+  box-shadow: inset 0 1px 0 rgba(var(--accent-rgb), 0.55), inset 2px 0 0 var(--accent);
+}
+
+.explorer-row.is-drop-zone,
+.explorer-child-empty.is-drop-zone {
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
 .explorer-tree.is-drop-target {
   border-color: rgba(var(--accent-rgb), 0.5);
-  background: rgba(var(--accent-rgb), 0.06);
+  background: rgba(var(--accent-rgb), 0.1);
+}
+
+.explorer-row.is-drag-source {
+  opacity: 0.5;
+}
+
+.explorer-drag-image {
+  position: fixed;
+  top: -1000px;
+  left: -1000px;
+  max-width: 260px;
+  padding: 3px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: #fff;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
 }
 
 .explorer-status {
@@ -4244,21 +4306,16 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  container-type: inline-size;
 }
 
 .file-xfer-grid {
   display: grid;
-  grid-template-columns: 260px 1fr;
+  grid-template-columns: minmax(230px, 280px) minmax(0, 1fr);
   gap: 10px;
   height: 100%;
+  min-height: 0;
   overflow: hidden;
-}
-
-@media (max-width: 980px) {
-  .file-xfer-grid {
-    grid-template-columns: 1fr;
-    overflow-y: auto;
-  }
 }
 
 .file-xfer-conn {
@@ -4267,7 +4324,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--bg-elev);
-  overflow: hidden;
+  overflow-y: auto;
 }
 
 .file-xfer-card-head {
@@ -4282,20 +4339,38 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   gap: 6px;
 }
 
-.fx-connection-status {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+.file-xfer-conn .file-xfer-card-body {
+  gap: 10px;
+}
+
+.fx-connection-head {
+  display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fx-mode {
+  padding: 3px 7px;
+  border: 1px solid rgba(var(--accent-rgb), 0.25);
+  border-radius: var(--radius-pill);
+  background: rgba(var(--accent-rgb), 0.08);
+  color: var(--theme-accent-text, var(--accent));
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.fx-connection-status {
+  min-width: 0;
+  padding: 8px;
   border: 1px solid rgba(116, 135, 158, 0.16);
   border-radius: var(--radius-sm);
-  background: rgba(9, 13, 16, 0.44);
+  background: var(--bg-deep);
 }
 
 #fx-connection-label {
-  min-width: 0;
-  color: #b9c6d9;
+  display: block;
+  color: var(--text-dim);
   font-family: var(--mono);
   font-size: 11px;
   overflow: hidden;
@@ -4303,9 +4378,39 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   white-space: nowrap;
 }
 
+.fx-hint {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.file-xfer-conn .fx-proto-tabs {
+  margin: 0;
+}
+
+.file-xfer-conn .ns-type-tab {
+  flex: 1;
+}
+
+.file-xfer-conn .ns-config-row {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 4px 0;
+}
+
+.file-xfer-conn .fx-host-row {
+  grid-template-columns: minmax(0, 1fr) 78px;
+}
+
+.file-xfer-conn .ns-field,
+.file-xfer-conn .compact-input {
+  min-width: 0;
+}
+
 .file-xfer-ops {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: max-content;
   gap: 8px;
   overflow-y: auto;
   align-content: start;
@@ -4332,10 +4437,49 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   gap: 8px;
 }
 
+.fx-browser-title {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.fx-browser-caption {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
 .fx-browser-actions {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.fx-browser-toolbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(135px, 0.45fr);
+  gap: 8px;
+}
+
+.fx-browser-toolbar .sms-field,
+.fx-browser-toolbar .compact-input {
+  min-width: 0;
+}
+
+.fx-tree-info {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+#fx-selection {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .fx-path-picker {
@@ -4361,12 +4505,19 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   font-size: 11px;
   display: flex;
   align-items: center;
+  gap: 8px;
   padding: 0 9px;
 }
 
 .fx-progress-bar {
   position: absolute;
   inset: 0 auto 0 0;
+  width: 0;
+  background: rgba(var(--accent-rgb), 0.24);
+  transition: width 0.2s ease;
+}
+
+.fx-progress.is-indeterminate .fx-progress-bar {
   width: 42%;
   background: linear-gradient(90deg, transparent, rgba(var(--accent-rgb), 0.24), transparent);
   animation: fx-progress-sweep 1.2s linear infinite;
@@ -4378,6 +4529,13 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.fx-progress-target {
+  margin-left: auto;
+  flex: 0 1 40%;
+  color: var(--text-dim);
+  text-align: right;
 }
 
 @keyframes fx-progress-sweep {
@@ -4396,7 +4554,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 .fx-tree-empty {
   padding: 16px;
-  color: var(--muted);
+  color: var(--text-dim);
   font-size: 12px;
 }
 
@@ -4420,15 +4578,24 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 .fx-tree-row:hover,
 .fx-tree-row:focus-visible {
   background: var(--bg-elev);
-  outline: none;
+}
+
+.fx-tree-row:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.fx-tree-row.is-selected {
+  background: rgba(var(--accent-rgb), 0.12);
+  box-shadow: inset 3px 0 var(--accent);
 }
 
 .fx-tree-icon {
-  color: var(--muted);
+  color: var(--text-dim);
 }
 
 .fx-tree-row.is-dir .fx-tree-name {
-  color: #d4e4f7;
+  color: var(--text);
 }
 
 .fx-tree-name {
@@ -4440,7 +4607,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 }
 
 .fx-tree-meta {
-  color: var(--muted);
+  color: var(--text-dim);
   font-size: 11px;
   white-space: nowrap;
 }
@@ -4463,6 +4630,85 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 .fx-output.hidden {
   display: none;
+}
+
+.fx-output.is-error {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  color: var(--danger);
+}
+
+.fx-output.is-success {
+  border-color: color-mix(in srgb, var(--success) 35%, transparent);
+}
+
+.fx-list-card {
+  display: block;
+  align-self: start;
+}
+
+.fx-list-card > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.fx-list-card > summary::-webkit-details-marker {
+  display: none;
+}
+
+.fx-list-card > summary::after {
+  content: "+";
+  margin-left: auto;
+  color: var(--text-dim);
+}
+
+.fx-list-card[open] > summary::after {
+  content: "−";
+}
+
+@container (max-width: 800px) {
+  .file-xfer-grid {
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    overflow-y: auto;
+  }
+
+  .file-xfer-conn,
+  .file-xfer-ops {
+    overflow: visible;
+  }
+}
+
+@container (max-width: 520px) {
+  .file-xfer-ops,
+  .fx-browser-toolbar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .file-xfer-browser {
+    grid-column: auto;
+  }
+}
+
+@media (max-width: 980px) {
+  .file-xfer-grid {
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    overflow-y: auto;
+  }
+
+  .file-xfer-conn,
+  .file-xfer-ops {
+    overflow: visible;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fx-progress.is-indeterminate .fx-progress-bar {
+    animation: none;
+  }
 }
 
 .panel[data-panel="editor"].is-active {
@@ -4502,9 +4748,10 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 .usb-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px 10px;
   padding: 7px 10px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-elev);
@@ -4529,6 +4776,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 .usb-bar-actions {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
@@ -4536,6 +4784,83 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 .usb-filter {
   width: 170px;
+}
+
+#usb-tree-empty-ports.is-active {
+  border-color: rgba(var(--accent-rgb), 0.45);
+  background: rgba(var(--accent-rgb), 0.12);
+  color: var(--accent);
+}
+
+/* ── USB icons: one tinted tile per node kind / interface role ── */
+
+.usb-ico {
+  --usb-ico-rgb: 140, 158, 180;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  background: rgba(var(--usb-ico-rgb), 0.14);
+  box-shadow: inset 0 0 0 1px rgba(var(--usb-ico-rgb), 0.28);
+  color: rgb(var(--usb-ico-rgb));
+}
+
+.usb-ico .icon {
+  width: 13px;
+  height: 13px;
+  stroke-width: 2.1;
+}
+
+.usb-ico.is-host { --usb-ico-rgb: 168, 184, 204; }
+.usb-ico.is-hub { --usb-ico-rgb: 255, 128, 128; }
+.usb-ico.is-port { --usb-ico-rgb: 116, 135, 158; }
+.usb-ico.is-module { --usb-ico-rgb: 255, 159, 122; }
+.usb-ico.is-device { --usb-ico-rgb: 121, 200, 255; }
+.usb-ico.is-at { --usb-ico-rgb: 92, 184, 255; }
+.usb-ico.is-modem { --usb-ico-rgb: 199, 146, 234; }
+.usb-ico.is-diag { --usb-ico-rgb: 255, 184, 108; }
+.usb-ico.is-nmea { --usb-ico-rgb: 102, 224, 200; }
+.usb-ico.is-net { --usb-ico-rgb: 132, 214, 120; }
+.usb-ico.is-adb { --usb-ico-rgb: 186, 222, 92; }
+.usb-ico.is-serial { --usb-ico-rgb: 240, 210, 100; }
+.usb-ico.is-bt { --usb-ico-rgb: 100, 150, 255; }
+.usb-ico.is-audio { --usb-ico-rgb: 255, 140, 200; }
+.usb-ico.is-storage { --usb-ico-rgb: 180, 170, 150; }
+.usb-ico.is-hid { --usb-ico-rgb: 150, 168, 190; }
+.usb-ico.is-video { --usb-ico-rgb: 230, 120, 160; }
+.usb-ico.is-printer { --usb-ico-rgb: 160, 160, 175; }
+.usb-ico.is-unknown { --usb-ico-rgb: 116, 135, 158; }
+
+.usb-legend {
+  display: flex;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  gap: 4px 12px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(20, 28, 36, 0.55);
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.usb-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.usb-legend-item .usb-ico {
+  width: 15px;
+  height: 15px;
+}
+
+.usb-legend-item .usb-ico .icon {
+  width: 11px;
+  height: 11px;
 }
 
 .usb-view-switch {
@@ -4644,7 +4969,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 .usb-dev-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
 }
 
@@ -4694,7 +5019,8 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 .usb-dev-iface {
   display: grid;
-  grid-template-columns: 34px minmax(120px, auto) auto minmax(0, 1fr);
+  cursor: pointer;
+  grid-template-columns: 18px 30px minmax(110px, auto) auto minmax(0, 1fr);
   align-items: center;
   gap: 8px;
   padding: 2px 4px;
@@ -4793,7 +5119,9 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   /* --usb-list-w is set by dragging the handle; unset means the default ratio. */
   position: relative;
   display: grid;
-  grid-template-columns: var(--usb-list-w, minmax(280px, 1fr)) 0 minmax(280px, 1.25fr);
+  /* 6:4 by default. A dragged divider is stored as a percentage, so the
+     proportion survives snapping the window to half the screen. */
+  grid-template-columns: minmax(220px, var(--usb-list-w, 60%)) 0 minmax(260px, 1fr);
   /* Takes the stage's leftover height, and `min-height: 0` is what lets the two
      panes scroll inside it instead of the column growing without bound. */
   flex: 1 1 auto;
@@ -4819,10 +5147,11 @@ html:not(.has-custom-titlebar) .header-palette-btn {
      padding edge would leave a 4px break between two rows and read as a dashed
      vertical. One variable keeps the two in step. */
   --usb-row-pad-y: 2px;
-  --usb-guide-w: 14px;
+  --usb-guide-w: 16px;
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
+  min-height: 24px;
   padding: var(--usb-row-pad-y) 8px var(--usb-row-pad-y) 6px;
   border-radius: var(--radius-xs);
   cursor: pointer;
@@ -4926,6 +5255,10 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 }
 
 .usb-node-label {
+  /* The label gives way last: the muted summary after it shrinks to nothing
+     first, so a narrow pane drops "FF/00/00 · option" before "接口 3". */
+  flex: 0 1 auto;
+  min-width: 5em;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4935,9 +5268,45 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   color: var(--text-muted);
 }
 
+.usb-row.is-dim .usb-ico {
+  opacity: 0.55;
+}
+
+.usb-row.is-kind-host .usb-node-label,
+.usb-row.is-kind-hub .usb-node-label {
+  color: #c3d1e0;
+  font-weight: 700;
+}
+
+.usb-row.is-kind-device .usb-node-label {
+  color: #e2edf8;
+  font-weight: 700;
+}
+
+.usb-row .usb-dev-tty,
+.usb-row .usb-dev-net {
+  flex-shrink: 0;
+  line-height: 15px;
+}
+
+.usb-port-chip {
+  flex-shrink: 0;
+  min-width: 22px;
+  padding: 0 4px;
+  border: 1px solid rgba(121, 200, 255, 0.3);
+  border-radius: var(--radius-xs);
+  color: #79c8ff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+}
+
 .usb-node-summary {
+  flex: 0 1000 auto;
+  min-width: 0;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 10px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -4952,6 +5321,16 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   line-height: 15px;
   white-space: nowrap;
 }
+
+/* High-confidence roles take their icon's colour, so the chip and the tile
+   read as one thing. Weak ones keep the amber dashed look below. */
+.usb-role.is-at { color: #8ccbff; border-color: rgba(92, 184, 255, 0.4); }
+.usb-role.is-modem { color: #d8b4f0; border-color: rgba(199, 146, 234, 0.4); }
+.usb-role.is-diag { color: #ffc98c; border-color: rgba(255, 184, 108, 0.4); }
+.usb-role.is-nmea { color: #8fe8d6; border-color: rgba(102, 224, 200, 0.4); }
+.usb-role.is-net { color: #a6e09a; border-color: rgba(132, 214, 120, 0.4); }
+.usb-role.is-adb { color: #cde68c; border-color: rgba(186, 222, 92, 0.4); }
+.usb-role.is-serial { color: #f3dc8a; border-color: rgba(240, 210, 100, 0.4); }
 
 /* Low confidence is drawn differently on purpose: the label is a guess the
    tool is admitting to, and it must not look like the read-off-the-device
@@ -5012,7 +5391,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 .usb-detail-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 4px;
@@ -5140,10 +5519,12 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   white-space: pre-wrap;
 }
 
-@media (max-width: 1000px) {
+/* Side by side down to a half-screen window; only below that does the split
+   stack, and it keeps the same 6:4 proportion top to bottom. */
+@media (max-width: 720px) {
   .usb-split {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(140px, 40%) minmax(0, 1fr);
+    grid-template-rows: minmax(160px, 60%) minmax(0, 1fr);
   }
 
   .usb-split-handle {
@@ -5167,6 +5548,11 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   border-radius: var(--radius-md);
   background: #080c0f;
   overflow: hidden;
+}
+
+.editor-stage.is-drop-target {
+  border-color: #6bb7f0;
+  box-shadow: inset 0 0 0 2px rgba(107, 183, 240, 0.45);
 }
 
 .editor-path {
@@ -5260,8 +5646,130 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 }
 
 .editor-empty.hidden,
-.editor-textarea.hidden {
+.editor-textarea.hidden,
+.editor-log-viewer.hidden {
   display: none;
+}
+
+.editor-log-viewer {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #0a0f13;
+}
+
+.editor-log-toolbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.editor-log-search-icon {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.editor-log-search {
+  flex: 0 1 280px;
+  min-width: 120px;
+}
+
+.editor-log-case {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.editor-log-count {
+  min-width: 64px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.editor-log-count.is-error {
+  color: #e06c75;
+}
+
+.editor-log-goto {
+  width: 96px;
+  margin-left: auto;
+}
+
+.editor-log-scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  outline: none;
+  overflow-anchor: none;
+}
+
+.editor-log-spacer {
+  width: 1px;
+}
+
+.editor-log-rows {
+  position: absolute;
+  top: 0;
+  left: 0;
+  min-width: 100%;
+  will-change: transform;
+}
+
+/* Fixed row height: the viewer positions rows arithmetically, never by layout. */
+.editor-log-row {
+  display: flex;
+  height: 18px;
+  line-height: 18px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: #d5e0ec;
+  white-space: pre;
+}
+
+.editor-log-row.is-current {
+  background: rgba(107, 183, 240, 0.12);
+}
+
+.editor-log-gutter {
+  position: sticky;
+  left: 0;
+  flex-shrink: 0;
+  box-sizing: content-box;
+  min-width: var(--editor-log-gutter, 6ch);
+  padding: 0 10px 0 8px;
+  text-align: right;
+  color: #4f6070;
+  background: #0a0f13;
+  user-select: none;
+}
+
+.editor-log-row.is-current .editor-log-gutter {
+  color: #a8b8cc;
+}
+
+.editor-log-text {
+  padding-right: 14px;
+}
+
+.editor-log-text mark {
+  background: rgba(230, 179, 76, 0.35);
+  color: inherit;
+  border-radius: 2px;
+}
+
+.editor-log-clip {
+  color: #4f6070;
 }
 
 .settings-page-card {
@@ -6649,6 +7157,14 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 .ns-field-wide {
   grid-column: span 2;
+}
+
+.ns-name-row {
+  flex: 0 0 auto;
+}
+
+.ns-name-field {
+  grid-column: 1 / -1;
 }
 
 .ns-ssh-presets {

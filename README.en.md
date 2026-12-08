@@ -43,6 +43,24 @@ disabled in Settings. The terminal's **Timestamp** button adds local receive tim
 serial lines. It is off by default and remembers your choice; SSH/Telnet output, transmitted
 data and raw captures are unchanged.
 
+Settings and other text fields keep native copy, cut, paste and select-all shortcuts;
+these editing actions are not forwarded to the terminal.
+
+**File Transfer** can reuse the selected SSH session or connect to a manual FTP/SFTP
+target. Editing the target switches to a manual connection; the SSH Explorer continues
+to follow the selected terminal. Browse and filter remote files, and watch byte progress
+when the transfer size is known. Deletion, detected overwrites, and unverified upload
+destinations require confirmation. Listings can become stale, and an interrupted
+transfer can leave an incomplete destination; check it before retrying. FTP is unencrypted.
+
+SSH Explorer drag and drop works like VS Code: the folder under the pointer is the target
+(a file row means its folder, blank space means the browsed folder), the whole target
+region is highlighted, hovering a collapsed folder expands it, and the tree auto-scrolls
+near its edges. Files and folders dragged in from the OS upload to that target; drags
+inside the tree move, Ctrl copies, and a folder cannot be dropped into itself. Dragging
+out to the desktop uses staged copies; if they are not ready yet they are prepared and
+the next drag out carries them.
+
 ### Command line
 
 ```bash
