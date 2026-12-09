@@ -252,6 +252,178 @@ async fn collect(mut rx: mpsc::Receiver<StreamEvent>) -> Vec<StreamEvent> {
     events
 }
 
+/// Like [`fake_iperf`], but the `--help` text has no `--forceflush`: the old
+/// iperf3 that block-buffers a pipe.
+#[cfg(unix)]
+fn fake_old_iperf(dir: &Path, body: &str) -> String {
+    let path = fake_iperf(dir, body);
+    let script = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("--forceflush  ", "");
+    let fresh = format!("{path}-old");
+    std::fs::write(&fresh, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    fresh
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_iperf_without_forceflush_runs_on_a_terminal_and_streams_live() {
+    let dir = scratch();
+    // Prints only to a terminal, like a block-buffered iperf3 would appear to
+    // a pipe; the run then keeps going, so a live interval must beat the exit.
+    let exe = fake_old_iperf(
+        dir.path(),
+        r#"[ -t 1 ] || { echo 'not a terminal' >&2; exit 3; }
+echo 'Connecting to host 127.0.0.1, port 5201'
+echo '[  5]   0.00-1.00   sec  11.2 MBytes  93.8 Mbits/sec    0    137 KBytes'
+sleep 2
+echo '[  5]   1.00-2.00   sec  11.1 MBytes  93.4 Mbits/sec    1    131 KBytes'
+echo '- - - - - - - - - - - - - - - - - - - - - - - - -'
+echo '[  5]   0.00-2.00   sec  22.3 MBytes  93.6 Mbits/sec    1             sender'
+echo '[  5]   0.00-2.00   sec  22.2 MBytes  93.2 Mbits/sec                  receiver'"#,
+    );
+    let started_at = std::time::Instant::now();
+    let mut rx = start_stream_with_executable(
+        json!({ "host": "127.0.0.1", "duration": 2 }),
+        &exe,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let started = loop {
+        let event = rx.recv().await.unwrap();
+        if event.event == "started" {
+            break event;
+        }
+    };
+    assert_eq!(started.data["mode"], "text-pty");
+    assert_eq!(started.data["live"], true);
+    assert!(!started.data["args"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("--forceflush")));
+    assert_eq!(next_event(&mut rx).await, "interval");
+    assert!(
+        started_at.elapsed() < Duration::from_millis(1800),
+        "the first interval waited for the exit"
+    );
+    let rest = collect(rx).await;
+    let result = rest.iter().find(|e| e.event == "result").expect("result");
+    assert_eq!(result.data["exitCode"], 0);
+    assert_eq!(result.data["intervals"], 2);
+    assert_eq!(
+        result.data["analysis"]["primary"]["bitsPerSecond"],
+        93_200_000
+    );
+    let console: String = rest
+        .iter()
+        .filter(|e| e.event == "output")
+        .map(|e| e.data["text"].as_str().unwrap())
+        .collect();
+    assert!(console.contains("receiver"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_a_terminal_run_kills_it_and_keeps_the_intervals() {
+    let dir = scratch();
+    let exe = fake_old_iperf(
+        dir.path(),
+        "echo '[  5]   0.00-1.00   sec  11.2 MBytes  93.8 Mbits/sec    0    137 KBytes'\nsleep 300",
+    );
+    let cancel = CancellationToken::new();
+    let mut rx = start_stream_with_executable(json!({ "host": "h" }), &exe, cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(next_event(&mut rx).await, "started");
+    assert_eq!(next_event(&mut rx).await, "interval");
+    cancel.cancel();
+    let rest: Vec<StreamEvent> = tokio::time::timeout(Duration::from_secs(10), collect(rx))
+        .await
+        .expect("a stopped terminal run must end");
+    let result = rest
+        .iter()
+        .find(|e| e.event == "result")
+        .expect("partial result");
+    assert_eq!(result.data["cancelled"], true);
+    assert_eq!(result.data["intervals"], 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_terminal_run_reports_iperf_errors() {
+    let dir = scratch();
+    let exe = fake_old_iperf(
+        dir.path(),
+        "echo 'iperf3: error - unable to connect to server: Connection refused' >&2\nexit 1",
+    );
+    let rx = start_stream_with_executable(json!({ "host": "h" }), &exe, CancellationToken::new())
+        .await
+        .unwrap();
+    let events = collect(rx).await;
+    let error = events
+        .iter()
+        .find(|e| e.event == "error")
+        .expect("error event");
+    assert_eq!(
+        error.data["message"],
+        "iperf3: error - unable to connect to server: Connection refused"
+    );
+    assert_eq!(error.data["exitCode"], 1);
+}
+
+/// The next event that is not raw console output.
+async fn next_event(rx: &mut mpsc::Receiver<StreamEvent>) -> String {
+    loop {
+        let event = rx.recv().await.expect("stream ended");
+        if event.event != "output" {
+            return event.event;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stream_samples_the_monitor_while_iperf_runs() {
+    let dir = scratch();
+    let exe = fake_iperf(dir.path(), &format!("sleep 0.5\n{TEXT_RUN}"));
+    let body = json!({
+        "host": "127.0.0.1", "duration": 2,
+        "monitor": { "source": "local", "intervalSec": 1, "processes": "sh" },
+    });
+    let rx = start_stream_with_executable(body, &exe, CancellationToken::new())
+        .await
+        .unwrap();
+    let events = collect(rx).await;
+    let sample = events
+        .iter()
+        .find(|e| e.event == "monitor")
+        .expect("a monitor sample during the run");
+    assert_eq!(sample.data["index"], 1);
+    assert_eq!(sample.data["source"], "this machine");
+    let result = events.iter().find(|e| e.event == "result").unwrap();
+    assert!(result.data["monitor"]["samples"].as_u64().unwrap() >= 1);
+    assert!(result.data["report"]
+        .as_str()
+        .unwrap()
+        .contains("## Monitor during the run"));
+}
+
+#[tokio::test]
+async fn stream_rejects_a_bad_monitor_spec() {
+    let err = start_stream_with_executable(
+        json!({ "host": "h", "monitor": { "source": "serial" } }),
+        "/nonexistent/iperf3",
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+}
+
 #[cfg(unix)]
 const TEXT_RUN: &str = r#"echo 'Connecting to host 127.0.0.1, port 5201'
 echo '[  5]   0.00-1.00   sec  11.2 MBytes  93.8 Mbits/sec    0    137 KBytes'
@@ -274,7 +446,18 @@ async fn stream_emits_the_js_event_sequence_in_text_mode() {
     let rx = start_stream_with_executable(body, &exe, CancellationToken::new())
         .await
         .unwrap();
-    let mut events = collect(rx).await;
+    let all = collect(rx).await;
+    let stdout: String = all
+        .iter()
+        .filter(|e| e.event == "output" && e.data["stream"] == "stdout")
+        .map(|e| e.data["text"].as_str().unwrap())
+        .collect();
+    assert!(stdout.starts_with("Connecting to host 127.0.0.1"));
+    assert!(stdout.contains("93.4 Mbits/sec    1    131 KBytes\n"));
+    assert!(all.iter().any(|e| e.event == "output"
+        && e.data["stream"] == "stderr"
+        && e.data["text"] == "warn: something\n"));
+    let mut events: Vec<StreamEvent> = all.into_iter().filter(|e| e.event != "output").collect();
     // stdout and stderr are separate pipes, so only stderr's position
     // relative to the final events is deterministic.
     let names: Vec<&str> = events
@@ -313,7 +496,8 @@ async fn stream_emits_the_js_event_sequence_in_text_mode() {
             "path",
             "mode",
             "live",
-            "startedAt"
+            "startedAt",
+            "runId"
         ]
     );
 
@@ -331,6 +515,53 @@ async fn stream_emits_the_js_event_sequence_in_text_mode() {
     assert_eq!(result["analysis"]["primary"]["bitsPerSecond"], 93_200_000);
     assert!(result["report"].as_str().unwrap().starts_with("# t\n"));
     assert_eq!(events[4].data, json!({ "exitCode": 0, "cancelled": false }));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn parallel_text_stream_emits_one_sum_interval_per_window() {
+    let dir = scratch();
+    let exe = fake_iperf(
+        dir.path(),
+        r#"echo '[  4]   0.00-1.00   sec  5.88 MBytes  49.4 Mbits/sec'
+echo '[  6]   0.00-1.00   sec  6.00 MBytes  50.4 Mbits/sec'
+echo '[  8]   0.00-1.00   sec  5.75 MBytes  48.3 Mbits/sec'
+echo '[ 10]   0.00-1.00   sec  5.75 MBytes  48.3 Mbits/sec'
+echo '[SUM]   0.00-1.00   sec  23.4 MBytes   196 Mbits/sec'
+echo '- - - - - - - - - - - - - - - - - - - - - - - - -'
+echo '[  4]   1.00-2.00   sec  7.88 MBytes  66.3 Mbits/sec'
+echo '[  6]   1.00-2.00   sec  7.62 MBytes  64.2 Mbits/sec'
+echo '[  8]   1.00-2.00   sec  7.62 MBytes  64.2 Mbits/sec'
+echo '[ 10]   1.00-2.00   sec  7.88 MBytes  66.3 Mbits/sec'
+echo '[SUM]   1.00-2.00   sec  31.0 MBytes   261 Mbits/sec'
+echo '- - - - - - - - - - - - - - - - - - - - - - - - -'"#,
+    );
+    let rx = start_stream_with_executable(
+        json!({ "host": "127.0.0.1", "duration": 2, "parallel": 4 }),
+        &exe,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let events = collect(rx).await;
+    let intervals: Vec<&StreamEvent> = events
+        .iter()
+        .filter(|event| event.event == "interval")
+        .collect();
+    assert_eq!(intervals.len(), 2, "{:?}", events);
+    assert_eq!(intervals[0].data["series"]["clientToServer"], 196_000_000.0);
+    assert_eq!(intervals[1].data["series"]["clientToServer"], 261_000_000.0);
+    assert_eq!(intervals[0].data["raw"]["sum"]["sum"], true);
+    assert_eq!(
+        intervals[0].data["raw"]["streams"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(intervals[1].data["index"], 2);
+    let result = events.iter().find(|event| event.event == "result").unwrap();
+    assert_eq!(result.data["intervals"], 2);
 }
 
 #[cfg(unix)]
@@ -381,12 +612,27 @@ async fn cancel_kills_the_process_tree_and_still_reports_what_arrived() {
     let mut rx = start_stream_with_executable(json!({ "host": "h" }), &exe, cancel.clone())
         .await
         .unwrap();
-    assert_eq!(rx.recv().await.unwrap().event, "started");
-    assert_eq!(rx.recv().await.unwrap().event, "interval");
+    let started = loop {
+        let event = rx.recv().await.unwrap();
+        if event.event == "started" {
+            break event;
+        }
+    };
+    assert_eq!(next_event(&mut rx).await, "interval");
     let grandchild = wait_for_pid(&pid_file).await;
     assert!(alive(grandchild));
-    cancel.cancel();
-    let rest = collect(rx).await;
+    // Stop by id, as the page does: the stream stays open for the result.
+    let run_id = started.data["runId"].as_str().unwrap().to_string();
+    assert_eq!(
+        stop_request(&json!({ "runId": run_id })).unwrap()["stopped"],
+        true
+    );
+    let _ = &cancel;
+    let rest: Vec<StreamEvent> = collect(rx)
+        .await
+        .into_iter()
+        .filter(|e| e.event != "output")
+        .collect();
     let names: Vec<&str> = rest.iter().map(|e| e.event.as_str()).collect();
     assert_eq!(names, ["result", "done"]);
     assert_eq!(rest[0].data["cancelled"], true);
@@ -394,6 +640,11 @@ async fn cancel_kills_the_process_tree_and_still_reports_what_arrived() {
     assert_eq!(rest[0].data["intervals"], 1);
     assert_eq!(rest[1].data, json!({ "exitCode": 130, "cancelled": true }));
     assert_dies(grandchild).await;
+    // The run is gone once it ended; a late Stop is a no-op, not an error.
+    assert_eq!(
+        stop_request(&json!({ "runId": run_id })).unwrap()["stopped"],
+        false
+    );
 }
 
 #[cfg(unix)]
@@ -421,14 +672,15 @@ async fn stream_spawn_failure_is_an_error_event() {
     .unwrap();
     let events = collect(rx).await;
     let names: Vec<&str> = events.iter().map(|e| e.event.as_str()).collect();
-    assert_eq!(names, ["started", "error", "done"]);
-    assert_eq!(events[0].data["live"], false);
-    assert_eq!(events[1].data["exitCode"], 1);
-    assert!(events[1].data["message"]
+    // A failed spawn never emitted a process, so it must not announce that the
+    // test started (the page would otherwise begin its countdown).
+    assert_eq!(names, ["error", "done"]);
+    assert_eq!(events[0].data["exitCode"], 1);
+    assert!(events[0].data["message"]
         .as_str()
         .unwrap()
         .starts_with("spawn /nonexistent/iperf3"));
-    assert_eq!(events[2].data, json!({ "exitCode": 1, "cancelled": false }));
+    assert_eq!(events[1].data, json!({ "exitCode": 1, "cancelled": false }));
 }
 
 #[tokio::test]
@@ -549,13 +801,16 @@ async fn status_has_the_js_shape() {
         [
             "available",
             "executable",
+            "source",
             "version",
             "versionInfo",
             "capabilities",
             "message",
             "install",
             "localAddresses",
-            "helpers"
+            "helpers",
+            "managed",
+            "skipped"
         ]
     );
     for entry in status["localAddresses"].as_array().unwrap() {

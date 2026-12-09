@@ -15,9 +15,11 @@ use std::sync::Arc;
 use probex_api::ApiState;
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
-/// Linux draws its own title bar: GNOME sizes decorations from the GTK theme
-/// with no per-app override (same decision as the Electron build).
-pub const USE_CUSTOM_TITLE_BAR: bool = cfg!(target_os = "linux");
+/// Linux and Windows draw their own title bar so the dark theme, the app menus
+/// and the centred command box share one row with the window buttons (GNOME
+/// sizes native decorations from the GTK theme; Windows paints them white).
+/// macOS keeps its native frame and traffic lights.
+pub const USE_CUSTOM_TITLE_BAR: bool = cfg!(any(target_os = "linux", target_os = "windows"));
 const DEFAULT_WINDOW_FRACTION: f64 = 0.75;
 
 pub struct Core {

@@ -38,8 +38,7 @@
      the transfer panels so a dense view fits more rows at once. Control sizes
      are deliberately untouched — inputs stay 28px tall and buttons keep their
      box, so nothing got harder to hit. */
-  /* Self-drawn title bar on Linux (see `.has-custom-titlebar` below). GNOME's
-     own decoration is ~46px with 24px buttons; these are the shrunk values. */
+  /* The top bar also serves as the self-drawn Linux title bar. */
   --titlebar-h: 28px;
   --titlebar-btn: 18px;
   --mono: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
@@ -126,24 +125,30 @@ button {
   height: 100vh;
   min-height: 0;
   display: grid;
-  grid-template-rows: minmax(0, 1fr) 18px;
+  grid-template-rows: var(--titlebar-h) minmax(0, 1fr) 18px;
   background:
     radial-gradient(circle at 55% 38%, rgba(var(--accent-rgb), 0.07), transparent 25%),
     linear-gradient(180deg, #0b1014 0%, #070a0d 100%);
 }
 
 .system-menu {
-  display: none;
+  display: grid;
   position: relative;
   grid-template-columns: 1fr auto 1fr;
   align-items: center;
   min-width: 0;
-  height: 40px;
-  padding: 0 12px 0 28px;
-  background: #e9e9e9;
-  border-bottom: 1px solid #c5c5c5;
-  color: #1b232c;
-  font-size: 14px;
+  height: var(--titlebar-h);
+  padding: 0 12px;
+  background: var(--bg-deep);
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+html:not(.has-custom-titlebar) .system-menu > .menu-items,
+html:not(.has-custom-titlebar) .system-menu > .window-dots,
+html:not(.has-custom-titlebar) .system-menu > .app-menu-popup {
+  display: none;
 }
 
 .menu-items {
@@ -153,10 +158,7 @@ button {
   min-width: 0;
 }
 
-/* The app mark that heads the menu row. It is decorative (the triggers carry
-   the names) and stays inside the drag region, so a press-and-move starting on
-   it still moves the window; `draggable="false"` in the markup keeps Chromium
-   from starting an image drag instead. */
+/* Decorative; `draggable="false"` keeps a press on it moving the window. */
 .app-menu-mark {
   flex-shrink: 0;
   width: 16px;
@@ -167,18 +169,15 @@ button {
   -webkit-user-drag: none;
 }
 
-/* The menu triggers and popup live inside the title bar's drag region, so both
-   have to opt out or their clicks are swallowed by the window drag. The trigger
-   keeps the title bar's own ink; a light popup matches the native Linux menu it
-   stands in for. */
+/* Menu triggers and the popup sit inside the drag region, so both opt out. */
 .app-menu-trigger {
   -webkit-app-region: no-drag;
   display: inline-flex;
   align-items: center;
-  min-height: 24px;
+  min-height: 22px;
   padding: 2px 7px;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: inherit;
   font: inherit;
@@ -188,16 +187,18 @@ button {
 }
 
 .app-menu-trigger:hover {
-  background: rgba(27, 35, 44, 0.08);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
 }
 
 .app-menu-trigger[aria-expanded="true"] {
-  background: rgba(27, 35, 44, 0.14);
+  background: rgba(var(--accent-rgb), 0.14);
+  color: var(--text);
 }
 
 .app-menu-trigger:focus-visible {
-  outline: 2px solid #3d7fc4;
-  outline-offset: -2px;
+  outline: 1px solid rgba(var(--accent-rgb), 0.7);
+  outline-offset: -1px;
 }
 
 .app-menu-popup {
@@ -210,11 +211,11 @@ button {
   max-height: calc(100vh - 52px);
   overflow-y: auto;
   padding: 5px;
-  border: 1px solid #b9b9b9;
-  border-radius: 6px;
-  background: #f7f7f7;
-  color: #1b232c;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  color: var(--text);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
   -webkit-app-region: no-drag;
   user-select: none;
 }
@@ -228,7 +229,7 @@ button {
   min-height: 26px;
   padding: 4px 8px;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: inherit;
   font-family: var(--ui);
@@ -239,13 +240,14 @@ button {
 
 .app-menu-item:hover,
 .app-menu-item:focus-visible {
-  background: #dbe7f7;
+  background: rgba(var(--accent-rgb), 0.14);
   outline: none;
 }
 
 .app-menu-item:disabled {
   background: transparent;
-  color: #9aa3ad;
+  color: var(--text-muted);
+  opacity: 0.6;
 }
 
 .app-menu-check {
@@ -253,7 +255,7 @@ button {
   place-items: center;
   width: 14px;
   height: 14px;
-  color: #0b7a66;
+  color: var(--accent);
 }
 
 .app-menu-check .icon {
@@ -270,26 +272,21 @@ button {
 
 .app-menu-key {
   padding-left: 16px;
-  color: #6f7b88;
+  color: var(--text-muted);
   font-family: var(--mono);
   font-size: 11px;
   white-space: nowrap;
 }
 
-.app-menu-item:disabled .app-menu-key {
-  color: #b3bac2;
-}
-
 .app-menu-separator {
   height: 1px;
   margin: 4px 6px;
-  background: #d6d6d6;
+  background: var(--border);
 }
 
-/* The command box sits on the title bar's centred track. It is a button, not
-   an input: the palette it raises owns the real field, so the label here can
-   stay a plain hint. */
+/* A button rather than an input: the palette it raises owns the real field. */
 .system-menu > .titlebar-command {
+  grid-column: 2;
   justify-self: center;
 }
 
@@ -297,61 +294,54 @@ button {
   justify-self: end;
   display: flex;
   align-items: center;
-  gap: 12px;
 }
 
 .window-dot {
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
   padding: 0;
-  border: 1px solid #cfcfcf;
-  border-radius: 50%;
-  background: #d8d8d8;
-  color: #414d5b;
-  font-size: 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
   line-height: 1;
   cursor: pointer;
 }
 
+.window-dot .icon {
+  width: 12px;
+  height: 12px;
+}
+
 .window-dot:hover {
-  background: #c9c9c9;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
 }
 
 .window-dot:active {
-  background: #b8b8b8;
+  background: rgba(255, 255, 255, 0.14);
 }
 
 .window-dot-close:hover {
-  border-color: #e81123;
   background: #e81123;
   color: #fff;
 }
 
 .window-dot-close:active {
-  border-color: #c50f1f;
   background: #c50f1f;
 }
 
-/* The command palette's permanent home. It takes the title bar's centre track,
-   which used to hold the product name, so it costs the workspace no height and
-   replaces a brand that the window frame and the About dialog already state.
-   Shaped like the field it opens rather than like a button, because the click
-   lands in that field. `no-drag` is mandatory: the title bar is a drag region
-   and would otherwise swallow the press. */
 .titlebar-command {
   -webkit-app-region: no-drag;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  width: clamp(180px, 28vw, 400px);
-  height: 20px;
+  width: min(600px, calc(100vw - 32px));
+  height: 22px;
   padding: 0 8px;
-  border: 1px solid #c6cbd1;
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  background: #f7f8f9;
-  color: #59636f;
+  background: var(--bg-soft);
+  color: var(--text-dim);
   font-family: var(--ui);
   font-size: 11px;
   line-height: 1;
@@ -361,9 +351,9 @@ button {
 }
 
 .titlebar-command:hover {
-  border-color: #aab2bb;
-  background: #fff;
-  color: #2c3540;
+  border-color: rgba(var(--accent-rgb), 0.45);
+  background: var(--bg-panel);
+  color: var(--text);
 }
 
 .titlebar-command .icon {
@@ -383,72 +373,85 @@ button {
 .titlebar-command-key {
   flex-shrink: 0;
   padding: 1px 5px;
-  border: 1px solid #d3d7dc;
+  border: 1px solid var(--border);
   border-radius: var(--radius-xs);
-  background: #eef0f2;
-  color: #77808b;
+  background: var(--bg-elev);
+  color: var(--text-muted);
   font-family: var(--mono);
   font-size: 9px;
 }
 
-/* Below this the menu names and the command box are fighting for the same
-   row; the box keeps its label but gives up the shortcut chip and some
-   width so the menus never run into it. */
+/* Leaves room for the menus on the left and the window buttons on the right. */
+.has-custom-titlebar .titlebar-command {
+  width: clamp(180px, 34vw, 480px);
+}
+
+@media (max-width: 1000px) {
+  .has-custom-titlebar .app-menu-trigger {
+    padding-left: 3px;
+    padding-right: 3px;
+    font-size: 11px;
+  }
+}
+
+/* Below this the menus and the command box compete for the row. */
 @media (max-width: 900px) {
-  .titlebar-command {
+  .has-custom-titlebar .titlebar-command {
     width: 140px;
   }
 
-  .titlebar-command-key {
+  .has-custom-titlebar .titlebar-command-key {
     display: none;
   }
 }
 
-/* Linux only: the window is frameless (see main.js), so this bar *is* the title
-   bar. It must survive every breakpoint — hiding it would leave the window with
-   no way to drag, minimise or close — hence the explicit grid placement and the
-   specificity that outranks both the `display: none` and the 3-row template in
-   the narrow media queries. */
+/* A frameless window's title bar is also its drag region. */
 .has-custom-titlebar .system-menu {
-  display: grid;
-  height: var(--titlebar-h);
-  /* Symmetric, or the grid content box shifts and the title centres off-axis. */
-  padding: 0 12px;
-  font-size: 12px;
   -webkit-app-region: drag;
   user-select: none;
 }
 
-/* Pinned rather than auto-placed: the command box must stay in the `auto`
-   track even if `.menu-items` is hidden or emptied, which would otherwise let
-   it slide left into column 1 and drag the buttons into column 2. */
+/* Pinned so the command box keeps the centre track even if the menus empty. */
 .has-custom-titlebar .system-menu > .menu-items {
   grid-column: 1;
-  color: #4a5666;
-  /* The triggers carry their own horizontal padding now, so the old 18px gap
-     between bare labels would double-space them. */
   gap: 2px;
-}
-
-.has-custom-titlebar .system-menu > .titlebar-command {
-  grid-column: 2;
 }
 
 .has-custom-titlebar .system-menu > .window-dots {
   grid-column: 3;
-  gap: 6px;
-  /* Buttons must opt out of the parent drag region or they swallow clicks. */
+  gap: 4px;
   -webkit-app-region: no-drag;
 }
 
 .has-custom-titlebar .window-dot {
-  width: var(--titlebar-btn);
-  height: var(--titlebar-btn);
-  font-size: 9px;
+  width: calc(var(--titlebar-btn) + 6px);
+  height: calc(var(--titlebar-btn) + 4px);
+  border-radius: var(--radius-xs);
 }
 
-.has-custom-titlebar .app-root {
-  grid-template-rows: var(--titlebar-h) minmax(0, 1fr) 18px;
+/* Windows: full-height caption buttons flush with the right edge. */
+.platform-win32.has-custom-titlebar {
+  --titlebar-h: 32px;
+}
+
+/* The negative margin keeps the bar's padding symmetric so the command box
+   stays centred while the buttons reach the window edge. */
+.platform-win32.has-custom-titlebar .system-menu > .window-dots {
+  align-self: stretch;
+  gap: 0;
+  margin-right: -12px;
+}
+
+.platform-win32.has-custom-titlebar .window-dot {
+  width: 46px;
+  height: 100%;
+  border-radius: 0;
+}
+
+.platform-win32.has-custom-titlebar .window-dot .icon {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.4;
 }
 
 .command-row,
@@ -1970,15 +1973,156 @@ input[type="checkbox"] {
   box-shadow: 0 0 10px rgba(239, 95, 113, 0.12);
 }
 
-.device-card-action.action-capture {
+.device-card-action.action-capture,
+.device-card-action.action-record-start {
   border-color: rgba(var(--accent-blue-rgb), 0.22);
   background: rgba(var(--accent-blue-rgb), 0.06);
   color: var(--theme-accent-text, #8ccff0);
 }
-.device-card-action.action-capture:hover {
+.device-card-action.action-capture:hover,
+.device-card-action.action-record-start:hover {
   border-color: rgba(var(--accent-blue-rgb), 0.44);
   background: rgba(var(--accent-blue-rgb), 0.12);
   color: var(--theme-accent-text-strong, #b8e4f7);
+}
+
+.device-card-action.action-record-stop {
+  border-color: rgba(239, 95, 113, 0.5);
+  background: rgba(239, 95, 113, 0.06);
+  color: var(--danger);
+  font-weight: 700;
+}
+.device-card-action.action-record-stop:hover {
+  border-color: rgba(239, 95, 113, 0.7);
+  background: rgba(239, 95, 113, 0.14);
+}
+
+/* ── Capture (recording) panel ───────────────────────────────────────── */
+
+.device-card-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 18px;
+  padding: 0 10px 6px;
+}
+
+.device-card-params {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.device-card-row {
+  display: flex;
+  gap: 5px;
+  width: 100%;
+}
+
+.rec-badge {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+.rec-badge.is-recording {
+  color: var(--danger);
+  background: rgba(239, 95, 113, 0.12);
+  border-color: rgba(239, 95, 113, 0.3);
+  animation: rec-blink 1.6s ease-in-out infinite;
+}
+.rec-badge.is-waiting {
+  color: var(--warning);
+  background: rgba(226, 171, 47, 0.12);
+  border-color: rgba(226, 171, 47, 0.3);
+}
+.rec-badge.is-saved {
+  color: var(--text-dim);
+  background: rgba(116, 135, 158, 0.08);
+  border-color: rgba(116, 135, 158, 0.2);
+}
+
+@keyframes rec-blink {
+  0%, 100% { opacity: 1; }
+  50%      { opacity: 0.55; }
+}
+
+.rec-panel {
+  margin: 0 10px 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(116, 135, 158, 0.16);
+}
+
+.rec-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.rec-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rec-stat-value {
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rec-panel.is-stopped .rec-stat-value {
+  color: var(--text-dim);
+}
+
+.rec-stat-label {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.rec-file {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 9px;
+  min-width: 0;
+}
+.rec-file-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rec-file-note {
+  flex-shrink: 0;
+  color: var(--warning);
+}
+
+.device-card.is-recording {
+  border-color: rgba(239, 95, 113, 0.4);
+}
+
+.rec-orphan-card .device-card-head .rec-badge {
+  margin-left: auto;
 }
 
 .device-card-action.action-retry {
@@ -2395,6 +2539,17 @@ input[type="checkbox"] {
   display: flex;
   gap: 6px;
   justify-content: flex-end;
+}
+
+.qc-edit-error {
+  border: 1px solid rgba(232, 92, 92, 0.35);
+  border-radius: var(--radius-sm);
+  background: rgba(232, 92, 92, 0.08);
+  color: #f08a8a;
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.4;
+  padding: 6px 8px;
 }
 
 .workspace {
@@ -2814,20 +2969,6 @@ input[type="checkbox"] {
   display: none;
 }
 
-/* The command palette's home on builds with a native title bar (Windows and
-   macOS). Linux draws its own title bar, and the command box there is the
-   always-visible entry — this one would be a second button for the same
-   action, so it stays out of the row. */
-.header-palette-btn {
-  display: none;
-}
-
-html:not(.has-custom-titlebar) .header-palette-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
 /* Queried against .workspace, which is what actually gets narrow. Below this
    the tab strip is scrolling for room, and the AI panel button can step aside
    because it already has an entry in the ⋯ menu wired to the same handler.
@@ -2906,6 +3047,21 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   min-width: 0;
 }
 
+/* The rail reopens the last tool, so the way back to the card list lives in
+   the tool's own header. It is absent from non-tool modes. */
+.toolset-back-btn {
+  display: none;
+  flex-shrink: 0;
+  margin-left: 6px;
+}
+
+.workspace[data-active-tab="iperf"] .toolset-back-btn,
+.workspace[data-active-tab="sms-pdu"] .toolset-back-btn,
+.workspace[data-active-tab="file-xfer"] .toolset-back-btn,
+.workspace[data-active-tab="usb-tree"] .toolset-back-btn {
+  display: inline-flex;
+}
+
 /* Scan results are the only elastic item in the terminal context: they take
    their natural width and give it back first, so a long one ellipsizes instead
    of pushing Copy/Export off the edge. */
@@ -2959,6 +3115,17 @@ html:not(.has-custom-titlebar) .header-palette-btn {
      447px to 375px. */
   .header-context .clear-range-btn {
     display: none;
+  }
+
+  /* Keep the way back available once the tool name has taken the room. */
+  .toolset-back-btn .toolset-back-label {
+    display: none;
+  }
+
+  .toolset-back-btn {
+    width: 28px;
+    padding: 0;
+    justify-content: center;
   }
 }
 
@@ -3845,11 +4012,15 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 
 /* ── Decode Popup ─────────────────────────────────────────── */
 #decode-popup {
-  position: absolute;
+  /* Decode is a floating window, so its left/top values are viewport
+     coordinates. Keeping it absolute made the nearest overflow container clip
+     it and put its coordinate origin somewhere other than the pointer. */
+  position: fixed;
   z-index: 70;
   display: none;
   min-width: 220px;
-  max-width: 420px;
+  max-width: min(420px, calc(100vw - 16px));
+  box-sizing: border-box;
   border: 1px solid rgba(116, 135, 158, 0.28);
   border-radius: var(--radius-md);
   background: linear-gradient(160deg, #171e26, #0f161d);
@@ -6596,7 +6767,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   inset: 0;
   display: grid;
   place-items: start center;
-  padding-top: 12vh;
+  padding: calc(var(--titlebar-h) + 6px) 8px 8px;
   background: rgba(5, 8, 12, 0.72);
   z-index: 100;
 }
@@ -6606,7 +6777,10 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 }
 
 .palette-panel {
-  width: min(720px, 92vw);
+  display: flex;
+  flex-direction: column;
+  width: min(600px, calc(100vw - 32px));
+  max-height: calc(100vh - var(--titlebar-h) - 14px);
   border: 1px solid rgba(var(--accent-rgb), 0.22);
   border-radius: var(--radius-md);
   background: #111820;
@@ -6789,6 +6963,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 }
 
 .palette-input {
+  flex-shrink: 0;
   min-height: 44px;
   border: 0;
   border-bottom: 1px solid var(--border);
@@ -6798,6 +6973,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 }
 
 .palette-list {
+  min-height: 0;
   max-height: 320px;
   overflow: auto;
 }
@@ -6846,6 +7022,7 @@ html:not(.has-custom-titlebar) .header-palette-btn {
 }
 
 .palette-hint {
+  flex-shrink: 0;
   border-top: 1px solid var(--border);
   min-height: 30px;
   display: flex;
@@ -6992,14 +7169,6 @@ html:not(.has-custom-titlebar) .header-palette-btn {
   html,
   body {
     overflow: hidden;
-  }
-
-  .app-root {
-    grid-template-rows: minmax(0, 1fr) 18px;
-  }
-
-  .system-menu {
-    display: none;
   }
 
   .app-shell {

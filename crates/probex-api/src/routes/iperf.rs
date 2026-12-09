@@ -35,8 +35,28 @@ pub async fn stream(JsonBody(body): JsonBody) -> ApiResult {
     Ok(response)
 }
 
+pub async fn stop(JsonBody(body): JsonBody) -> ApiResult {
+    Ok(ok(probex_iperf::stop_request(&body)?))
+}
+
 pub async fn probe(JsonBody(body): JsonBody) -> ApiResult {
     Ok(ok(probex_iperf::probe_request(&body).await?))
+}
+
+pub async fn monitor_sample(JsonBody(body): JsonBody) -> ApiResult {
+    Ok(ok(probex_iperf::monitor::sample_request(&body).await?))
+}
+
+pub async fn install_status() -> Response {
+    ok(probex_iperf::install_status())
+}
+
+pub async fn install(JsonBody(body): JsonBody) -> ApiResult {
+    Ok(ok(probex_iperf::install_request(&body)?))
+}
+
+pub async fn adb_devices() -> Response {
+    ok(probex_iperf::adb_devices().await)
 }
 
 pub async fn report(State(state): State<ApiState>, JsonBody(body): JsonBody) -> ApiResult {

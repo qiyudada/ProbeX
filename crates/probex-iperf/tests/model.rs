@@ -104,6 +104,16 @@ fn capabilities_are_read_from_help() {
 }
 
 #[test]
+fn modern_versions_skip_the_blocking_help_probe() {
+    let caps = iperf_capabilities_from_version("iperf 3.22.1 (cJSON 1.7.19)")
+        .expect("3.17+ capabilities are known from the version");
+    assert_eq!(caps["jsonStream"], true);
+    assert_eq!(caps["forceflush"], true);
+    assert_eq!(caps["sctp"], false);
+    assert!(iperf_capabilities_from_version("iperf 3.1.3").is_none());
+}
+
+#[test]
 fn version_parsing_marks_pre_3_7_as_not_recommended() {
     assert_eq!(iperf_version_info("iperf 3.6")["recommended"], false);
     assert_eq!(iperf_version_info("iperf 3.7")["recommended"], true);

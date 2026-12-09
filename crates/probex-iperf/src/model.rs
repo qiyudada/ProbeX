@@ -264,6 +264,28 @@ pub fn iperf_capabilities_from_help(help: &str) -> Value {
     Value::Object(caps)
 }
 
+/// Capabilities that are fixed by the iperf3 release rather than by a build
+/// option. `--forceflush` arrived in 3.7 and line-delimited `--json-stream` in
+/// 3.17; for a newer release those two are enough to start a stream without a
+/// second blocking `--help` probe. Older or unparseable versions return `None`
+/// so the caller keeps using the authoritative help text.
+pub fn iperf_capabilities_from_version(text: &str) -> Option<Value> {
+    let info = iperf_version_info(text);
+    let major = info.get("major").and_then(Value::as_f64).unwrap_or(0.0);
+    let minor = info.get("minor").and_then(Value::as_f64).unwrap_or(0.0);
+    if major < 3.0 || (major == 3.0 && minor < 17.0) {
+        return None;
+    }
+    let mut caps = Map::new();
+    caps.insert("json".into(), Value::Bool(true));
+    for (name, _) in CAPABILITY_FLAGS {
+        // SCTP is a build-time option even in a new release. Everything else
+        // used by this page is part of the normal iperf3 3.17+ CLI.
+        caps.insert(name.into(), Value::Bool(name != "sctp"));
+    }
+    Some(Value::Object(caps))
+}
+
 static VERSION_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"([0-9]+)\.([0-9]+)(?:\.([0-9]+))?").unwrap());
 
@@ -312,7 +334,7 @@ pub fn iperf_install_plan(platform: &str, has_command: impl Fn(&str) -> bool) ->
         if has_command("winget") {
             commands.push(cmd(
                 "winget",
-                "winget install --id iperf.iperf3 -e",
+                "winget install --id ar51an.iPerf3 -e --source winget",
                 "Windows 10 1809+ / 11",
             ));
         }

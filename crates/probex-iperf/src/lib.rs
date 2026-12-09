@@ -10,9 +10,15 @@
 // crates and deliberately not boxed.
 #![allow(clippy::result_large_err)]
 
+pub mod install;
 pub mod js;
 pub mod model;
+pub mod monitor;
 pub mod runner;
 
+pub use install::{
+    install_request, install_status, prepare_managed_cygwin_runtime, MANAGED_VERSION,
+};
 pub use model::*;
+pub use monitor::{adb_devices, MonitorSpec};
 pub use runner::*;

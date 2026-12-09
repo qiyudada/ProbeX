@@ -96,6 +96,7 @@ pub struct Session {
     connect_on_data: AtomicBool,
     scan: Mutex<Option<FailureDetector>>,
     capture: Mutex<Option<CaptureHandle>>,
+    recording: Mutex<Option<Arc<crate::recording::Recording>>>,
     bus: EventBus,
     audit: Option<crate::audit::AuditSink>,
 }
@@ -129,6 +130,7 @@ impl Session {
             connect_on_data: AtomicBool::new(true),
             scan: Mutex::new(matcher.as_ref().map(|factory| factory())),
             capture: Mutex::new(None),
+            recording: Mutex::new(None),
             bus,
             audit,
         })
@@ -167,6 +169,14 @@ impl Session {
 
     pub fn set_capture(&self, capture: CaptureHandle) {
         *self.capture.lock().unwrap() = Some(capture);
+    }
+
+    pub fn set_recording(&self, recording: Option<Arc<crate::recording::Recording>>) {
+        *self.recording.lock().unwrap() = recording;
+    }
+
+    pub fn recording(&self) -> Option<Arc<crate::recording::Recording>> {
+        self.recording.lock().unwrap().clone()
     }
 
     pub fn capture_path(&self) -> Option<std::path::PathBuf> {
@@ -219,6 +229,9 @@ impl Session {
         let bytes = Bytes::copy_from_slice(chunk);
         if let Some(capture) = self.capture.lock().unwrap().as_ref() {
             capture.write(bytes.clone());
+        }
+        if let Some(recording) = self.recording.lock().unwrap().as_ref() {
+            recording.write(&bytes);
         }
         {
             let mut log = self.log.lock().unwrap();
@@ -357,6 +370,9 @@ impl Session {
             None => {}
         }
         self.taps.lock().unwrap().clear();
+        if let Some(recording) = self.recording.lock().unwrap().take() {
+            recording.detach("session_closed");
+        }
         if let Some(capture) = self.capture.lock().unwrap().take() {
             capture.finish();
         }

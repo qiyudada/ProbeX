@@ -80,6 +80,11 @@ pub fn build(state: ApiState) -> Router {
         .route("/api/serial/{id}/capture", post(sessions::capture))
         .route("/api/serial/{id}/disconnect", post(sessions::disconnect))
         .route("/api/serial/{id}/modem", post(sessions::modem_lines))
+        .route(
+            "/api/recordings",
+            get(sessions::recordings).post(sessions::start_recording),
+        )
+        .route("/api/recordings/{id}/stop", post(sessions::stop_recording))
         .route("/api/serial/{id}/agent-exec", post(agent::exec))
         .route("/api/serial/{id}/agent-capture", post(agent::capture))
         .route("/api/serial/{id}/agent-session", post(agent::session_info))
@@ -115,6 +120,13 @@ pub fn build(state: ApiState) -> Router {
         .route("/api/iperf/run", post(iperf::run))
         .route("/api/iperf/stream", post(iperf::stream))
         .route("/api/iperf/probe", post(iperf::probe))
+        .route("/api/iperf/stop", post(iperf::stop))
+        .route("/api/iperf/monitor/sample", post(iperf::monitor_sample))
+        .route("/api/iperf/adb-devices", get(iperf::adb_devices))
+        .route(
+            "/api/iperf/install",
+            get(iperf::install_status).post(iperf::install),
+        )
         .route("/api/iperf/report", post(iperf::report))
         .route("/api/iperf/save-report", post(iperf::save_report))
         // remote protocols and editor

@@ -202,6 +202,7 @@ pub async fn open_path(State(state): State<ApiState>, JsonBody(body): JsonBody) 
         }
         "project" => state.ctx.project_dir.clone(),
         "captures" => state.ctx.output_dir.join("captures"),
+        "recordings" => state.ctx.output_dir.join("captures").join("recordings"),
         "output" => state.ctx.output_dir.clone(),
         other => {
             return Err(ApiError(ProbeXError::bad_request(format!(

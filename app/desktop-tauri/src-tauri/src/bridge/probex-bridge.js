@@ -240,7 +240,7 @@
     return staged;
   }
 
-  // ── Title bar dragging (frameless Linux window) ───────────────────────
+  // ── Title bar dragging (frameless Linux/Windows window) ───────────────
   if (config.hasCustomTitleBar) {
     const interactive = '.app-menu-trigger, .app-menu-popup, .titlebar-command, .window-dots, button, input, select, textarea, a, [role="menuitem"]';
     document.addEventListener('mousedown', (event) => {

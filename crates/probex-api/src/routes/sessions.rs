@@ -264,6 +264,24 @@ pub async fn disconnect(State(state): State<ApiState>, Path(id): Path<String>) -
     Ok(ok(json!({ "ok": true })))
 }
 
+pub async fn recordings(State(state): State<ApiState>) -> Response {
+    ok(json!({ "recordings": state.service.recordings() }))
+}
+
+/// `POST /api/recordings` `{ sessionId }` — record the session's stream to a `.bin`.
+pub async fn start_recording(State(state): State<ApiState>, JsonBody(body): JsonBody) -> ApiResult {
+    Ok(ok(state.service.start_recording(&s(&body, "sessionId"))?))
+}
+
+pub async fn stop_recording(State(state): State<ApiState>, Path(id): Path<String>) -> ApiResult {
+    let service = state.service.clone();
+    // Stopping joins the writer thread after its final flush.
+    let snapshot = tokio::task::spawn_blocking(move || service.stop_recording(&id))
+        .await
+        .map_err(|e| ApiError(ProbeXError::app(e.to_string())))??;
+    Ok(ok(snapshot))
+}
+
 /// DTR/RTS control on a live serial session (`{ dtr?: bool, rts?: bool }`).
 pub async fn modem_lines(
     State(state): State<ApiState>,

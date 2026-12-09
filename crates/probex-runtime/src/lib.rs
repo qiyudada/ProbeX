@@ -10,6 +10,7 @@ pub mod audit;
 pub mod bus;
 pub mod capture;
 pub mod ids;
+pub mod recording;
 pub mod session;
 pub mod tasks;
 
@@ -25,6 +26,7 @@ pub use agent::{Approvals, Attachment};
 pub use audit::AuditSink;
 pub use bus::{BusEvent, EventBus};
 pub use capture::{CaptureBackend, CaptureHandle, RawFileBackend};
+pub use recording::Recording;
 pub use session::{FailureMatcher, RemoteTransport, Session, SessionInfo, Transport};
 pub use tasks::{AgentTasks, McpLauncher};
 
@@ -71,6 +73,7 @@ struct Inner {
     hooks: Hooks,
     bus: EventBus,
     sessions: RwLock<Vec<Arc<Session>>>,
+    recordings: Mutex<Vec<Arc<Recording>>>,
     contexts: Mutex<Vec<(String, Value)>>,
     approvals: Approvals,
     attachments: Mutex<Vec<Attachment>>,
@@ -101,6 +104,7 @@ impl ProbeXService {
                 hooks,
                 bus: EventBus::default(),
                 sessions: RwLock::new(Vec::new()),
+                recordings: Mutex::new(Vec::new()),
                 contexts: Mutex::new(Vec::new()),
                 approvals: Approvals::default(),
                 attachments: Mutex::new(Vec::new()),
@@ -327,6 +331,7 @@ impl ProbeXService {
         session.set_transport(Transport::Serial(link));
         session.update_info(|info| info.state = "connected".into());
         self.register_session(session.clone());
+        self.adopt_recording(&session);
         self.audit(
             &Actor::Ui,
             "session.open",
@@ -353,6 +358,174 @@ impl ProbeXService {
         let session = self.session_or_err(session_id)?;
         self.remove_session(&session, "session_closed");
         Ok(())
+    }
+
+    // ── Recordings ───────────────────────────────────────────────────────
+
+    pub fn recordings(&self) -> Vec<Value> {
+        let list = self.inner.recordings.lock().unwrap().clone();
+        list.iter().map(|r| self.recording_snapshot(r)).collect()
+    }
+
+    /// A recording still bound to a session whose port has failed is waiting
+    /// for the device, not recording.
+    fn recording_snapshot(&self, recording: &Recording) -> Value {
+        let mut snapshot = recording.snapshot();
+        if snapshot["state"] == "recording" {
+            let live = recording
+                .session_id()
+                .and_then(|sid| self.session(&sid))
+                .is_some_and(|s| s.state() == "connected" || s.state() == "connecting");
+            if !live {
+                snapshot["state"] = json!("waiting");
+            }
+        }
+        snapshot
+    }
+
+    /// Start recording everything the session receives from now on.
+    /// Idempotent per session: a second call returns the running recording.
+    pub fn start_recording(&self, session_id: &str) -> Result<Value, ProbeXError> {
+        let session = self.session_or_err(session_id)?;
+        if let Some(existing) = session.recording().filter(|r| !r.is_stopped()) {
+            return Ok(existing.snapshot());
+        }
+        let info = session.info();
+        let port = info
+            .port
+            .clone()
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| session.id.clone());
+        let dir = self
+            .inner
+            .config
+            .output_dir
+            .join("captures")
+            .join("recordings");
+        let stem = format!(
+            "{}-{}",
+            recording::file_token(&port),
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        let mut path = dir.join(format!("{stem}.bin"));
+        let mut n = 2;
+        while path.exists() {
+            path = dir.join(format!("{stem}-{n}.bin"));
+            n += 1;
+        }
+        let id = ids::new_id("rec");
+        let bus = self.inner.bus.clone();
+        let error_id = id.clone();
+        let recording = Recording::start(
+            id,
+            info.kind.clone(),
+            port,
+            session.id.clone(),
+            path,
+            move |message| {
+                bus.publish(json!({
+                    "type": "recording.error",
+                    "recordingId": error_id,
+                    "message": message,
+                }));
+            },
+        )
+        .map_err(|e| ProbeXError::app(format!("Cannot create recording file: {e}")))?;
+        let recording = Arc::new(recording);
+        session.set_recording(Some(recording.clone()));
+        self.inner
+            .recordings
+            .lock()
+            .unwrap()
+            .push(recording.clone());
+        let snapshot = recording.snapshot();
+        self.audit(
+            &Actor::Ui,
+            "recording.start",
+            Some(&session.id),
+            json!({ "path": snapshot["path"] }),
+            "ok",
+        );
+        self.publish_recording(&snapshot);
+        Ok(snapshot)
+    }
+
+    /// Stop a recording and close its file. Blocks until the file is flushed.
+    pub fn stop_recording(&self, recording_id: &str) -> Result<Value, ProbeXError> {
+        let recording = {
+            let mut list = self.inner.recordings.lock().unwrap();
+            let index = list
+                .iter()
+                .position(|r| r.id == recording_id)
+                .ok_or_else(|| {
+                    ProbeXError::new(
+                        ErrorCode::NotFound,
+                        format!("Recording not found: {recording_id}"),
+                    )
+                })?;
+            list.remove(index)
+        };
+        if let Some(session) = recording.session_id().and_then(|sid| self.session(&sid)) {
+            if session
+                .recording()
+                .is_some_and(|r| Arc::ptr_eq(&r, &recording))
+            {
+                session.set_recording(None);
+            }
+        }
+        let snapshot = recording.stop();
+        self.audit(
+            &Actor::Ui,
+            "recording.stop",
+            snapshot["sessionId"].as_str(),
+            json!({ "path": snapshot["path"], "bytes": snapshot["bytes"] }),
+            "ok",
+        );
+        self.publish_recording(&snapshot);
+        Ok(snapshot)
+    }
+
+    /// A serial port that comes back (device reset, auto-reconnect) resumes
+    /// the recording that was following it, into the same file.
+    fn adopt_recording(&self, session: &Arc<Session>) {
+        let Some(port) = session.info().port else {
+            return;
+        };
+        let candidate = self
+            .inner
+            .recordings
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r.kind == "serial"
+                    && r.port == port
+                    && !r.is_stopped()
+                    && r.session_id().is_none_or(|sid| {
+                        sid != session.id
+                            && self
+                                .session(&sid)
+                                .is_none_or(|old| old.state() != "connected")
+                    })
+            })
+            .cloned();
+        let Some(recording) = candidate else {
+            return;
+        };
+        if let Some(old) = recording.session_id().and_then(|sid| self.session(&sid)) {
+            old.set_recording(None);
+            recording.detach("session_failed");
+        }
+        recording.attach(&session.id);
+        session.set_recording(Some(recording.clone()));
+        self.publish_recording(&self.recording_snapshot(&recording));
+    }
+
+    fn publish_recording(&self, snapshot: &Value) {
+        let mut payload = snapshot.clone();
+        payload["type"] = json!("recording.state");
+        payload["sessionType"] = snapshot["type"].clone();
+        self.inner.bus.publish(payload);
     }
 
     /// `DELETE /api/sessions/:id` — also removes the Recent entry.

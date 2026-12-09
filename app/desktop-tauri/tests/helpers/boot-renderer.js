@@ -20,7 +20,7 @@ const appRoot = path.resolve(__dirname, '..', '..', 'src');
  * aborts every listener registration after it — the app still renders, but most
  * buttons stop responding.
  */
-function bootRenderer({ elements, createElement, querySelector, querySelectorAll, platform, initialTheme, fetch } = {}) {
+function bootRenderer({ elements, createElement, querySelector, querySelectorAll, platform, initialTheme, fetch, localStorage } = {}) {
   const listeners = new Map();
   const documentHandlers = new Map();
   // id -> factory. Real elements are substituted in for the handful of ids a
@@ -108,6 +108,7 @@ function bootRenderer({ elements, createElement, querySelector, querySelectorAll
     WebSocket: function WebSocketStub() { return mk('ws'); },
     process: { platform: 'linux', env: {} },
   };
+  if (localStorage) base.localStorage = localStorage;
 
   // The get trap answers every unknown name with a stub, and for a contextified
   // Proxy sandbox that includes the context's own intrinsics: without this list,

@@ -110,6 +110,40 @@ test('a hot-plug rescans the port list only when the usb signature moves', async
   }
 });
 
+test('the home port count follows serial ports added and removed while visible', async () => {
+  const probe = bootRenderer();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    let listed = [{ device: 'COM1', displayName: 'COM1' }];
+    probe.sandbox.fetchPortPayload = async () => ({ ports: listed });
+    probe.read(`
+      els.homePortsStatus = { textContent: '' };
+      els.homePortsDot = { classList: { on: false, toggle(name, value) { this.on = value; } } };
+      state.activeTab = 'home';
+      homePortsPresenceSeen = null;
+      homePortsPollBusy = false;
+    `);
+
+    await probe.call('pollHomePorts');
+    assert.equal(probe.read('els.homePortsStatus.textContent'), '1 port detected');
+    assert.equal(probe.read('els.homePortsDot.classList.on'), true);
+
+    listed = [
+      { device: 'COM1', displayName: 'COM1' },
+      { device: 'COM7', displayName: 'COM7' },
+    ];
+    await probe.call('pollHomePorts');
+    assert.equal(probe.read('els.homePortsStatus.textContent'), '2 ports detected');
+
+    listed = [];
+    await probe.call('pollHomePorts');
+    assert.equal(probe.read('els.homePortsStatus.textContent'), '0 ports detected');
+    assert.equal(probe.read('els.homePortsDot.classList.on'), false);
+  } finally {
+    probe.cleanup();
+  }
+});
+
 test('the topology lifts hub ports onto the hub, merges a port into its device, and tags interfaces by role', () => {
   const probe = boot();
   try {

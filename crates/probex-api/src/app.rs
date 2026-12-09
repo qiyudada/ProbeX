@@ -130,6 +130,11 @@ pub fn boot(options: BootOptions) -> Result<ApiState, ProbeXError> {
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| paths.user_data_dir.clone()));
 
+    let managed_iperf_root = paths.user_data_dir.join("tools");
+    probex_iperf::set_managed_iperf_dir(managed_iperf_root.join("iperf3"));
+    if let Err(err) = probex_iperf::prepare_managed_cygwin_runtime(&managed_iperf_root) {
+        tracing::warn!("managed iperf3 Cygwin configuration skipped: {err}");
+    }
     let user_data = paths.user_data_dir.clone();
     let user_data_remove = user_data.clone();
     let audit_log = Arc::new(Mutex::new(AuditLog::new(paths.audit_log_path())));

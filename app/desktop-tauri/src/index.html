@@ -7,11 +7,13 @@
   <link rel="icon" type="image/png" href="./assets/app-icon.png">
   <link rel="stylesheet" href="https://cdn-font.hyperos.mi.com/font/css?family=MiSans_VF:VF:Chinese_Simplify,Latin&amp;display=swap">
   <script>
-    // The Tauri bridge init script has already run, so this is available before first paint. The
-    // frameless Linux window has no OS title bar, so the class both reveals
-    // `.system-menu` and reserves its row in the app grid.
+    // The Tauri bridge init script has already run, so the frameless
+    // Linux/Windows window can enable its custom title bar before first paint.
     if (window.probexDesktop && window.probexDesktop.hasCustomTitleBar) {
       document.documentElement.classList.add('has-custom-titlebar');
+    }
+    if (window.probexDesktop && window.probexDesktop.platform) {
+      document.documentElement.classList.add('platform-' + window.probexDesktop.platform);
     }
   </script>
   <script src="./theme.js"></script>
@@ -121,11 +123,8 @@
     </svg>
   <div class="app-root" data-platform="linux">
     <nav class="system-menu" aria-label="Application menu">
-      <!-- Real menus, not labels: each trigger opens the popup below, which the
-           renderer fills from buildAppMenuModel(). The bar draws its own menus
-           because the Linux window is frameless (see main.js); the native
-           Electron menu still exists for its accelerators, but it is never
-           visible here. -->
+      <!-- The frameless Linux window draws its own menus; native-frame
+           platforms hide them and keep the shared command entry. -->
       <div class="menu-items" id="app-menu-bar" role="menubar" aria-label="Main menu">
         <!-- The app's own mark at the head of the row. The frameless window has
              no OS title text and the drawn title was dropped for the command
@@ -139,12 +138,7 @@
         <button type="button" class="app-menu-trigger" data-app-menu="navigate" role="menuitem" aria-haspopup="menu" aria-expanded="false">Navigate</button>
         <button type="button" class="app-menu-trigger" data-app-menu="help" role="menuitem" aria-haspopup="menu" aria-expanded="false">Help</button>
       </div>
-      <!-- The command palette now lives where the window title used to. The
-           title bar is already on screen, so the entry costs no workspace
-           height, and the drawn title text was repeating both the window
-           manager's own title and the brand row it replaced. The button is
-           shaped like the field it opens; clicking it raises the palette with
-           the input focused. -->
+      <!-- Shared by the custom title bar and platforms with native frames. -->
       <button type="button" id="open-command-palette" class="titlebar-command" title="Command Palette">
         <svg class="icon"><use href="#i-search"/></svg>
         <span class="titlebar-command-label">Type a command…</span>
@@ -455,14 +449,16 @@
               <span class="header-mode-name">USB Tree</span>
               <span class="info-copy info-copy-sm" id="usb-tree-head-status">Not loaded</span>
             </div>
+
+            <!-- The Tools rail button reopens the last tool directly. This is
+                 the deliberate way back to the card list when another tool is
+                 needed. -->
+            <button type="button" id="toolset-back-btn" class="icon-btn has-label toolset-back-btn" title="Back to all tools" aria-controls="tools-drawer">
+              <svg class="icon"><use href="#i-grid"/></svg><span class="toolset-back-label">All tools</span>
+            </button>
           </div>
 
           <div class="header-toolbar" id="header-toolbar">
-            <!-- Windows and macOS keep the native frame, so there is no drawn
-                 title bar to host the command box. This is the same trigger,
-                 icon-sized, for those builds; on Linux the title-bar box is
-                 already there and CSS keeps this button out of the row. -->
-            <button id="header-command-palette" class="icon-btn header-palette-btn" title="Command Palette"><svg class="icon"><use href="#i-search"/></svg></button>
             <button type="button" class="at-status-pill" id="at-status-pill" title="AT Panel Off" aria-pressed="false">AT<span class="at-dot"></span></button>
             <button type="button" id="terminal-timestamp-toggle" class="icon-btn has-label" title="Show serial timestamps" aria-label="Show serial timestamps" aria-pressed="false"><svg class="icon"><use href="#i-clock"/></svg>Timestamp</button>
 
@@ -703,7 +699,7 @@
                shown here comes from its JSON, and the command that produced it
                is always visible. -->
           <section class="panel" data-panel="iperf">
-            <div class="iperf-stage">
+            <div id="iperf-stage" class="iperf-stage">
               <!-- Environment strip. Answers "can this machine run a test?"
                    before the user fills anything in, and carries the install
                    guidance when the answer is no. -->
@@ -716,6 +712,17 @@
                 <span id="iperf-env-helpers" class="iperf-env-helpers"></span>
                 <button id="iperf-status-btn" class="action-btn action-small action-neutral" type="button">Recheck</button>
               </div>
+              <!-- Windows has no packaged iperf3; probeX fetches a pinned
+                   current build only when the user asks for it. -->
+              <div id="iperf-get" class="iperf-get hidden">
+                <div class="iperf-get-text">
+                  <span class="iperf-get-title">iperf3 3.22.1 for Windows</span>
+                  <span id="iperf-get-note" class="iperf-get-note"></span>
+                </div>
+                <div id="iperf-get-progress" class="iperf-get-progress hidden"><span id="iperf-get-bar" class="iperf-get-bar"></span></div>
+                <button id="iperf-get-btn" class="action-btn action-small" type="button">Download</button>
+                <button id="iperf-get-zip" class="action-btn action-small action-neutral" type="button" title="Use an iperf-3.22.1-win64.zip downloaded in a browser">From zip…</button>
+              </div>
               <div id="iperf-install" class="iperf-install hidden">
                 <div class="iperf-install-head">
                   <span class="iperf-install-title">Install iperf3 on this machine</span>
@@ -724,8 +731,23 @@
                 <div id="iperf-install-commands" class="iperf-install-commands"></div>
               </div>
 
+              <div id="iperf-runbar" class="iperf-runbar">
+                <div class="iperf-runbar-main">
+                  <span id="iperf-runbar-state" class="iperf-runbar-state">Idle</span>
+                  <span id="iperf-runbar-path" class="iperf-runbar-path">Set a data path to begin</span>
+                </div>
+                <div class="iperf-runbar-vitals" aria-live="polite">
+                  <span class="iperf-vital"><span>Now</span><strong id="iperf-runbar-throughput">—</strong></span>
+                  <span class="iperf-vital"><span>CPU</span><strong id="iperf-runbar-cpu">—</strong></span>
+                  <span id="iperf-runbar-watch" class="iperf-runbar-watch"></span>
+                </div>
+                <button id="iperf-runbar-stop" class="action-btn action-small action-danger hidden" type="button">Stop</button>
+                <button id="iperf-setup-toggle" class="action-btn action-small action-neutral" type="button" aria-controls="iperf-setup-column" aria-expanded="true">Collapse setup</button>
+                <div id="iperf-runbar-progress" class="iperf-runbar-progress hidden"><span id="iperf-runbar-progress-bar"></span></div>
+              </div>
+
               <div class="iperf-columns">
-                <div class="iperf-column">
+                <div id="iperf-setup-column" class="iperf-column iperf-setup-column">
                   <!-- Data path: the two endpoints and the direction. This is
                        the part that makes a number mean something, so it leads
                        the page rather than sitting in an advanced section. -->
@@ -846,6 +868,57 @@
                     </div>
                   </div>
 
+                  <!-- Monitor: what the device (or this machine) is doing while
+                       the bytes flow. Sampled on its own timer during the run,
+                       so a CPU-bound or busy wifi daemon is visible next to
+                       the throughput instead of guessed at afterwards. -->
+                  <div class="iperf-card">
+                    <div class="file-xfer-card-head">
+                      <span class="section-label">Monitor during run</span>
+                      <label class="toggle-label iperf-toggle"><input id="iperf-monitor-enabled" type="checkbox"> Enable</label>
+                    </div>
+                    <div class="file-xfer-card-body">
+                      <div class="iperf-field-row">
+                        <label class="ns-field">
+                          <span class="ns-field-label">Source</span>
+                          <select id="iperf-monitor-source" class="compact-select">
+                            <option value="adb">Device over adb</option>
+                            <option value="local">This machine (top)</option>
+                          </select>
+                        </label>
+                        <label class="ns-field iperf-field-grow">
+                          <span class="ns-field-label">Device</span>
+                          <span class="iperf-inline">
+                            <select id="iperf-monitor-serial" class="compact-select">
+                              <option value="">Default adb device</option>
+                            </select>
+                            <button id="iperf-monitor-devices" class="icon-btn" type="button" title="Refresh adb devices"><svg class="icon"><use href="#i-refresh"/></svg></button>
+                          </span>
+                        </label>
+                        <label class="ns-field iperf-field-port">
+                          <span class="ns-field-label">Every (s)</span>
+                          <input id="iperf-monitor-interval" class="compact-input" type="number" value="2" min="1" max="600">
+                        </label>
+                      </div>
+                      <div class="iperf-field-row">
+                        <label class="ns-field iperf-field-grow">
+                          <span class="ns-field-label">Watch processes (comma separated)</span>
+                          <input id="iperf-monitor-processes" class="compact-input" type="text" value="iperf3, wpa_supplicant, hostapd" spellcheck="false">
+                        </label>
+                      </div>
+                      <div class="iperf-field-row">
+                        <label class="ns-field iperf-field-grow">
+                          <span class="ns-field-label">Extra command (adb, optional)</span>
+                          <input id="iperf-monitor-command" class="compact-input" type="text" placeholder="e.g. cat /proc/net/wireless" maxlength="500" spellcheck="false">
+                        </label>
+                      </div>
+                      <div class="iperf-actions-row">
+                        <button id="iperf-monitor-sample" class="action-btn action-small action-neutral" type="button">Sample now</button>
+                        <span id="iperf-monitor-status" class="iperf-run-status">Off</span>
+                      </div>
+                    </div>
+                  </div>
+
                   <!-- The exact commands. Visible so the test can be reproduced
                        outside the app, and so the peer side is unambiguous. -->
                   <div class="iperf-card">
@@ -868,7 +941,7 @@
                   </div>
                 </div>
 
-                <div class="iperf-column">
+                <div id="iperf-output-column" class="iperf-column iperf-output-column">
                   <!-- Result: KPI tiles, both flows, the interval chart, the
                        findings. One card, read top to bottom, because the
                        numbers and what they mean belong together. -->
@@ -884,6 +957,8 @@
                         <div class="iperf-chart-head">
                           <span class="iperf-chart-title">Throughput per interval</span>
                           <span id="iperf-chart-legend" class="iperf-chart-legend"></span>
+                          <span class="iperf-chart-hint" title="Mouse wheel zooms at the pointer. Drag left or right to pan. Double-click resets.">Wheel: zoom · drag: pan · double-click: reset</span>
+                          <button id="iperf-chart-reset" class="action-btn action-small action-neutral" type="button" disabled>Reset zoom</button>
                           <button id="iperf-chart-table-toggle" class="action-btn action-small action-neutral" type="button" aria-pressed="false">Table</button>
                         </div>
                         <div id="iperf-chart" class="iperf-chart" aria-label="Throughput per interval"></div>
@@ -903,6 +978,41 @@
                         <summary>Report preview (Markdown)</summary>
                         <pre id="iperf-report" class="iperf-report hidden"></pre>
                       </details>
+                    </div>
+                  </div>
+
+                  <!-- Monitor view: the latest sample and the CPU timeline. -->
+                  <div id="iperf-monitor-card" class="iperf-card hidden">
+                    <div class="file-xfer-card-head">
+                      <span class="section-label">Monitor</span>
+                      <span id="iperf-monitor-meta" class="info-copy info-copy-sm">No sample yet</span>
+                    </div>
+                    <div class="file-xfer-card-body">
+                      <div id="iperf-monitor-kpis" class="iperf-kpi-row"></div>
+                      <div id="iperf-monitor-chart" class="iperf-monitor-chart" aria-label="CPU over time"></div>
+                      <div id="iperf-monitor-legend" class="iperf-chart-legend"></div>
+                      <table id="iperf-monitor-table" class="iperf-interval-table iperf-monitor-table"></table>
+                      <details class="iperf-details">
+                        <summary>Extra command output</summary>
+                        <pre id="iperf-monitor-custom" class="iperf-console iperf-console-small">—</pre>
+                      </details>
+                    </div>
+                  </div>
+
+                  <!-- iperf3's own console, mirrored: everything it prints on
+                       stdout and stderr, as it arrives. -->
+                  <div class="iperf-card">
+                    <div class="file-xfer-card-head">
+                      <span class="section-label">Live output</span>
+                      <span id="iperf-console-meta" class="info-copy info-copy-sm">iperf3 stdout / stderr</span>
+                      <span class="iperf-head-actions">
+                        <label class="toggle-label iperf-toggle"><input id="iperf-console-follow" type="checkbox" checked> Follow</label>
+                        <button id="iperf-console-copy" class="icon-btn" type="button" title="Copy output"><svg class="icon"><use href="#i-copy"/></svg></button>
+                        <button id="iperf-console-clear" class="action-btn action-small action-neutral" type="button">Clear</button>
+                      </span>
+                    </div>
+                    <div class="file-xfer-card-body">
+                      <pre id="iperf-console" class="iperf-console" tabindex="0">Output of the next run appears here.</pre>
                     </div>
                   </div>
 
@@ -1755,8 +1865,8 @@
                 <div id="settings-group-at-panel" class="settings-group-body">
                   <div class="settings-row">
                     <div class="settings-row-text">
-                      <div class="settings-row-title">Auto open AT panel for AT ports</div>
-                      <div class="settings-row-desc">Control automatic AT workflow behavior: open the composer whenever an AT port connects.</div>
+                      <div class="settings-row-title">Follow the active port's AT role</div>
+                      <div class="settings-row-desc">Open the AT composer for AT command ports and close it when another port is selected.</div>
                     </div>
                     <div class="settings-row-control">
                       <input id="setting-auto-open-at-panel" type="checkbox">
@@ -2347,8 +2457,8 @@
           <div id="qc-manage-form" class="qc-manage-form hidden">
             <div class="ns-config-row">
               <div class="ns-field">
-                <span class="ns-field-label">Name</span>
-                <input id="qc-edit-name" class="compact-input" type="text" placeholder="Display name">
+                <span class="ns-field-label">Name (optional)</span>
+                <input id="qc-edit-name" class="compact-input" type="text" placeholder="Defaults to the command">
               </div>
               <div class="ns-field">
                 <span class="ns-field-label">Category</span>
@@ -2386,6 +2496,7 @@
               <button id="qc-edit-save" class="action-btn action-primary">Save</button>
               <button id="qc-edit-cancel" class="toolbar-btn">Cancel</button>
             </div>
+            <div id="qc-edit-error" class="qc-edit-error" role="alert" hidden></div>
           </div>
         </div>
       </div>

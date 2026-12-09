@@ -59,15 +59,68 @@ test('AT auto-open respects the preference, other roles and failed connections',
   assert.equal(probe.read('state.atPanelVisible'), false);
 
   probe.read('state.profile.settings.autoOpenAtPanel = true');
+  await probe.call('connectPort', { portOverride: 'COM7', portInfo: { device: 'COM7', role: 'at' } });
+  assert.equal(probe.read('state.atPanelVisible'), true);
+
   await probe.call('connectPort', {
     portOverride: 'COM7',
     portInfo: { device: 'COM7', role: 'diag', description: 'Quectel modem diagnostic port' },
   });
-  assert.equal(probe.read('state.atPanelVisible'), false, 'a DIAG port is not an AT port');
+  assert.equal(probe.read('state.atPanelVisible'), false,
+    'switching from an AT port to a DIAG port must close the panel');
 
   fails = true;
   await probe.call('connectPort', { portOverride: 'COM7', portInfo: { device: 'COM7', role: 'at' } });
   assert.equal(probe.read('state.atPanelVisible'), false, 'a failed open does not show the panel');
+});
+
+test('switching between open sessions follows each serial port AT role', async (t) => {
+  const probe = await boot();
+  t.after(() => probe.cleanup());
+  const entry = (port) => ({
+    xterm: { focus() {} },
+    xtermFit: {},
+    observer: { disconnect() {} },
+    vpEl: {},
+    slot: { style: {}, querySelector() { return null; } },
+    text: '',
+    port,
+  });
+  probe.sandbox.__atEntry = entry('COM7');
+  probe.sandbox.__diagEntry = entry('COM8');
+  probe.sandbox.fitAndSnapTerminal = () => {};
+  probe.sandbox.scheduleAnalysisRefresh = () => {};
+  probe.sandbox.scheduleLiveLineNumberRefresh = () => {};
+  probe.sandbox.refreshActiveSessionItemClass = () => {};
+  probe.sandbox.updateFooterStatus = () => {};
+  probe.read(`
+    state.profile.settings.autoOpenAtPanel = true;
+    state.portCatalog = new Map([
+      ['COM7', { device: 'COM7', role: 'at' }],
+      ['COM8', { device: 'COM8', role: 'diag' }],
+    ]);
+    state.sessionsCache = [
+      { sessionId: 'at-session', type: 'serial', port: 'COM7', state: 'connected' },
+      { sessionId: 'diag-session', type: 'serial', port: 'COM8', state: 'connected' },
+    ];
+    state.activeTab = 'terminal';
+    terminalMap.set('at-session', __atEntry);
+    terminalMap.set('diag-session', __diagEntry);
+    state.atPanelVisible = true;
+  `);
+
+  probe.call('selectSessionForView', 'diag-session');
+  assert.equal(probe.read('state.atPanelVisible'), false,
+    'selecting a non-AT session closes the panel');
+
+  probe.call('selectSessionForView', 'at-session');
+  assert.equal(probe.read('state.atPanelVisible'), true,
+    'selecting an AT session opens the panel');
+
+  probe.call('setAtPanelVisible', false);
+  probe.call('selectSessionForView', 'at-session');
+  assert.equal(probe.read('state.atPanelVisible'), false,
+    're-selecting the same session keeps a manual close');
 });
 
 test('port scans update the catalog used by recent connections', async (t) => {

@@ -128,6 +128,60 @@
   gap: 6px;
 }
 
+.iperf-get {
+  border: 1px solid rgba(64, 156, 255, 0.34);
+  border-radius: var(--radius-md);
+  background: rgba(64, 156, 255, 0.06);
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.iperf-get.is-error {
+  border-color: rgba(229, 83, 75, 0.45);
+  background: rgba(229, 83, 75, 0.06);
+}
+
+.iperf-get-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.iperf-get-title {
+  font-weight: 600;
+}
+
+.iperf-get-note {
+  color: var(--text-muted, #8b949e);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.iperf-get.is-error .iperf-get-note {
+  color: #e5534b;
+}
+
+.iperf-get-progress {
+  width: 140px;
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(127, 127, 127, 0.25);
+  overflow: hidden;
+  flex: none;
+}
+
+.iperf-get-bar {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: #409cff;
+  transition: width 0.3s ease;
+}
+
 .iperf-install-head {
   display: flex;
   align-items: baseline;
@@ -186,6 +240,112 @@
   font-size: 10.5px;
 }
 
+/* ── Run instrument bar ────────────────────────────────────────────── */
+
+.iperf-runbar {
+  position: sticky;
+  top: 0;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-height: 40px;
+  padding: 7px 10px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: rgba(10, 16, 22, 0.96);
+  box-shadow: var(--shadow-panel);
+  backdrop-filter: blur(10px);
+}
+
+.iperf-runbar-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.iperf-runbar-state {
+  flex-shrink: 0;
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.iperf-runbar-state.is-running { color: var(--theme-accent-text, var(--accent)); }
+.iperf-runbar-state.is-ok { color: #8ef2c6; }
+.iperf-runbar-state.is-error { color: #ff8c9a; }
+
+.iperf-runbar-path {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.iperf-runbar-vitals {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.iperf-vital {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.iperf-vital > span {
+  color: var(--text-muted);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.iperf-vital strong {
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.iperf-runbar-watch {
+  max-width: 340px;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.iperf-runbar-progress {
+  position: absolute;
+  right: 1px;
+  bottom: 0;
+  left: 1px;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+  background: rgba(116, 135, 158, 0.16);
+}
+
+.iperf-runbar-progress > span {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: linear-gradient(90deg, rgba(var(--accent-rgb), 0.9), rgba(var(--accent-blue-rgb), 0.9));
+  transition: width 0.25s linear;
+}
+
 /* ── Layout ────────────────────────────────────────────────────────── */
 
 /* The panel's active display is declared here rather than in styles.css so the
@@ -201,6 +361,36 @@
   gap: 8px;
   align-items: start;
   min-height: 0;
+}
+
+.iperf-stage.is-setup-collapsed .iperf-columns {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (min-width: 1180px) {
+  .iperf-stage.is-setup-collapsed .iperf-output-column.has-live-monitor {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(320px, 0.7fr);
+    gap: 8px;
+    align-items: start;
+  }
+
+  .iperf-output-column.has-live-monitor .iperf-result-card {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .iperf-output-column.has-live-monitor #iperf-monitor-card {
+    position: sticky;
+    top: 54px;
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .iperf-output-column.has-live-monitor > .iperf-card:not(.iperf-result-card):not(#iperf-monitor-card),
+  .iperf-output-column.has-live-monitor > .iperf-import {
+    grid-column: 1 / -1;
+  }
 }
 
 @media (max-width: 1080px) {
@@ -498,6 +688,12 @@
   font-size: 11px;
 }
 
+.iperf-chart-hint {
+  color: var(--text-muted);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
 .iperf-chart-legend {
   display: inline-flex;
   gap: 10px;
@@ -570,7 +766,12 @@
 
 .iperf-chart .iperf-hit {
   fill: transparent;
-  cursor: crosshair;
+  cursor: grab;
+  touch-action: none;
+}
+
+.iperf-chart.is-panning .iperf-hit {
+  cursor: grabbing;
 }
 
 .iperf-chart-tooltip {
@@ -774,3 +975,103 @@
 
 #iperf-status.is-muted,
 #iperf-head-status.is-muted { color: var(--text-muted); }
+
+/* ── Live output (iperf3's console, mirrored) ──────────────────────── */
+
+.iperf-head-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.iperf-console {
+  margin: 0;
+  min-height: 120px;
+  max-height: 260px;
+  overflow: auto;
+  padding: 7px 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: #05090d;
+  color: #cfdbe8;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.iperf-console-small {
+  min-height: 0;
+  max-height: 180px;
+}
+
+.iperf-console .is-stderr { color: #ffb3bd; }
+.iperf-console .is-command { color: #8ec8ff; }
+.iperf-console .is-note { color: var(--text-muted); font-style: italic; }
+
+/* ── Monitor ───────────────────────────────────────────────────────── */
+
+.iperf-inline {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.iperf-inline select { flex: 1 1 auto; min-width: 0; }
+
+.iperf-monitor-chart {
+  height: 120px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: rgba(5, 9, 13, 0.6);
+}
+
+.iperf-monitor-chart svg { display: block; width: 100%; height: 100%; }
+
+.iperf-monitor-table td.is-missing { color: var(--text-muted); font-style: italic; }
+.iperf-monitor-table td.is-hot { color: #ffb86b; font-weight: 700; }
+.iperf-monitor-table tr.is-section td {
+  color: var(--text-muted);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* ── Live chart ────────────────────────────────────────────────────── */
+
+.iperf-chart .iperf-avg-line {
+  stroke: rgba(220, 232, 246, 0.45);
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+}
+
+.iperf-chart .iperf-avg-label { fill: rgba(220, 232, 246, 0.7); }
+
+.iperf-chart .iperf-live-pulse {
+  fill: none;
+  stroke: #338ced;
+  stroke-width: 2;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: iperf-live-pulse 1.2s ease-out infinite;
+}
+
+.iperf-chart .iperf-live-tag {
+  fill: #ff7a90;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+@keyframes iperf-live-pulse {
+  from { transform: scale(1); opacity: 0.9; }
+  to { transform: scale(3); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .iperf-chart .iperf-live-pulse { animation: none; }
+}

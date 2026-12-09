@@ -155,7 +155,7 @@ const BOUND_CONTROLS = [
   'send-file-select', 'send-file-send', 'send-file-cancel', 'send-file-protocol',
   'header-clear-terminal', 'terminal-session-tabs',
   'copy-terminal-log', 'export-terminal-log',
-  'decode-toggle', 'toggle-console', 'open-command-palette', 'header-command-palette',
+  'decode-toggle', 'toggle-console', 'open-command-palette',
   // log monitor / tracker
   'log-monitor-toggle', 'log-monitor-export', 'log-monitor-add-btn',
   'log-monitor-clear', 'log-monitor-load-observe', 'log-monitor-context-window',
@@ -185,9 +185,13 @@ const BOUND_CONTROLS = [
   'usb-tree-view-devices', 'usb-tree-view-topology',
   // iPerf3 controls that affect the run or its saved result.
   'iperf-run-btn', 'iperf-stop-btn', 'iperf-status-btn', 'iperf-probe-btn',
+  'iperf-setup-toggle', 'iperf-runbar-stop',
+  'iperf-get-btn', 'iperf-get-zip',
   'iperf-parse-json', 'iperf-clear',
   'iperf-copy-report', 'iperf-download-report', 'iperf-save-report', 'iperf-open-exports',
-  'iperf-copy-command', 'iperf-copy-peer', 'iperf-chart-table-toggle',
+  'iperf-copy-command', 'iperf-copy-peer', 'iperf-chart-table-toggle', 'iperf-chart-reset',
+  'iperf-console-copy', 'iperf-console-clear', 'iperf-monitor-sample', 'iperf-monitor-devices',
+  'iperf-monitor-enabled', 'iperf-monitor-source', 'iperf-monitor-serial',
   // Agent access (Assistant panel): the authorisation form, setup steps,
   // attachment list and activity log. A dead Generate button or a dead Revoke
   // offers a capability that silently does nothing -- and Revoke is the one
@@ -230,6 +234,46 @@ test('BOUND_CONTROLS names only ids that actually exist in index.html', () => {
   const htmlIds = new Set(Array.from(html.matchAll(/\bid="([^"]+)"/g), (m) => m[1]));
   const phantom = BOUND_CONTROLS.filter((id) => !htmlIds.has(id));
   assert.deepEqual(phantom, [], `ids in BOUND_CONTROLS that index.html does not define: ${phantom.join(', ')}`);
+});
+
+test('opening the command palette dismisses an open application menu', async () => {
+  const popup = fakeObservableElement();
+  const shell = fakeObservableElement();
+  const input = fakeObservableElement();
+  const list = fakeObservableElement();
+  const anchor = fakeObservableElement({
+    attributes: {},
+    setAttribute(name, value) { this.attributes[name] = value; },
+  });
+  shell.classList.add('hidden');
+  anchor.setAttribute('aria-expanded', 'true');
+  const probe = bootRenderer({
+    elements: {
+      'app-menu-popup': () => popup,
+      'command-palette': () => shell,
+      'palette-input': () => input,
+      'palette-list': () => list,
+    },
+  });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.sandbox.paletteMenuAnchor = anchor;
+    probe.read('appMenu.open = "help"; appMenu.anchor = paletteMenuAnchor;');
+
+    probe.call('openCommandPalette');
+    assert.equal(probe.read('appMenu.open'), '');
+    assert.equal(popup.classes.has('hidden'), true);
+    assert.equal(anchor.attributes['aria-expanded'], 'false');
+    assert.equal(shell.classes.has('hidden'), false);
+    assert.equal(input.focused, true);
+
+    probe.call('handlePaletteKeydown', { key: 'Escape', preventDefault() {} });
+    assert.equal(shell.classes.has('hidden'), true);
+    assert.equal(probe.read('state.paletteOpen'), false);
+    assert.deepEqual(probe.failures, []);
+  } finally {
+    probe.cleanup();
+  }
 });
 
 test('assistant sections preview on hover and stay open when pinned or focused', () => {
@@ -2688,6 +2732,32 @@ test('opening a port in the foreground shows its terminal; an unattended reconne
   }
 });
 
+test('a foreground port open shows the terminal before the OS open returns', async () => {
+  const probe = bootRenderer();
+  try {
+    let finishConnect;
+    probe.sandbox.requestJson = (url) => {
+      if (url === '/api/serial/connect') {
+        return new Promise((resolve) => { finishConnect = resolve; });
+      }
+      return Promise.resolve({});
+    };
+    const written = [];
+    probe.sandbox.writeToTerminals = (text) => written.push(text);
+
+    probe.read("state.activeTab = 'home'");
+    const opening = probe.call('connectPort', { portOverride: 'COM8' });
+    assert.equal(probe.read('state.activeTab'), 'terminal',
+      'the terminal must open as soon as the user asks to connect');
+    assert.match(written[0], /\[connect\] Opening COM8/);
+
+    finishConnect({ sessionId: 'sess_8', type: 'serial', port: 'COM8', baudrate: 115200, state: 'connected' });
+    await opening;
+  } finally {
+    probe.cleanup();
+  }
+});
+
 test('the terminal reports a serial connection success only after the port opens', async () => {
   const probe = bootRenderer();
   try {
@@ -2702,14 +2772,18 @@ test('the terminal reports a serial connection success only after the port opens
     const written = [];
     probe.sandbox.writeToTerminals = (text) => { if (text.includes('[connect]')) written.push(text); };
 
-    await probe.call('connectPort', { portOverride: 'COM299' });
-    assert.equal(written.length, 1);
-    assert.match(written[0], /\[connect\] COM299 @ 921600 connected successfully/);
+    await probe.call('connectPort', { portOverride: 'COM299', baudrate: 921600 });
+    assert.equal(written.length, 2);
+    assert.match(written[0], /\[connect\] Opening COM299 @ 921600/);
+    assert.match(written[1], /\[connect\] COM299 @ 921600 connected successfully/);
 
     fail = true;
     written.length = 0;
     await probe.call('connectPort', { portOverride: 'COM300' });
-    assert.deepEqual(written, [], 'a failed open must not claim success');
+    assert.equal(written.length, 1, 'the attempt is visible in the terminal');
+    assert.match(written[0], /Opening COM300/);
+    assert.doesNotMatch(written.join(''), /connected successfully/,
+      'a failed open must not claim success');
   } finally {
     probe.cleanup();
   }
@@ -2743,6 +2817,111 @@ test('highlight rules match device prompts ending in punctuation and split acros
       assert.ok(out.whole.endsWith(hit), `${key} whole chunk: ${JSON.stringify(out.whole)}`);
       assert.ok(out.split.endsWith(hit), `${key} split chunk: ${JSON.stringify(out.split)}`);
     }
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('device echo reaches the terminal without waiting for an animation frame', async () => {
+  // WebKitGTK can deliver requestAnimationFrame hundreds of milliseconds late,
+  // which held every echoed keystroke in the queue that long. The harness's
+  // requestAnimationFrame never fires, so only a timer-driven flush passes.
+  const probe = bootRenderer();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.sandbox.setTimeout = setTimeout;
+    probe.sandbox.clearTimeout = clearTimeout;
+    const output = [];
+    probe.sandbox.writeMonitoredTerminal = (term, text) => output.push(text);
+    probe.read(`terminalMap.set('echo-1', { xterm: {}, text: '' }); state.activeTerminalKey = 'echo-1';`);
+    await probe.call('handleSocketMessage', {
+      type: 'serial.data', sessionId: 'echo-1', bytes: Buffer.from('c'),
+    });
+    await probe.call('handleSocketMessage', {
+      type: 'serial.data', sessionId: 'echo-1', bytes: Buffer.from('d'),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(output, ['cd'], 'chunks queued before the flush still go out as one write');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('highlight wrapper writes keystroke echo at once instead of holding it for a rule match', async () => {
+  // `t` at the start of a line is a prefix of the `timeout` rule, so as device
+  // output it is held for up to CARRY_HOLD_MAX_MS. As the echo of a key the
+  // user just typed it must appear immediately, or typing stutters.
+  const probe = bootRenderer();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.sandbox.setTimeout = setTimeout;
+    probe.sandbox.clearTimeout = clearTimeout;
+    probe.read(`
+      state.highlightRules = compileHighlightRules([
+        { text: 'timeout', style: 'warning', caseSensitive: false, wholeWord: true },
+      ]);
+      globalThis.__hl = { device: '', echo: '' };
+      const device = createHighlightWriteWrapper((t) => { __hl.device += t; });
+      device('OK\\r\\n');
+      device('t');
+      const echo = createHighlightWriteWrapper((t) => { __hl.echo += t; });
+      echo('OK\\r\\n');
+      echo.probexNoteInput();
+      echo('t');
+    `);
+    const out = probe.read('__hl');
+    assert.equal(out.device, 'OK\r\n', 'device output keeps its tail for cross-chunk matching');
+    assert.equal(out.echo, 'OK\r\nt', 'echo after a keystroke is written synchronously');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('analysis snapshot rescans only the screen and renumbers kept scrollback results on trim', async () => {
+  // Walking the whole scrollback on every refresh stuttered the terminal while
+  // the dock was open. Scrollback rows never change, so only the screen is read
+  // again; a trim of the full buffer shifts the kept results instead.
+  const probe = bootRenderer();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const rows = 5;
+    const lines = Array.from({ length: 30 }, (_, i) => `line ${i}`);
+    lines[3] = 'Kernel panic - not syncing';
+    let reads = 0;
+    const markers = [];
+    const active = {
+      get length() { return lines.length; },
+      get baseY() { return lines.length - rows; },
+      cursorY: rows - 1,
+      getLine: (row) => (row in lines ? {
+        isWrapped: false,
+        translateToString: () => { reads += 1; return lines[row]; },
+      } : undefined),
+    };
+    const term = {
+      cols: 80,
+      buffer: { active },
+      registerMarker(offset) {
+        const marker = { line: active.baseY + active.cursorY + offset, isDisposed: false, dispose() { marker.isDisposed = true; } };
+        markers.push(marker);
+        return marker;
+      },
+    };
+    probe.sandbox.activeTerminalEntry = () => ({ xterm: term });
+    probe.call('refreshAnalysisSnapshot');
+    assert.deepEqual(JSON.parse(probe.read('JSON.stringify(state.analysis.problems.map((p) => p.row))')), [3]);
+
+    // The full buffer drops its two oldest rows as two new ones arrive.
+    lines.splice(0, 2);
+    lines.push('Kernel panic - not syncing', 'line 31');
+    for (const marker of markers) { marker.line -= 2; }
+    reads = 0;
+    probe.call('refreshAnalysisSnapshot');
+    assert.deepEqual(JSON.parse(probe.read('JSON.stringify(state.analysis.problems.map((p) => p.row))')), [1, 28]);
+    assert.equal(probe.read('state.analysis.lines.length'), 30);
+    assert.deepEqual(JSON.parse(probe.read('JSON.stringify(state.analysis.lines.map((l) => l.row))')), lines.map((_, i) => i));
+    // The screen, plus the two rows that scrolled off it since the last refresh.
+    assert.equal(reads, rows + 2);
   } finally {
     probe.cleanup();
   }

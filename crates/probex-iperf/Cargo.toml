@@ -16,6 +16,9 @@ regex.workspace = true
 once_cell.workspace = true
 tokio-util = "0.7"
 if-addrs = "0.13"
+portable-pty = "0.9"
+sha2.workspace = true
+flate2 = "1"
 
 [dev-dependencies]
 tempfile.workspace = true

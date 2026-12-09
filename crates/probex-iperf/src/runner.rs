@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
@@ -21,16 +21,28 @@ pub use tokio_util::sync::CancellationToken;
 use crate::js::{self, get, truthy};
 use crate::model::{
     analyze_iperf_json, build_command_text, build_iperf_report, interval_series, iperf_args,
-    iperf_capabilities_from_help, iperf_install_plan, iperf_peer_command, iperf_stream_timeout_ms,
-    iperf_timeout_ms, iperf_version_info, node_platform, normalize_iperf_interval,
-    parse_iperf3_text_output, parse_iperf_text_row, text_row_series, write_iperf_report,
-    AnalyzeOptions, JsonStreamAssembler,
+    iperf_capabilities_from_help, iperf_capabilities_from_version, iperf_install_plan,
+    iperf_peer_command, iperf_stream_timeout_ms, iperf_timeout_ms, iperf_version_info,
+    node_platform, normalize_iperf_interval, parse_iperf3_text_output, parse_iperf_text_row,
+    text_row_series, write_iperf_report, AnalyzeOptions, JsonStreamAssembler, TextRow,
 };
+use crate::monitor::{self, MonitorSpec};
 
 const NOT_FOUND_MESSAGE: &str = "iperf3 executable was not found in PATH. Install iperf3 first.";
 const MAX_BUFFER: usize = 64 * 1024 * 1024;
 /// How long a SIGTERM'd iperf3 gets to print its summary before SIGKILL.
 const KILL_GRACE: Duration = Duration::from_secs(3);
+/// Status and `--help` probes stay short. A first launch can make the process
+/// disappear while it waits for security software, and a 15-second stall made
+/// the page look hung; installation verification below gets the longer window.
+const STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The first launch of a freshly unpacked Windows build (cygwin1.dll is 3 MB)
+/// can wait for the antivirus scan.
+const INSTALL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// After a pseudo-terminal child exits: when to close the console, and when to
+/// stop waiting for the reader's EOF.
+const PTY_DRAIN: Duration = Duration::from_millis(400);
+const PTY_GIVE_UP: Duration = Duration::from_secs(3);
 
 /// app-server.js `HttpError(status, code, message)`. Codes without a
 /// `ErrorCode` twin keep the legacy code and status in `details`.
@@ -73,7 +85,10 @@ pub fn windows_extra_bin_dirs() -> Vec<String> {
         std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
     let program_files_x86 =
         std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| "C:\\Program Files (x86)".into());
-    vec![
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    let user_profile = std::env::var("USERPROFILE").ok();
+    let program_data = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
+    let mut dirs = vec![
         Path::new(&program_files)
             .join("iperf3")
             .to_string_lossy()
@@ -85,7 +100,68 @@ pub fn windows_extra_bin_dirs() -> Vec<String> {
         "C:\\tools\\iperf3".into(),
         "C:\\iperf3".into(),
         "C:\\iperf".into(),
+        Path::new(&program_data)
+            .join("chocolatey")
+            .join("bin")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    if let Some(local) = local_app_data {
+        let local = Path::new(&local);
+        // Winget installs portable packages behind Links; Scoop and a normal
+        // per-user install have equally stable locations. An already running
+        // app does not see a PATH update made after it started, so looking in
+        // these folders is what makes a just-installed iperf3 discoverable.
+        dirs.push(
+            local
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        dirs.push(
+            local
+                .join("Programs")
+                .join("iperf3")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if let Some(home) = user_profile {
+        dirs.push(
+            Path::new(&home)
+                .join("scoop")
+                .join("shims")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    dirs
+}
+
+fn local_iperf_dirs_for(executable: &Path) -> Vec<String> {
+    let Some(parent) = executable.parent() else {
+        return Vec::new();
+    };
+    vec![
+        parent.to_string_lossy().into_owned(),
+        parent.join("iperf3").to_string_lossy().into_owned(),
+        parent
+            .join("tools")
+            .join("iperf3")
+            .to_string_lossy()
+            .into_owned(),
     ]
+}
+
+/// Folders beside probeX.exe. These are a useful fallback when the managed
+/// iperf3 is absent or broken; an explicit `PROBEX_IPERF3` still overrides it.
+fn local_iperf_dirs() -> Vec<String> {
+    std::env::current_exe()
+        .ok()
+        .map(|exe| local_iperf_dirs_for(&exe))
+        .unwrap_or_default()
 }
 
 /// Node's `path.join` for POSIX paths (lexical, no filesystem access).
@@ -144,7 +220,10 @@ fn is_executable(path: &str) -> bool {
 fn executable_candidates(name: &str) -> Vec<String> {
     if cfg!(windows) {
         let lower = name.to_ascii_lowercase();
-        if [".exe", ".cmd", ".bat"].iter().any(|ext| lower.ends_with(ext)) {
+        if [".exe", ".cmd", ".bat"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+        {
             vec![name.into()]
         } else {
             vec![
@@ -183,9 +262,19 @@ pub fn find_executable(name: &str, extra_dirs: &[String]) -> String {
 /// was unpacked into.
 pub const IPERF_PATH_ENV: &str = "PROBEX_IPERF3";
 
+/// `\\?\C:\dir` → `C:\dir`. Windows APIs hand out verbatim paths (the app
+/// resource and data folders), which Cygwin-built tools such as the Windows
+/// iperf3 do not cope with. UNC (`\\?\UNC\`) paths are left alone.
+fn strip_verbatim(path: &str) -> &str {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => path,
+    }
+}
+
 /// Resolves an explicit path (file or folder holding the binary).
 fn executable_at(path: &str, name: &str) -> String {
-    let path = path.trim().trim_matches('"');
+    let path = strip_verbatim(path.trim().trim_matches('"'));
     if path.is_empty() {
         return String::new();
     }
@@ -203,31 +292,94 @@ fn executable_at(path: &str, name: &str) -> String {
     String::new()
 }
 
-/// `iperfExecutable()`: `PROBEX_IPERF3`, then PATH and the usual unpack
-/// folders, then an `iperf3` sub-folder of any of those (the Windows zip is
-/// often unpacked next to other tools in a directory that is on PATH).
-pub fn iperf_executable() -> String {
-    if let Ok(explicit) = std::env::var(IPERF_PATH_ENV) {
-        let found = executable_at(&explicit, "iperf3");
-        if !found.is_empty() {
-            return found;
+/// Folder of the iperf3 that probeX downloads on request (see
+/// [`crate::install`]); set to `<user data>/tools/iperf3` at boot.
+pub(crate) static MANAGED_IPERF_DIR: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+
+/// Registers the folder of the probeX-managed iperf3. A folder without a
+/// runnable iperf3 is ignored, so PATH lookup still applies.
+pub fn set_managed_iperf_dir(dir: impl AsRef<Path>) {
+    let dir = dir.as_ref().to_string_lossy().into_owned();
+    *MANAGED_IPERF_DIR.lock().unwrap() = (!dir.is_empty()).then_some(dir);
+}
+
+/// Where an iperf3 executable was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IperfSource {
+    /// `PROBEX_IPERF3`.
+    Env,
+    /// Shipped beside probeX.exe or in its tools folder.
+    Local,
+    /// Downloaded by probeX into its data folder.
+    Managed,
+    /// PATH or the usual unpack folders.
+    Path,
+}
+
+impl IperfSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IperfSource::Env => "env",
+            IperfSource::Local => "local",
+            IperfSource::Managed => "managed",
+            IperfSource::Path => "path",
         }
     }
-    let extra = windows_extra_bin_dirs();
-    let found = find_executable("iperf3", &extra);
-    if !found.is_empty() {
-        return found;
+}
+
+/// `PROBEX_IPERF3` first (an explicit choice), then the managed download, then
+/// a copy shipped beside the app, then PATH and the usual unpack folders.
+pub fn locate_iperf() -> Option<(String, IperfSource)> {
+    let unresponsive = UNRESPONSIVE.lock().unwrap().clone();
+    iperf_candidates()
+        .into_iter()
+        .find(|(path, _)| !unresponsive.contains(path))
+}
+
+/// Every iperf3 [`locate_iperf`] could pick, in preference order, without
+/// duplicates.
+pub fn iperf_candidates() -> Vec<(String, IperfSource)> {
+    let mut found: Vec<(String, IperfSource)> = Vec::new();
+    let mut push = |path: String, source: IperfSource| {
+        if !path.is_empty() && !found.iter().any(|(p, _)| *p == path) {
+            found.push((path, source));
+        }
+    };
+    if let Ok(explicit) = std::env::var(IPERF_PATH_ENV) {
+        push(executable_at(&explicit, "iperf3"), IperfSource::Env);
     }
+    let managed = MANAGED_IPERF_DIR.lock().unwrap().clone();
+    if let Some(dir) = managed {
+        push(executable_at(&dir, "iperf3"), IperfSource::Managed);
+    }
+    for dir in local_iperf_dirs() {
+        push(executable_at(&dir, "iperf3"), IperfSource::Local);
+    }
+    let extra = windows_extra_bin_dirs();
+    push(find_executable("iperf3", &extra), IperfSource::Path);
     let path_var = std::env::var("PATH").unwrap_or_default();
     let delimiter = if cfg!(windows) { ';' } else { ':' };
-    path_var
+    for dir in path_var
         .split(delimiter)
         .map(str::to_string)
         .chain(extra)
         .filter(|d| !d.is_empty())
-        .map(|dir| executable_at(&node_join(&dir, "iperf3"), "iperf3"))
-        .find(|found| !found.is_empty())
-        .unwrap_or_default()
+    {
+        push(
+            executable_at(&node_join(&dir, "iperf3"), "iperf3"),
+            IperfSource::Path,
+        );
+    }
+    found
+}
+
+/// Copies that failed the last status probe; runs skip them so a hanging
+/// preferred copy does not hide a working one further down the list.
+static UNRESPONSIVE: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
+
+/// `iperfExecutable()`: the path from [`locate_iperf`], or empty.
+pub fn iperf_executable() -> String {
+    locate_iperf().map(|(path, _)| path).unwrap_or_default()
 }
 
 // ── environment ──────────────────────────────────────────────────────
@@ -272,6 +424,18 @@ struct Captured {
     timed_out: bool,
 }
 
+/// `CREATE_NO_WINDOW`: a console program started from the GUI app would
+/// otherwise flash a cmd window for every probe, test and sample.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub(crate) fn hide_console(command: &mut Command) {
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
 /// A short synchronous-style probe (`--version`, `--help`).
 async fn capture(executable: &str, args: &[&str], timeout: Duration) -> std::io::Result<Captured> {
     let mut command = Command::new(executable);
@@ -280,7 +444,15 @@ async fn capture(executable: &str, args: &[&str], timeout: Duration) -> std::io:
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .env("CYGWIN", "nodosfilewarning")
         .kill_on_drop(true);
+    if let Some(dir) = Path::new(executable)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        command.current_dir(dir);
+    }
+    hide_console(&mut command);
     let child = command.spawn()?;
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(output) => {
@@ -302,16 +474,16 @@ async fn capture(executable: &str, args: &[&str], timeout: Duration) -> std::io:
 }
 
 async fn help_text(executable: &str) -> String {
-    match capture(executable, &["--help"], Duration::from_secs(3)).await {
+    match capture(executable, &["--help"], STATUS_PROBE_TIMEOUT).await {
         Ok(c) if !c.stdout.is_empty() => c.stdout,
         Ok(c) => c.stderr,
         Err(_) => String::new(),
     }
 }
 
-async fn version_text(executable: &str) -> String {
+fn version_text(executable: &str, probe: &std::io::Result<Captured>) -> String {
     let command = format!("{executable} --version");
-    match capture(executable, &["--version"], Duration::from_secs(3)).await {
+    match probe {
         Ok(c) if c.status.is_some_and(|s| s.success()) => {
             let line = c.stdout.split('\n').next().unwrap_or("");
             js::trim(line.strip_suffix('\r').unwrap_or(line))
@@ -323,6 +495,77 @@ async fn version_text(executable: &str) -> String {
     }
 }
 
+/// Windows loader failures arrive as NTSTATUS values in the exit code. They
+/// carry no useful stderr, so turn the common values into a sentence the user
+/// can act on instead of showing an unexplained negative number.
+fn windows_runtime_hint(exit_code: Option<i32>) -> Option<&'static str> {
+    if !cfg!(windows) {
+        return None;
+    }
+    match exit_code.map(|code| code as u32) {
+        Some(0xc000_0135) => Some(
+            "Windows could not load a required DLL. Keep cygwin1.dll beside iperf3.exe, then allow the folder in security software and press Recheck.",
+        ),
+        Some(0xc000_0142) => Some(
+            "Windows could not initialize the process. Security software may be blocking the downloaded executable; allow it and press Recheck.",
+        ),
+        Some(0xc000_0005) => Some(
+            "iperf3.exe was terminated while Windows was loading it. Allow the downloaded executable in security software and press Recheck.",
+        ),
+        _ => None,
+    }
+}
+
+/// Why a `--version` probe says this iperf3 cannot be used, if it does.
+fn probe_problem(
+    executable: &str,
+    probe: &std::io::Result<Captured>,
+    timeout: Duration,
+) -> Option<String> {
+    match probe {
+        Err(error) => Some(format!("{executable} could not be started: {error}.")),
+        Ok(c) if c.timed_out => Some(format!(
+            "{executable} did not answer --version within {} s. Security software holding a new program does this; run it once in cmd (\"{executable}\" --version) to see, or allow it and press Recheck.",
+            timeout.as_secs()
+        )),
+        Ok(c) if !c.status.is_some_and(|s| s.success()) => {
+            let detail = match js::trim(&c.stderr) {
+                e if e.is_empty() => String::new(),
+                e => format!(": {e}"),
+            };
+            let hint = windows_runtime_hint(c.status.and_then(|s| s.code()))
+                .map(|hint| format!(" {hint}"))
+                .unwrap_or_default();
+            Some(format!(
+                "{executable} --version failed ({}){detail}.{hint}",
+                c.status.map(|s| s.to_string()).unwrap_or_default(),
+            ))
+        }
+        Ok(_) => None,
+    }
+}
+
+/// Starts and versions one executable. Installation uses this after unpacking
+/// so the UI cannot claim success for a file Windows will not load.
+pub(crate) async fn verify_executable(executable: &str) -> std::result::Result<String, String> {
+    let probe = capture(executable, &["--version"], INSTALL_PROBE_TIMEOUT).await;
+    if probe.as_ref().is_ok_and(|captured| captured.timed_out) {
+        // The first launch after extraction is the one security software is
+        // most likely to hold. Give that scan one fresh process before telling
+        // the user the install is unusable.
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let retry = capture(executable, &["--version"], INSTALL_PROBE_TIMEOUT).await;
+        return match probe_problem(executable, &retry, INSTALL_PROBE_TIMEOUT) {
+            Some(problem) => Err(problem),
+            None => Ok(version_text(executable, &retry)),
+        };
+    }
+    match probe_problem(executable, &probe, INSTALL_PROBE_TIMEOUT) {
+        Some(problem) => Err(problem),
+        None => Ok(version_text(executable, &probe)),
+    }
+}
+
 /// `GET /api/iperf/status`.
 pub async fn status() -> Value {
     let extra = windows_extra_bin_dirs();
@@ -330,12 +573,14 @@ pub async fn status() -> Value {
         let dirs: &[String] = if name == "iperf3" { &extra } else { &[] };
         !find_executable(name, dirs).is_empty()
     };
-    let executable = iperf_executable();
     let local_addresses = local_address_list();
-    if executable.is_empty() {
+    UNRESPONSIVE.lock().unwrap().clear();
+    let candidates = iperf_candidates();
+    if candidates.is_empty() {
         return json!({
             "available": false,
             "executable": "",
+            "source": "",
             "version": "",
             "versionInfo": iperf_version_info(""),
             "capabilities": iperf_capabilities_from_help(""),
@@ -343,40 +588,88 @@ pub async fn status() -> Value {
             "install": iperf_install_plan(node_platform(), has_command),
             "localAddresses": local_addresses,
             "helpers": iperf_helper_tools(),
+            "managed": crate::install::install_status(),
         });
     }
-    // Found is not the same as runnable: a blocked or broken binary must not
-    // be reported as "ready" only to fail on the first test.
-    if let Err(error) = capture(&executable, &["--version"], Duration::from_secs(3)).await {
+    // Found is not the same as runnable: a blocked, hanging or broken binary
+    // must not be reported as "ready" only to fail on the first test. The
+    // first copy that answers wins; the ones that did not are listed.
+    let mut skipped: Vec<Value> = Vec::new();
+    let mut chosen: Option<(String, IperfSource, String)> = None;
+    for (path, source) in candidates {
+        let probe = capture(&path, &["--version"], STATUS_PROBE_TIMEOUT).await;
+        match probe_problem(&path, &probe, STATUS_PROBE_TIMEOUT) {
+            None => {
+                let version = version_text(&path, &probe);
+                chosen = Some((path, source, version));
+                break;
+            }
+            Some(problem) => {
+                UNRESPONSIVE.lock().unwrap().push(path.clone());
+                skipped.push(
+                    json!({ "executable": path, "source": source.as_str(), "message": problem }),
+                );
+            }
+        }
+    }
+    let Some((executable, source, version)) = chosen else {
+        let first = &skipped[0];
+        let problem = js::string_or(first.get("message"), "");
         return json!({
             "available": false,
-            "executable": executable,
+            "executable": first["executable"],
+            "source": first["source"],
             "version": "",
             "versionInfo": iperf_version_info(""),
             "capabilities": iperf_capabilities_from_help(""),
-            "message": format!("Found {executable} but it could not be started: {error}. Point {IPERF_PATH_ENV} at iperf3.exe or reinstall iperf3."),
+            "message": format!("{problem} Point {IPERF_PATH_ENV} at another iperf3.exe or reinstall iperf3."),
             "install": iperf_install_plan(node_platform(), has_command),
             "localAddresses": local_addresses,
             "helpers": iperf_helper_tools(),
+            "managed": crate::install::install_status(),
+            "skipped": skipped,
         });
-    }
-    let version = version_text(&executable).await;
-    let help = help_text(&executable).await;
+    };
+    let source = source.as_str();
+    let capabilities = match iperf_capabilities_from_version(&version) {
+        Some(capabilities) => capabilities,
+        None => iperf_capabilities_from_help(&help_text(&executable).await),
+    };
+    remember_capabilities(&executable, &capabilities);
     json!({
         "available": true,
         "executable": executable,
+        "source": source,
         "version": version,
         "versionInfo": iperf_version_info(&version),
-        "capabilities": iperf_capabilities_from_help(&help),
+        "capabilities": capabilities,
         "message": "",
         "install": null,
         "localAddresses": local_addresses,
         "helpers": iperf_helper_tools(),
+        "managed": crate::install::install_status(),
+        "skipped": skipped,
     })
 }
 
 static CAPS_CACHE: Lazy<Mutex<HashMap<String, (Instant, Value)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn remember_capabilities(executable: &str, capabilities: &Value) {
+    if let Ok(mut cache) = CAPS_CACHE.lock() {
+        cache.insert(
+            executable.to_string(),
+            (Instant::now(), capabilities.clone()),
+        );
+    }
+}
+
+/// Forgets cached `--help` capabilities (an iperf3 was replaced in place).
+pub(crate) fn clear_capabilities_cache() {
+    if let Ok(mut cache) = CAPS_CACHE.lock() {
+        cache.clear();
+    }
+}
 
 /// `iperfStreamCapabilities(executable)`: `--help` flags, cached for 60 s.
 pub async fn iperf_stream_capabilities(executable: &str) -> Value {
@@ -388,9 +681,7 @@ pub async fn iperf_stream_capabilities(executable: &str) -> Value {
         }
     }
     let caps = iperf_capabilities_from_help(&help_text(executable).await);
-    if let Ok(mut cache) = CAPS_CACHE.lock() {
-        cache.insert(executable.to_string(), (Instant::now(), caps.clone()));
-    }
+    remember_capabilities(executable, &caps);
     caps
 }
 
@@ -501,13 +792,19 @@ fn spawn_iperf(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(dir) = Path::new(executable)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        command.current_dir(dir);
+    }
     for (key, value) in extra_env {
         command.env(key, value);
     }
+    command.env("CYGWIN", "nodosfilewarning");
     #[cfg(unix)]
     command.process_group(0);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, like windowsHide
+    hide_console(&mut command);
     command.spawn()
 }
 
@@ -526,11 +823,13 @@ fn kill_tree(pid: Option<u32>, force: bool) {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let _ = force;
         let _ = std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
 }
@@ -927,13 +1226,24 @@ pub async fn start_stream_with_executable(
             args.remove(index);
         }
     }
+    let monitor = MonitorSpec::from_body(&body).map_err(ProbeXError::bad_request)?;
+    // An iperf3 without --forceflush (the common 3.1.x Windows build) block-
+    // buffers a pipe, so nothing arrives until it exits. On a terminal it
+    // flushes every line, so that build runs under a pseudo-terminal instead.
+    let use_pty = !use_json_stream
+        && !use_forceflush
+        && !matches!(get(Some(&body), "pty"), Some(Value::Bool(false)));
     let (tx, rx) = mpsc::channel(256);
+    let run_id = register_run(&cancel);
     let job = StreamJob {
+        run_id,
+        monitor,
         body,
         executable: executable.to_string(),
         args,
         use_json_stream,
         use_forceflush,
+        use_pty,
         cancel,
         tx,
     };
@@ -941,12 +1251,53 @@ pub async fn start_stream_with_executable(
     Ok(rx)
 }
 
+/// Live streams by run id, so Stop can end a run without dropping the
+/// connection: the partial result and `done` still reach the page.
+static RUNS: Lazy<Mutex<HashMap<String, CancellationToken>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn register_run(cancel: &CancellationToken) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = format!(
+        "iperf-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    if let Ok(mut runs) = RUNS.lock() {
+        runs.insert(id.clone(), cancel.clone());
+    }
+    id
+}
+
+fn unregister_run(id: &str) {
+    if let Ok(mut runs) = RUNS.lock() {
+        runs.remove(id);
+    }
+}
+
+/// `POST /api/iperf/stop`: `{ runId }` → `{ ok, stopped }`. `stopped` is false
+/// when the run already ended, which the page treats as "nothing to stop".
+pub fn stop_request(body: &Value) -> Result<Value> {
+    let id = js::trim(&js::string_or(get(Some(body), "runId"), ""));
+    if id.is_empty() {
+        return Err(ProbeXError::bad_request("runId is required"));
+    }
+    let token = RUNS.lock().ok().and_then(|runs| runs.get(&id).cloned());
+    if let Some(token) = &token {
+        token.cancel();
+    }
+    Ok(json!({ "ok": true, "stopped": token.is_some() }))
+}
+
 struct StreamJob {
+    run_id: String,
+    monitor: Option<MonitorSpec>,
     body: Value,
     executable: String,
     args: Vec<String>,
     use_json_stream: bool,
     use_forceflush: bool,
+    use_pty: bool,
     cancel: CancellationToken,
     tx: mpsc::Sender<StreamEvent>,
 }
@@ -955,6 +1306,8 @@ struct StreamState {
     emitted_intervals: u64,
     last_error: String,
     cancelled: bool,
+    text_group_key: String,
+    text_group: Vec<TextRow>,
 }
 
 impl StreamJob {
@@ -976,26 +1329,57 @@ impl StreamJob {
             emitted_intervals: 0,
             last_error: String::new(),
             cancelled: false,
+            text_group_key: String::new(),
+            text_group: Vec::new(),
         };
-        let spawned = spawn_iperf(
-            &self.executable,
-            &self.args,
-            &[("NO_COLOR", "1"), ("LC_ALL", "C")],
-        );
+        let env = [("NO_COLOR", "1"), ("LC_ALL", "C")];
+        let mut use_pty = self.use_pty;
+        let spawned = if use_pty {
+            match spawn_pty(&self.executable, &self.args, &env) {
+                Ok(run) => Ok(Spawned::Pty(run)),
+                // No pseudo-terminal (old Windows, sandbox): a buffered run
+                // still gives the result at the end.
+                Err(_) => {
+                    use_pty = false;
+                    spawn_iperf(&self.executable, &self.args, &env).map(Spawned::Pipe)
+                }
+            }
+        } else {
+            spawn_iperf(&self.executable, &self.args, &env).map(Spawned::Pipe)
+        };
         let command_text = build_command_text(&self.executable, &self.args);
-        self.emit(
-            "started",
-            json!({
-                "command": self.executable,
-                "commandText": command_text,
-                "args": self.args,
-                "path": path_info,
-                "mode": if self.use_json_stream { "json-stream" } else { "text" },
-                "live": self.use_json_stream || self.use_forceflush,
-                "startedAt": started_iso,
-            }),
-        )
-        .await;
+        // A process that could not be spawned has not started. Emitting
+        // `started` in that case made the page enter Running and begin its
+        // countdown just before the error event arrived.
+        if spawned.is_ok() {
+            self.emit(
+                "started",
+                json!({
+                    "command": self.executable,
+                    "commandText": command_text,
+                    "args": self.args,
+                    "path": path_info,
+                    "mode": if self.use_json_stream { "json-stream" } else if use_pty { "text-pty" } else { "text" },
+                    "live": self.use_json_stream || self.use_forceflush || use_pty,
+                    "startedAt": started_iso,
+                    "runId": self.run_id,
+                }),
+            )
+            .await;
+        }
+
+        let monitor_stop = CancellationToken::new();
+        let monitor_samples: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let monitor_task = match (&self.monitor, &spawned) {
+            (Some(spec), Ok(_)) => Some(tokio::spawn(monitor_loop(
+                spec.clone(),
+                self.tx.clone(),
+                monitor_stop.clone(),
+                monitor_samples.clone(),
+                started_at,
+            ))),
+            _ => None,
+        };
 
         let mut assembler = JsonStreamAssembler::new();
         let mut text_all = String::new();
@@ -1004,7 +1388,11 @@ impl StreamJob {
                 state.last_error = format!("spawn {} {error}", self.executable);
                 (Some(1), None)
             }
-            Ok(mut child) => {
+            Ok(Spawned::Pty(run)) => {
+                self.pump_pty(run, &mut state, &mut text_all, reverse, bidir)
+                    .await
+            }
+            Ok(Spawned::Pipe(mut child)) => {
                 self.pump(
                     &mut child,
                     &mut state,
@@ -1017,6 +1405,22 @@ impl StreamJob {
                 .await
             }
         };
+
+        if !self.use_json_stream {
+            self.flush_text_group(&mut state, reverse, bidir).await;
+        }
+
+        monitor_stop.cancel();
+        if let Some(task) = monitor_task {
+            let _ = task.await;
+        }
+        let monitor_summary = self.monitor.as_ref().map(|spec| {
+            let samples = monitor_samples
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default();
+            monitor::monitor_summary(spec, &samples)
+        });
 
         let doc = if self.use_json_stream {
             assembler.document()
@@ -1033,7 +1437,10 @@ impl StreamJob {
         match (&analysis, &doc) {
             (Some(analysis), Some(doc)) => {
                 let metadata = report_metadata(body, &self.executable, &self.args, &path_info);
-                let report = build_iperf_report(analysis, doc, &metadata);
+                let mut report = build_iperf_report(analysis, doc, &metadata);
+                if let Some(summary) = &monitor_summary {
+                    report.push_str(&monitor::monitor_report_section(summary));
+                }
                 self.emit(
                     "result",
                     json!({
@@ -1050,6 +1457,7 @@ impl StreamJob {
                         "durationMs": started_at.elapsed().as_millis() as u64,
                         "intervals": state.emitted_intervals,
                         "cancelled": state.cancelled,
+                        "monitor": monitor_summary,
                     }),
                 )
                 .await;
@@ -1060,15 +1468,23 @@ impl StreamJob {
                 } else if let Some(signal) = &signal {
                     format!("iperf3 stopped by {signal}.")
                 } else {
-                    format!("iperf3 exited with code {exit_code} before reporting results.")
+                    match windows_runtime_hint(Some(exit_code)) {
+                        Some(hint) => format!(
+                            "iperf3 exited with code {exit_code} before reporting results. {hint}"
+                        ),
+                        None => {
+                            format!("iperf3 exited with code {exit_code} before reporting results.")
+                        }
+                    }
                 };
                 self.emit(
                     "error",
-                    json!({ "message": message, "exitCode": exit_code, "cancelled": state.cancelled, "intervals": state.emitted_intervals }),
+                    json!({ "message": message, "exitCode": exit_code, "cancelled": state.cancelled, "intervals": state.emitted_intervals, "monitor": monitor_summary }),
                 )
                 .await;
             }
         }
+        unregister_run(&self.run_id);
         self.emit(
             "done",
             json!({ "exitCode": exit_code, "cancelled": state.cancelled }),
@@ -1113,6 +1529,9 @@ impl StreamJob {
                     Ok(0) | Err(_) => out_open = false,
                     Ok(n) => {
                         let chunk = out_decoder.decode(&out_buf[..n]);
+                        if !chunk.is_empty() {
+                            self.emit("output", json!({ "stream": "stdout", "text": strip_ansi(&chunk) })).await;
+                        }
                         if self.use_json_stream {
                             for (event, payload) in pump.push(&chunk) {
                                 self.on_json_event(&event, &payload, assembler, state, path_info, reverse, bidir).await;
@@ -1127,7 +1546,9 @@ impl StreamJob {
                 read = stderr.read(&mut err_buf), if err_open => match read {
                     Ok(0) | Err(_) => err_open = false,
                     Ok(n) => {
-                        let text = js::trim(&strip_ansi(&String::from_utf8_lossy(&err_buf[..n])));
+                        let raw = strip_ansi(&String::from_utf8_lossy(&err_buf[..n]));
+                        self.emit("output", json!({ "stream": "stderr", "text": raw })).await;
+                        let text = js::trim(&raw);
                         if !text.is_empty() {
                             state.last_error = text.clone();
                             self.emit("stderr", json!({ "message": text })).await;
@@ -1161,6 +1582,105 @@ impl StreamJob {
         }
         let status = status.unwrap_or_else(failed_status);
         (status.code(), signal_name(&status))
+    }
+
+    /// [`Self::pump`] for a run under a pseudo-terminal: one merged stream,
+    /// line-buffered by iperf3 itself because it sees a terminal.
+    async fn pump_pty(
+        &self,
+        mut run: PtyRun,
+        state: &mut StreamState,
+        text_all: &mut String,
+        reverse: bool,
+        bidir: bool,
+    ) -> (Option<i32>, Option<String>) {
+        let mut decoder = Utf8Decoder::default();
+        let mut line_buffer = String::new();
+        let deadline = tokio::time::sleep(ms_duration(iperf_stream_timeout_ms(&self.body), 120000));
+        tokio::pin!(deadline);
+        let mut terminated_at: Option<Instant> = None;
+        let mut exited_at: Option<Instant> = None;
+        let mut status: Option<(u32, Option<String>)> = None;
+        let mut out_open = true;
+        let mut closed = false;
+        while out_open || status.is_none() {
+            let grace = async {
+                match terminated_at {
+                    Some(at) => tokio::time::sleep(KILL_GRACE.saturating_sub(at.elapsed())).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            // After exit, the tail of the output gets a moment; ConPTY only
+            // signals EOF once the pseudo-console is closed, so close it then,
+            // and stop waiting for EOF altogether a little later.
+            let drain = async {
+                match exited_at {
+                    Some(at) => {
+                        let wait = if closed { PTY_GIVE_UP } else { PTY_DRAIN };
+                        tokio::time::sleep(wait.saturating_sub(at.elapsed())).await
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let running = status.is_none();
+            tokio::select! {
+                chunk = run.output.recv(), if out_open => match chunk {
+                    None => out_open = false,
+                    Some(bytes) => {
+                        let chunk = strip_ansi(&decoder.decode(&bytes));
+                        if !chunk.is_empty() {
+                            self.emit("output", json!({ "stream": "stdout", "text": chunk })).await;
+                            text_all.push_str(&chunk);
+                            line_buffer.push_str(&chunk);
+                            self.on_text(&mut line_buffer, state, reverse, bidir).await;
+                        }
+                    }
+                },
+                exit = &mut run.exit, if running => {
+                    status = Some(exit.unwrap_or((1, None)));
+                    exited_at = Some(Instant::now());
+                }
+                _ = drain, if !running && out_open => {
+                    if closed {
+                        out_open = false;
+                    } else {
+                        run.close();
+                        closed = true;
+                    }
+                }
+                _ = &mut deadline, if running && terminated_at.is_none() => {
+                    state.last_error = "iperf3 timed out.".into();
+                    run.terminate(false);
+                    terminated_at = Some(Instant::now());
+                }
+                _ = self.cancel.cancelled(), if running && terminated_at.is_none() => {
+                    state.cancelled = true;
+                    run.terminate(false);
+                    terminated_at = Some(Instant::now());
+                }
+                _ = self.tx.closed(), if running && terminated_at.is_none() => {
+                    state.cancelled = true;
+                    run.terminate(false);
+                    terminated_at = Some(Instant::now());
+                }
+                _ = grace, if running => run.terminate(true),
+            }
+        }
+        // stderr shares the terminal; iperf3's own error line is the reason.
+        if state.last_error.is_empty() {
+            if let Some(line) = text_all
+                .lines()
+                .map(js::trim)
+                .rfind(|l| l.starts_with("iperf3: error") || l.starts_with("iperf3: interrupt"))
+            {
+                state.last_error = line;
+            }
+        }
+        match status {
+            Some((_, Some(signal))) => (None, Some(signal)),
+            Some((code, None)) => (Some(code as i32), None),
+            None => (None, None),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1213,6 +1733,82 @@ impl StreamJob {
         }
     }
 
+    fn text_group_total(rows: &[TextRow]) -> Option<TextRow> {
+        if rows.is_empty() {
+            return None;
+        }
+        let sums: Vec<&TextRow> = rows.iter().filter(|row| row.sum).collect();
+        let selected: Vec<&TextRow> = if sums.is_empty() {
+            rows.iter().collect()
+        } else {
+            sums
+        };
+        let first = selected.first()?;
+        let mut total = TextRow {
+            sum: true,
+            start: first.start,
+            end: first.end,
+            ..TextRow::default()
+        };
+        for row in selected {
+            total.start = js::min(total.start, row.start);
+            total.end = js::max(total.end, row.end);
+            total.bytes += row.bytes;
+            total.bits_per_second += row.bits_per_second;
+            total.retransmits += row.retransmits;
+            total.jitter_ms += row.jitter_ms;
+            total.lost_packets += row.lost_packets;
+            total.packets += row.packets;
+        }
+        total.seconds = total.end - total.start;
+        total.lost_percent = if total.packets > 0.0 {
+            (100.0 * total.lost_packets) / total.packets
+        } else {
+            0.0
+        };
+        Some(total)
+    }
+
+    async fn emit_text_point(
+        &self,
+        state: &mut StreamState,
+        point: &TextRow,
+        streams: &[TextRow],
+        reverse: bool,
+        bidir: bool,
+    ) {
+        state.emitted_intervals += 1;
+        let series = text_row_series(point, reverse, bidir).map_or(Value::Null, |s| s.to_value());
+        let raw = if streams.is_empty() {
+            point.to_value()
+        } else {
+            json!({
+                "sum": point.to_value(),
+                "streams": streams.iter().map(TextRow::to_value).collect::<Vec<_>>(),
+                "text": true,
+            })
+        };
+        self.emit(
+            "interval",
+            json!({ "index": state.emitted_intervals, "series": series, "raw": raw, "text": true }),
+        )
+        .await;
+    }
+
+    async fn flush_text_group(&self, state: &mut StreamState, reverse: bool, bidir: bool) {
+        if state.text_group.is_empty() {
+            return;
+        }
+        let rows = std::mem::take(&mut state.text_group);
+        state.text_group_key.clear();
+        let Some(total) = Self::text_group_total(&rows) else {
+            return;
+        };
+        let streams: Vec<TextRow> = rows.into_iter().filter(|row| !row.sum).collect();
+        self.emit_text_point(state, &total, &streams, reverse, bidir)
+            .await;
+    }
+
     async fn on_text(
         &self,
         line_buffer: &mut String,
@@ -1220,28 +1816,163 @@ impl StreamJob {
         reverse: bool,
         bidir: bool,
     ) {
+        let parallel = js::to_number(get(Some(&self.body), "parallel")) > 1.0;
         let mut lines: Vec<String> = line_buffer
             .split('\n')
             .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
             .collect();
         *line_buffer = lines.pop().unwrap_or_default();
         for line in lines {
+            if parallel && !state.text_group.is_empty() && line.trim_start().starts_with("- - -") {
+                self.flush_text_group(state, reverse, bidir).await;
+            }
             let Some(point) = parse_iperf_text_row(&line) else {
                 continue;
             };
             if point.sender || point.receiver {
                 continue;
             }
-            state.emitted_intervals += 1;
-            let series =
-                text_row_series(&point, reverse, bidir).map_or(Value::Null, |s| s.to_value());
-            self.emit(
-                "interval",
-                json!({ "index": state.emitted_intervals, "series": series, "raw": point.to_value(), "text": true }),
-            )
-            .await;
+            if !parallel {
+                self.emit_text_point(state, &point, &[], reverse, bidir)
+                    .await;
+                continue;
+            }
+            let key = format!("{}-{}", point.start, point.end);
+            if !state.text_group.is_empty() && state.text_group_key != key {
+                self.flush_text_group(state, reverse, bidir).await;
+            }
+            if state.text_group.is_empty() {
+                state.text_group_key = key;
+            }
+            state.text_group.push(point);
         }
     }
+}
+
+/// Samples the monitor target until `stop`, first sample immediately so the
+/// baseline is captured before traffic ramps up.
+async fn monitor_loop(
+    spec: MonitorSpec,
+    tx: mpsc::Sender<StreamEvent>,
+    stop: CancellationToken,
+    samples: Arc<Mutex<Vec<Value>>>,
+    started_at: Instant,
+) {
+    let mut index = 0u64;
+    loop {
+        let mut sample = tokio::select! {
+            sample = monitor::sample(&spec) => sample,
+            _ = stop.cancelled() => break,
+        };
+        index += 1;
+        sample["index"] = json!(index);
+        sample["elapsedMs"] = json!(started_at.elapsed().as_millis() as u64);
+        if let Ok(mut list) = samples.lock() {
+            list.push(sample.clone());
+        }
+        let _ = tx.send(StreamEvent::new("monitor", sample)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(spec.interval) => {}
+            _ = stop.cancelled() => break,
+        }
+    }
+}
+
+enum Spawned {
+    Pipe(Child),
+    Pty(PtyRun),
+}
+
+/// iperf3 attached to a pseudo-terminal: output chunks and the exit status
+/// arrive over channels fed by two blocking threads.
+struct PtyRun {
+    pid: Option<u32>,
+    killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    output: mpsc::Receiver<Vec<u8>>,
+    exit: tokio::sync::oneshot::Receiver<(u32, Option<String>)>,
+    master: Option<Box<dyn portable_pty::MasterPty + Send>>,
+}
+
+impl PtyRun {
+    fn terminate(&mut self, force: bool) {
+        kill_tree(self.pid, force);
+        if force || cfg!(windows) {
+            let _ = self.killer.kill();
+        }
+    }
+
+    fn close(&mut self) {
+        self.master = None;
+    }
+}
+
+impl Drop for PtyRun {
+    fn drop(&mut self) {
+        let _ = self.killer.kill();
+    }
+}
+
+fn spawn_pty(executable: &str, args: &[String], env: &[(&str, &str)]) -> std::io::Result<PtyRun> {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    fn io(e: impl std::fmt::Display) -> std::io::Error {
+        std::io::Error::other(e.to_string())
+    }
+    // Wide enough that no iperf3 row wraps.
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 50,
+            cols: 240,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(io)?;
+    let mut command = CommandBuilder::new(executable);
+    command.args(args);
+    if let Some(dir) = Path::new(executable)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        command.cwd(dir);
+    }
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.env("CYGWIN", "nodosfilewarning");
+    command.env("TERM", "dumb");
+    let mut child = pair.slave.spawn_command(command).map_err(io)?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().map_err(io)?;
+    let pid = child.process_id();
+    let killer = child.clone_killer();
+    let (out_tx, output) = mpsc::channel::<Vec<u8>>(256);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match std::io::Read::read(&mut reader, &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let (exit_tx, exit) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let status = match child.wait() {
+            Ok(s) => (s.exit_code(), s.signal().map(str::to_string)),
+            Err(_) => (1, None),
+        };
+        let _ = exit_tx.send(status);
+    });
+    Ok(PtyRun {
+        pid,
+        killer,
+        output,
+        exit,
+        master: Some(pair.master),
+    })
 }
 
 fn failed_status() -> std::process::ExitStatus {
@@ -1416,4 +2147,23 @@ pub fn save_report(body: &Value, user_data_dir: &Path) -> Result<Value> {
         target.extend(source);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::local_iperf_dirs_for;
+    use std::path::Path;
+
+    #[test]
+    fn app_sidecar_folders_are_searched_too() {
+        let dirs = local_iperf_dirs_for(Path::new("/opt/probeX/probeX"));
+        assert_eq!(
+            dirs,
+            [
+                "/opt/probeX",
+                "/opt/probeX/iperf3",
+                "/opt/probeX/tools/iperf3"
+            ]
+        );
+    }
 }

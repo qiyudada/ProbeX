@@ -38,10 +38,23 @@ Create a serial or SSH session from the home screen. A serial connection has the
 baud rate, data bits, parity and stop bits settings. probeX drives `DTR/RTS` low after opening
 a port by default; this can be changed in the connection settings.
 
+Use the **Command Palette** at the top center to search and run actions, or press
+`Ctrl+P` (`Cmd+P` on macOS). In a focused Linux terminal, use `Ctrl+Shift+P` to
+avoid sending a control byte to the device.
+
 Ports identified as AT open the AT command panel on connection; automatic opening can be
 disabled in Settings. The terminal's **Timestamp** button adds local receive times to new
 serial lines. It is off by default and remembers your choice; SSH/Telnet output, transmitted
 data and raw captures are unchanged.
+
+**Start Capture** in the sidebar's **Session Controls** writes every byte the active
+session receives from then on to one `.bin` until **Stop Capture**, independent of the
+terminal buffer size and its line numbers, so unattended stress runs are kept whole. The
+card shows live line, byte and duration counts. If a serial port drops while recording
+(for example the module reboots), the capture waits and resumes into the same file when
+that port reconnects. Files are written to `captures/recordings/` in the output
+directory; stopping also writes a `.json` beside the `.bin` with start/stop times,
+totals and every disconnect/reconnect. **Open Log** opens that folder.
 
 Settings and other text fields keep native copy, cut, paste and select-all shortcuts;
 these editing actions are not forwarded to the terminal.

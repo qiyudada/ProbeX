@@ -31,6 +31,9 @@ const READ_BUFFER: usize = 64 * 1024;
 const MODEM_POLL: Duration = Duration::from_millis(250);
 const MODEM_INACTIVE_LIMIT: Duration = Duration::from_millis(1500);
 const BAUD_GUARD_INTERVAL: Duration = Duration::from_secs(1);
+/// Idle poll period of the Windows reader; bounds the extra echo latency.
+#[cfg(windows)]
+const WINDOWS_IDLE_POLL: Duration = Duration::from_millis(2);
 
 /// Serial options in the shape the desktop API receives them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -389,6 +392,32 @@ fn modem_snapshot(port: &mut Box<dyn SerialPort>) -> (Option<bool>, Option<bool>
     )
 }
 
+/// One read for the reader thread.
+///
+/// Windows: serialport opens COM ports for synchronous I/O and the reader's
+/// handle is a DuplicateHandle of the writer's, so both share one file object --
+/// and Windows serialises synchronous I/O on a file object. A blocking ReadFile
+/// therefore held up every keystroke's WriteFile until the read timed out, and
+/// the reader could win the race again straight after, so typed characters
+/// stalled at random. Only read what is already queued (ReadFile then returns at
+/// once) and nap between polls, so the file object is never held while idle.
+#[cfg(windows)]
+fn read_ready(port: &mut Box<dyn SerialPort>, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let queued = port.bytes_to_read().map_err(std::io::Error::from)? as usize;
+    if queued == 0 {
+        std::thread::sleep(WINDOWS_IDLE_POLL);
+        return Ok(0);
+    }
+    let len = queued.min(buffer.len());
+    port.read(&mut buffer[..len])
+}
+
+/// POSIX reads and writes use separate descriptors and never block each other.
+#[cfg(not(windows))]
+fn read_ready(port: &mut Box<dyn SerialPort>, buffer: &mut [u8]) -> std::io::Result<usize> {
+    port.read(buffer)
+}
+
 fn reader_loop(
     mut port: Box<dyn SerialPort>,
     port_name: String,
@@ -403,12 +432,13 @@ fn reader_loop(
     let mut inactive_since: Option<Instant> = None;
     let mut last_modem_poll = Instant::now();
     let mut last_baud_check = Instant::now();
+    let mut guard_baud = cfg!(unix);
 
     let exit = loop {
         if stop.load(Ordering::SeqCst) {
             break (0, String::new());
         }
-        match port.read(&mut buffer) {
+        match read_ready(&mut port, &mut buffer) {
             Ok(0) => {}
             Ok(n) => sink(SerialEvent::Data(buffer[..n].to_vec())),
             Err(err)
@@ -449,13 +479,21 @@ fn reader_loop(
             }
         }
 
-        if cfg!(unix) && last_baud_check.elapsed() >= BAUD_GUARD_INTERVAL {
+        if guard_baud && last_baud_check.elapsed() >= BAUD_GUARD_INTERVAL {
             last_baud_check = Instant::now();
             if let Ok(current) = port.baud_rate() {
                 if current != baudrate && port.set_baud_rate(baudrate).is_ok() {
-                    sink(SerialEvent::Notice(format!(
-                        "Serial bridge: baud rate was changed externally; restored to {baudrate}."
-                    )));
+                    if port.baud_rate().ok() == Some(baudrate) {
+                        sink(SerialEvent::Notice(format!(
+                            "Serial bridge: baud rate was changed externally; restored to {baudrate}."
+                        )));
+                    } else {
+                        // Virtual USB ports (e.g. the `option` modem driver)
+                        // ignore the speed and always read back 9600: nothing
+                        // changed it and nothing can restore it. Re-applying the
+                        // termios every second only disturbs the port.
+                        guard_baud = false;
+                    }
                 }
             }
         }

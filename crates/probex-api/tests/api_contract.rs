@@ -654,6 +654,79 @@ async fn serial_session_end_to_end() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
+async fn recording_spans_a_reconnect_into_one_bin() {
+    let Some(pty) = socat() else { return };
+    let h = harness();
+    let connect = || {
+        call(
+            &h,
+            "POST",
+            "/api/serial/connect",
+            Some(TOKEN),
+            Some(json!({"port": pty.a, "baudrate": 115200})),
+        )
+    };
+    let (_, session, _) = connect().await;
+    let first = session["sessionId"].as_str().unwrap().to_string();
+    let mut peer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pty.b)
+        .unwrap();
+    peer.write_all(b"before start\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (status, rec, _) = call(
+        &h,
+        "POST",
+        "/api/recordings",
+        Some(TOKEN),
+        Some(json!({"sessionId": first})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rec}");
+    assert_eq!(rec["state"], "recording");
+    let rid = rec["recordingId"].as_str().unwrap().to_string();
+
+    peer.write_all(b"boot 1\n\x00\xff\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    call(
+        &h,
+        "POST",
+        &format!("/api/serial/{first}/disconnect"),
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, list, _) = call(&h, "GET", "/api/recordings", Some(TOKEN), None).await;
+    assert_eq!(list["recordings"][0]["state"], "waiting");
+
+    let (_, again, _) = connect().await;
+    assert_ne!(again["sessionId"].as_str().unwrap(), first);
+    peer.write_all(b"boot 2\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (status, done, _) = call(
+        &h,
+        "POST",
+        &format!("/api/recordings/{rid}/stop"),
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["state"], "stopped");
+    assert_eq!(done["reconnects"], 1);
+    assert_eq!(done["lines"], 3);
+    let bytes = std::fs::read(done["path"].as_str().unwrap()).unwrap();
+    assert_eq!(bytes, b"boot 1\n\x00\xff\nboot 2\n");
+    let (_, list, _) = call(&h, "GET", "/api/recordings", Some(TOKEN), None).await;
+    assert!(list["recordings"].as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
 async fn external_agent_activity_is_recorded_for_the_assistant() {
     let Some(pty) = socat() else { return };
     let h = harness();

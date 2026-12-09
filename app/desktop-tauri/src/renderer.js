@@ -190,18 +190,12 @@ function keyBelongsToApp(event, { hasSelection, inTerminal = true } = {}) {
  * control byte on the wire. The unshifted form still works everywhere outside
  * the terminal, it is just not what the list advertises.
  */
-// The toolbar is static markup and cannot know the platform, so the one hint it
-// carries is written here -- from the same function the key handling uses, so
-// the advertisement and the behaviour cannot drift apart. It is the only one
-// that needs it: the editor's Save sits outside the terminal, where bare Ctrl is
-// still the right spelling on every platform.
+// The top-bar hint comes from the same function the key handling uses, so the
+// advertised shortcut and its behaviour cannot drift apart.
 function syncShortcutHints() {
   const label = terminalShortcutLabel('P');
   if (els.openPaletteBtn) {
     els.openPaletteBtn.title = `Command Palette (${label})`;
-  }
-  if (els.headerPaletteBtn) {
-    els.headerPaletteBtn.title = `Command Palette (${label})`;
   }
   // The title-bar box shows the key beside its label. It is static markup, so
   // the spelling is written here from the resolver's own label.
@@ -518,6 +512,36 @@ const RAIL_SELF_LIT_ACTIONS = new Set(['sessions', 'analysis', 'tools'].concat(O
 // one of them is on screen the rail's Tools button carries the mode light.
 const TOOL_RAIL_ACTIONS = new Set(['iperf', 'sms-pdu', 'file-xfer', 'usb-tree']);
 
+// Which tool the Tools rail button should reopen. Keeping this in local storage
+// makes "last tool" survive an app restart without widening the server profile
+// contract for a value that only the desktop shell uses.
+const LAST_TOOL_STORAGE_KEY = 'probex.tools.last';
+
+function normalizeToolTab(value) {
+  const tab = String(value || '');
+  return TOOL_RAIL_ACTIONS.has(tab) ? tab : '';
+}
+
+function readLastToolTab() {
+  try {
+    return normalizeToolTab(window.localStorage?.getItem(LAST_TOOL_STORAGE_KEY));
+  } catch {
+    return '';
+  }
+}
+
+function rememberLastTool(tab) {
+  const next = normalizeToolTab(tab);
+  if (!next) return;
+  state.lastTool = next;
+  try {
+    window.localStorage?.setItem(LAST_TOOL_STORAGE_KEY, next);
+  } catch {
+    // Storage can be unavailable in hardened webviews; the in-memory value
+    // still makes the rail work for the rest of this run.
+  }
+}
+
 // The application menu's fixed order and live state. Declared here, not beside
 // the menu functions further down, because bindUi() runs synchronously from
 // boot() before the rest of this file is evaluated -- and the menu's event
@@ -548,6 +572,15 @@ const sendFile = {
   source: null,
 };
 let sendFileHooksBound = false;
+
+// The Home card follows this machine's serial ports while it is visible. The
+// declaration sits above boot(): setActiveTab() runs synchronously during
+// bindUi(), before the later port helpers in this file are evaluated.
+const HOME_PORTS_POLL_MS = 2500;
+let homePortsPollTimer = null;
+let homePortsPollBusy = false;
+let homePortsPresenceSeen = null;
+let homePortsWatchStarted = false;
 
 // 0 means "no drag-out staging" rather than "unset", so unlike the other
 // numeric settings this one clamps to 0 instead of falling back to a default.
@@ -813,6 +846,10 @@ const state = {
   // script runs. Connecting a session or picking a mode leaves it, and the
   // rail's Home button (or Navigate → Home) returns.
   activeTab: 'home',
+  // The last workspace picked from the Tools page. The rail reopens this tab;
+  // the in-view All tools button opens the card list when another tool is
+  // needed. Empty means no tool has been chosen yet, so the rail shows the list.
+  lastTool: readLastToolTab(),
   // Which sidebar block owns the column, or '' for the menu of headers. In
   // memory only: boot is always the menu, so there is nothing to restore and
   // nothing to persist (see setBlockExpanded).
@@ -823,6 +860,8 @@ const state = {
     problems: [],
     markers: [],
     term: null,
+    // Cached-region bookkeeping for the incremental scan; see refreshAnalysisSnapshot.
+    scan: null,
     refreshTimer: 0,
     anchors: [],
     renderedTerm: null,
@@ -1137,7 +1176,6 @@ const els = {
   analysisDockBody: document.getElementById('analysis-dock-body'),
   toggleConsoleBtn: document.getElementById('toggle-console'),
   openPaletteBtn: document.getElementById('open-command-palette'),
-  headerPaletteBtn: document.getElementById('header-command-palette'),
   paletteKeyHint: document.getElementById('palette-key-hint'),
   paletteShell: document.getElementById('command-palette'),
   paletteInput: document.getElementById('palette-input'),
@@ -1167,7 +1205,6 @@ const els = {
   qcManageBtn: document.getElementById('qc-manage-btn'),
   qcAddNewBtn: document.getElementById('qc-add-new-btn'),
   recentPortsRow: document.getElementById('recent-ports-row'),
-  captureSessionBtn: document.getElementById('capture-session'),
   closeSessionBtn: document.getElementById('close-session'),
   sessionCtrlCards: document.getElementById('session-ctrl-cards'),
   globalActions: document.getElementById('global-actions'),
@@ -1229,6 +1266,7 @@ const els = {
   railButtons: Array.from(document.querySelectorAll('[data-rail-action]')),
   toolsDrawer: document.getElementById('tools-drawer'),
   toolsDrawerCloseBtn: document.getElementById('tools-drawer-close'),
+  toolsetBackBtn: document.getElementById('toolset-back-btn'),
   sidebarToggleBtn: document.getElementById('collapse-sidebar-btn'),
   explorerPath: document.getElementById('explorer-path'),
   explorerTree: document.getElementById('explorer-tree'),
@@ -1361,6 +1399,24 @@ const els = {
   iperfEnv: document.getElementById('iperf-env'),
   iperfEnvDetail: document.getElementById('iperf-env-detail'),
   iperfEnvHelpers: document.getElementById('iperf-env-helpers'),
+  iperfStage: document.getElementById('iperf-stage'),
+  iperfRunbarState: document.getElementById('iperf-runbar-state'),
+  iperfRunbarPath: document.getElementById('iperf-runbar-path'),
+  iperfRunbarThroughput: document.getElementById('iperf-runbar-throughput'),
+  iperfRunbarCpu: document.getElementById('iperf-runbar-cpu'),
+  iperfRunbarWatch: document.getElementById('iperf-runbar-watch'),
+  iperfRunbarStop: document.getElementById('iperf-runbar-stop'),
+  iperfRunbarProgress: document.getElementById('iperf-runbar-progress'),
+  iperfRunbarProgressBar: document.getElementById('iperf-runbar-progress-bar'),
+  iperfSetupToggle: document.getElementById('iperf-setup-toggle'),
+  iperfSetupColumn: document.getElementById('iperf-setup-column'),
+  iperfOutputColumn: document.getElementById('iperf-output-column'),
+  iperfGet: document.getElementById('iperf-get'),
+  iperfGetNote: document.getElementById('iperf-get-note'),
+  iperfGetProgress: document.getElementById('iperf-get-progress'),
+  iperfGetBar: document.getElementById('iperf-get-bar'),
+  iperfGetBtn: document.getElementById('iperf-get-btn'),
+  iperfGetZip: document.getElementById('iperf-get-zip'),
   iperfInstall: document.getElementById('iperf-install'),
   iperfInstallNote: document.getElementById('iperf-install-note'),
   iperfInstallCommands: document.getElementById('iperf-install-commands'),
@@ -1402,6 +1458,7 @@ const els = {
   iperfChartLegend: document.getElementById('iperf-chart-legend'),
   iperfChartTooltip: document.getElementById('iperf-chart-tooltip'),
   iperfChartTableToggle: document.getElementById('iperf-chart-table-toggle'),
+  iperfChartReset: document.getElementById('iperf-chart-reset'),
   iperfChartTableWrap: document.getElementById('iperf-chart-table-wrap'),
   iperfIntervalTable: document.getElementById('iperf-interval-table'),
   iperfJsonInput: document.getElementById('iperf-json-input'),
@@ -1412,6 +1469,27 @@ const els = {
   iperfSaveReport: document.getElementById('iperf-save-report'),
   iperfOpenExports: document.getElementById('iperf-open-exports'),
   iperfReport: document.getElementById('iperf-report'),
+  iperfConsole: document.getElementById('iperf-console'),
+  iperfConsoleMeta: document.getElementById('iperf-console-meta'),
+  iperfConsoleFollow: document.getElementById('iperf-console-follow'),
+  iperfConsoleCopy: document.getElementById('iperf-console-copy'),
+  iperfConsoleClear: document.getElementById('iperf-console-clear'),
+  iperfMonitorEnabled: document.getElementById('iperf-monitor-enabled'),
+  iperfMonitorSource: document.getElementById('iperf-monitor-source'),
+  iperfMonitorSerial: document.getElementById('iperf-monitor-serial'),
+  iperfMonitorDevices: document.getElementById('iperf-monitor-devices'),
+  iperfMonitorInterval: document.getElementById('iperf-monitor-interval'),
+  iperfMonitorProcesses: document.getElementById('iperf-monitor-processes'),
+  iperfMonitorCommand: document.getElementById('iperf-monitor-command'),
+  iperfMonitorSample: document.getElementById('iperf-monitor-sample'),
+  iperfMonitorStatus: document.getElementById('iperf-monitor-status'),
+  iperfMonitorCard: document.getElementById('iperf-monitor-card'),
+  iperfMonitorMeta: document.getElementById('iperf-monitor-meta'),
+  iperfMonitorKpis: document.getElementById('iperf-monitor-kpis'),
+  iperfMonitorChart: document.getElementById('iperf-monitor-chart'),
+  iperfMonitorLegend: document.getElementById('iperf-monitor-legend'),
+  iperfMonitorTable: document.getElementById('iperf-monitor-table'),
+  iperfMonitorCustom: document.getElementById('iperf-monitor-custom'),
   // Remote file editor
   editorPath: document.getElementById('editor-path'),
   editorStatus: document.getElementById('editor-status'),
@@ -1519,7 +1597,7 @@ let xtermResizeObserver = null;
 let xtermViewportEl = null;
 let lineNumberRefreshFrame = 0;
 let consoleRenderFrame = 0;
-let terminalDataFlushFrame = 0;
+let terminalDataFlushTimer = 0;
 const terminalDataQueue = new Map();
 const serialTimestampStates = new Map();
 let lastLineNumberHtml = '';
@@ -1660,9 +1738,11 @@ async function boot() {
   await loadProfile();
   writeToTerminals(`${appTerminalNotice('probeX interactive terminal ready.')}\r\n`);
   await refreshPorts();
+  startHomePortsWatch();
   startUsbHotplugWatch();
   await refreshSessions();
   await loadRecentSessions();
+  await loadRecordings();
   await refreshContexts();
 
   // The app opens on the quick-navigation home view: state.activeTab starts
@@ -1719,7 +1799,7 @@ function refreshSettingsElementRefs() {
   els.sessionContextMenu = document.getElementById('session-context-menu');
 }
 
-// Title bar buttons for the frameless Linux window. The bridge only exists in
+// Title bar buttons for the frameless Linux/Windows window. The bridge only exists in
 // the desktop shell, so every call is optional-chained — in a plain browser (or
 // on a platform that keeps its native frame) the bar stays inert but harmless.
 function bindWindowControls() {
@@ -1761,7 +1841,7 @@ function bindWindowControls() {
 
 // ── Application menu bar ──────────────────────────────────────────────
 //
-// The custom Linux title bar's File / Edit / View / Terminal / Navigate / Help
+// The custom (Linux/Windows) title bar's File / Edit / View / Terminal / Navigate / Help
 // row. It is drawn here rather than left to Electron because the window is
 // frameless (the native menu is never visible) and because every native
 // accelerator would shadow a key the serial device needs -- see app-menu.js for
@@ -2550,7 +2630,6 @@ function bindUi() {
   els.qcManageBtn?.addEventListener('click', openQcManageModal);
   els.qcAddNewBtn?.addEventListener('click', () => openQcEditor(null));
   els.qcSearch?.addEventListener('input', () => renderQuickCommands());
-  els.captureSessionBtn?.addEventListener('click', captureSessionLog);
   els.closeSessionBtn?.addEventListener('click', closeSession);
   els.sendScriptBtn?.addEventListener('click', sendScript);
   els.importScriptBtn?.addEventListener('click', () => els.scriptFileInput?.click());
@@ -2631,7 +2710,6 @@ function bindUi() {
   els.exportTerminalLogBtn?.addEventListener('click', () => void exportTerminalLog());
   els.copyTerminalLogBtn?.addEventListener('click', () => void copyTerminalLog());
   els.openPaletteBtn?.addEventListener('click', openCommandPalette);
-  els.headerPaletteBtn?.addEventListener('click', openCommandPalette);
   els.toggleConsoleBtn?.addEventListener('click', toggleConsolePanel);
   els.settingAtPanelVisible?.addEventListener('change', () => {
     setAtPanelVisible(Boolean(els.settingAtPanelVisible?.checked));
@@ -3241,6 +3319,21 @@ function bindToolsDrawerButtons() {
     setToolsDrawerVisible(false);
     highlightRailAction(state.activeTab);
   });
+  els.toolsetBackBtn?.addEventListener('click', showToolset);
+}
+
+function showToolset() {
+  setToolsDrawerVisible(true);
+  highlightRailAction('tools');
+  updateSummary('Tools', 'Ready', 'iPerf3, SMS PDU, File Transfer, USB Device Tree');
+}
+
+function toolRailSummary(tab) {
+  if (tab === 'iperf') return ['iPerf3', 'Ready', 'Run bandwidth tests and generate reports'];
+  if (tab === 'sms-pdu') return ['SMS PDU', 'Ready', 'Encode / decode SMS PDU per 3GPP TS 23.040'];
+  if (tab === 'file-xfer') return ['File Transfer', 'Ready', 'FTP / SFTP file operations'];
+  if (tab === 'usb-tree') return ['USB Tree', 'Ready', 'Topology, interfaces and the evidence behind each role'];
+  return ['Tools', 'Ready', 'iPerf3, SMS PDU, File Transfer, USB Device Tree'];
 }
 
 function bindSessionDrawerButtons() {
@@ -3334,8 +3427,9 @@ async function runRailAction(action) {
     // Hide session drawer when switching to another rail action
     setSessionDrawerVisible(false);
   }
-  // The Tools page stays open while its own cards switch the workspace.
-  if (action !== 'tools' && !TOOL_RAIL_ACTIONS.has(action)) {
+  // Choosing a tool (or any other rail destination) gives the sidebar back to
+  // its normal panel. The toolset is reopened deliberately with All tools.
+  if (action !== 'tools') {
     setToolsDrawerVisible(false);
   }
 
@@ -3380,14 +3474,18 @@ async function runRailAction(action) {
     return;
   }
   if (action === 'tools') {
-    if (isToolsDrawerOpen() && !state.sidebarCollapsed) {
+    if (isToolsDrawerOpen()) {
       setToolsDrawerVisible(false);
       highlightRailAction(state.activeTab);
       return;
     }
-    setToolsDrawerVisible(true);
-    highlightRailAction('tools');
-    updateSummary('Tools', 'Ready', 'iPerf3, SMS PDU, File Transfer, USB Device Tree');
+    const lastTool = normalizeToolTab(state.lastTool);
+    if (!lastTool) {
+      showToolset();
+      return;
+    }
+    setActiveTab(lastTool);
+    updateSummary(...toolRailSummary(lastTool));
     return;
   }
   if (action === 'analysis') {
@@ -4272,7 +4370,12 @@ function createTerminalInstance(opts) {
     term.write = createHighlightWriteWrapper(origWrite);
   }
 
-  if (typeof onData === 'function') { term.onData(onData); }
+  if (typeof onData === 'function') {
+    term.onData((chunk) => {
+      term.write.probexNoteInput?.();
+      onData(chunk);
+    });
+  }
 
   // xterm translates Ctrl+<key> into a control byte and hands it to onData, so a
   // Ctrl+= would reach the device as well as zoom if the shortcut only lived in
@@ -4317,7 +4420,7 @@ function initWindowResizeHandler() {
     // The throughput chart is an SVG sized from its host's client box, so a
     // resize has to redraw it — a viewBox does not rescale an explicit width.
     if (state.iperf?.chartSeries?.length && state.activeTab === 'iperf') {
-      renderIperfChart(state.iperf.chartSeries);
+      renderIperfChart(state.iperf.chartSeries, state.iperf.chartOptions || {});
     }
   });
 }
@@ -4466,14 +4569,13 @@ function createSessionTerminal(sessionId, port) {
   };
   terminalMap.set(sessionId, entry);
   entry.xterm.writeln(appTerminalNotice(`[session] ${port || sessionId}`));
-  if (terminalDataQueue.has(sessionId) && !terminalDataFlushFrame) {
-    terminalDataFlushFrame = requestAnimationFrame(flushTerminalDataQueue);
-  }
+  if (terminalDataQueue.has(sessionId)) { scheduleTerminalDataFlush(); }
   return entry;
 }
 
 function activateSessionTerminal(sessionId) {
   const currentKey = state.activeTerminalKey;
+  const switchedSession = currentKey !== sessionId;
   if (currentKey !== sessionId) {
     autoReplyResetStream(sessionId);
   }
@@ -4524,6 +4626,14 @@ function activateSessionTerminal(sessionId) {
   // Restore this session's text state
   state.terminalText = entry.text;
 
+  // The AT composer belongs to the port in front of the user. Follow the new
+  // session's role on every switch so leaving an AT command port also closes a
+  // panel that the previous port opened. Re-activating the same session keeps a
+  // manual toggle intact.
+  if (switchedSession && entry.port) {
+    autoSyncAtPanelForPort(entry.port);
+  }
+
   scheduleAnalysisRefresh();
   scheduleLiveLineNumberRefresh();
   if (xterm && typeof xterm.focus === 'function') xterm.focus();
@@ -4561,17 +4671,18 @@ function setTerminalTimestamps(enabled, { persist = true } = {}) {
   if (persist) void saveProfile();
 }
 
-function autoOpenAtPanelForPort(port) {
+function autoSyncAtPanelForPort(port) {
   const value = String(port || '').trim();
   if (!value) {
-    return;
+    return false;
   }
   if (!isAutoOpenAtPanelEnabled()) {
-    return;
+    return false;
   }
-  if (isLikelyAtPort(value)) {
-    setAtPanelVisible(true);
-  }
+  const visible = isLikelyAtPort(value);
+  const changed = state.atPanelVisible !== visible;
+  setAtPanelVisible(visible);
+  return changed;
 }
 
 function isAutoOpenAtPanelEnabled() {
@@ -4637,20 +4748,64 @@ async function loadPortsTwoPass(apply, options = {}) {
   }
 }
 
+// Device names are all the Home card needs to know whether its count moved;
+// sorting keeps the comparison independent of scan order.
+function portsPresenceSignature(ports) {
+  return (Array.isArray(ports) ? ports : [])
+    .map((port) => String(port?.device || ''))
+    .filter(Boolean)
+    .sort()
+    .join('\n');
+}
+
+function applyPortListing(payload) {
+  const ports = Array.isArray(payload?.ports) ? payload.ports : [];
+  state.portCatalog = new Map(ports.map((port) => [String(port.device || ''), port]));
+  homePortsPresenceSeen = portsPresenceSignature(ports);
+  renderRecentPorts();
+  renderHomeViewIfActive();
+  return ports;
+}
+
 async function refreshPorts(options = {}) {
   await loadPortsTwoPass(function (payload, info) {
     if (!payload) {
       if (!options.quiet) appendTerminal(`[app] refresh ports failed: ${info.error.message}`);
       return;
     }
-    const ports = payload.ports || [];
-    state.portCatalog = new Map(ports.map((port) => [String(port.device || ''), port]));
+    const ports = applyPortListing(payload);
     if (info.level === 'fast' && !options.quiet) {
       appendTerminal(`[app] serial ports: ${ports.length}`);
     }
-    renderRecentPorts();
-    renderHomeViewIfActive();
   }, { force: true });
+}
+
+// Home is the only view that needs a live count, so polling stops costing a
+// scan as soon as the user leaves it. The fast list is pyserial-only and forced
+// past the server cache so a newly attached port cannot remain hidden behind a
+// TTL; a reload is only painted when the device set actually changes.
+async function pollHomePorts() {
+  if (homePortsPollBusy || state.activeTab !== 'home'
+      || (typeof document !== 'undefined' && document.hidden === true)) {
+    return;
+  }
+  homePortsPollBusy = true;
+  try {
+    const payload = await fetchPortPayload({ enrich: false, force: true });
+    const ports = Array.isArray(payload?.ports) ? payload.ports : [];
+    if (portsPresenceSignature(ports) === homePortsPresenceSeen) { return; }
+    applyPortListing(payload);
+  } catch {
+    /* the next tick retries */
+  } finally {
+    homePortsPollBusy = false;
+  }
+}
+
+function startHomePortsWatch() {
+  if (homePortsPollTimer) return;
+  homePortsWatchStarted = true;
+  homePortsPollTimer = setInterval(() => { void pollHomePorts(); }, HOME_PORTS_POLL_MS);
 }
 
 // Hot-plug detection. Without it every port list in the app -- the home view,
@@ -4785,6 +4940,10 @@ function sanitizeRecentSessions(entries) {
   });
 }
 
+let serialConnectGeneration = 0;
+let serialConnectInFlight = 0;
+const SERIAL_CONNECT_TIMEOUT_MS = 20000;
+
 async function connectPort(options = {}) {
   const port = options.portOverride || '';
   if (!port) {
@@ -4793,6 +4952,13 @@ async function connectPort(options = {}) {
   }
   if (isLikelyRemoteEndpoint(port)) {
     appendTerminal(`[app] refused serial connect for remote endpoint: ${port}`);
+    return;
+  }
+  if (serialConnectInFlight) {
+    if (options.fromReconnect !== true) {
+      appendTerminal(`[app] still opening ${port}; wait for that connection to finish.`);
+      writeToTerminals(`\r\n\x1b[33m[connect] still opening ${port}…\x1b[0m\r\n`);
+    }
     return;
   }
 
@@ -4813,12 +4979,25 @@ async function connectPort(options = {}) {
   };
 
   cancelReconnect('connecting');
+  const generation = ++serialConnectGeneration;
+  serialConnectInFlight = generation;
+  if (options.fromReconnect !== true) {
+    // Put the user in a terminal before the OS open completes. A Windows COM
+    // port can take a moment to open, and leaving the modal close on the old
+    // view made a normal open and a blocked open look identical.
+    setActiveTab('terminal');
+    appendTerminal(`[app] opening ${port} @ ${config.baudrate}…`);
+    writeToTerminals(`\r\n\x1b[36m[connect] Opening ${port} @ ${config.baudrate}…\x1b[0m\r\n`);
+  }
 
   try {
     const payload = await requestJson('/api/serial/connect', {
       method: 'POST',
       body: config,
+      timeoutMs: SERIAL_CONNECT_TIMEOUT_MS,
+      timeoutMessage: `Opening ${port} timed out. The port may be held by another program; close it and retry.`,
     });
+    if (generation !== serialConnectGeneration) return;
     state.sessionId = payload.sessionId;
     state.reconnectAttempt = 0;
     // Save the config used for reconnect
@@ -4844,18 +5023,23 @@ async function connectPort(options = {}) {
     if (options.fromReconnect !== true && state.activeTab !== 'terminal') {
       setActiveTab('terminal');
     }
-    appendTerminal(`[app] opening ${port} @ ${payload.baudrate}`);
+    appendTerminal(`[app] ${port} @ ${payload.baudrate} connected`);
     writeToTerminals(`\r\n${appTerminalNotice(`[connect] ${port} @ ${payload.baudrate} connected successfully`, { connected: true })}\r\n`);
-    autoOpenAtPanelForPort(port);
+    autoSyncAtPanelForPort(port);
     rememberRecentPort(port);
     await saveProfile();
     await refreshSessions();
   } catch (error) {
+    if (generation !== serialConnectGeneration) return;
     updateFooterStatus();
-    appendTerminal(`[app] connect failed: ${error.message}`);
+    const message = `connect failed: ${error.message}`;
+    appendTerminal(`[app] ${message}`);
+    writeToTerminals(`\r\n\x1b[31m[${message}]\x1b[0m\r\n`);
     if (options.fromReconnect === true) {
-      scheduleReconnect(`connect failed: ${error.message}`);
+      scheduleReconnect(message);
     }
+  } finally {
+    if (serialConnectInFlight === generation) serialConnectInFlight = 0;
   }
 }
 
@@ -6210,37 +6394,6 @@ async function streamSse(pathname, body, options = {}) {
   } finally {
     if (serialStream && sendFile.source === controller) {
       sendFile.source = null;
-    }
-  }
-}
-
-async function captureSessionLog() {
-  const captureBtn = els.captureSessionBtn;
-  if (!state.sessionId) {
-    appendTerminal('[app] No active session — connect a serial port first.');
-    return;
-  }
-  appendTerminal(`[app] Capturing session ${state.sessionId}…`);
-  if (captureBtn) {
-    captureBtn.disabled = true;
-    captureBtn.textContent = 'Saving…';
-  }
-  console.log('[captureSessionLog] sessionId:', state.sessionId, 'apiBaseUrl:', apiBaseUrl);
-  try {
-    const payload = await requestJson(`/api/serial/${encodeURIComponent(state.sessionId)}/capture`, {
-      method: 'POST',
-      body: {},
-    });
-    console.log('[captureSessionLog] captured, lineCount:', payload.lineCount);
-    appendTerminal(`[app] Captured ${payload.lineCount} lines -> ${payload.outputPath}`);
-    updateSummary('Capture', `${payload.lineCount} lines`, payload.outputPath);
-  } catch (error) {
-    console.error('[captureSessionLog] error:', error.message);
-    appendTerminal(`[app] Capture failed: ${error.message}`);
-  } finally {
-    if (captureBtn) {
-      captureBtn.disabled = false;
-      captureBtn.textContent = 'Capture';
     }
   }
 }
@@ -8171,8 +8324,10 @@ async function saveProfile() {
   };
   try {
     state.profile = await requestJson('/api/profile', { method: 'POST', body: state.profile });
+    return true;
   } catch (error) {
     appendTerminal(`[app] save profile failed: ${error.message}`);
+    return false;
   }
 }
 
@@ -10555,11 +10710,23 @@ function openQcEditor(cmdId, defaultCategory) {
   document.getElementById('qc-edit-desc').value = cmd ? (cmd.description || '') : '';
   document.getElementById('qc-edit-tags').value = cmd ? ((cmd.tags || []).join(', ')) : '';
   document.getElementById('qc-edit-favorite').checked = cmd ? !!cmd.favorite : false;
+  qcSetEditError('');
 
   form.classList.remove('hidden');
+  form.scrollIntoView?.({ block: 'nearest' });
+  const focusTarget = document.getElementById(cmdId ? 'qc-edit-name' : 'qc-edit-command');
+  focusTarget?.focus?.({ preventScroll: true });
 }
 
-function qcSaveEdit() {
+function qcSetEditError(message) {
+  const error = document.getElementById('qc-edit-error');
+  if (!error) return;
+  error.textContent = message;
+  error.hidden = !message;
+}
+
+async function qcSaveEdit() {
+  qcSetEditError('');
   const data = {
     name: (document.getElementById('qc-edit-name')?.value || '').trim(),
     category: document.getElementById('qc-edit-category')?.value || 'custom',
@@ -10569,9 +10736,17 @@ function qcSaveEdit() {
     favorite: document.getElementById('qc-edit-favorite')?.checked || false,
   };
 
-  if (!data.name || !data.command) return;
+  if (!data.command) {
+    qcSetEditError('Command is required.');
+    document.getElementById('qc-edit-command')?.focus?.();
+    return false;
+  }
+  // The display name is cosmetic. A command with no explicit name is still a
+  // valid quick command and uses its command text in the list.
+  data.name = data.name || data.command;
 
-  const cmds = state.profile.quickCommands.filter((c) => typeof c !== 'string');
+  const previous = Array.isArray(state.profile.quickCommands) ? state.profile.quickCommands : [];
+  const cmds = previous.filter((c) => typeof c !== 'string');
 
   if (qcManageEditId) {
     const idx = cmds.findIndex((c) => c.id === qcManageEditId);
@@ -10584,12 +10759,24 @@ function qcSaveEdit() {
   }
 
   state.profile.quickCommands = cmds;
-  saveProfile().catch(() => {});
   renderQuickCommands();
   qcRenderManageList();
 
+  const saveButton = document.getElementById('qc-edit-save');
+  if (saveButton) saveButton.disabled = true;
+  const saved = await saveProfile();
+  if (saveButton) saveButton.disabled = false;
+  if (!saved) {
+    state.profile.quickCommands = previous;
+    renderQuickCommands();
+    qcRenderManageList();
+    qcSetEditError('Could not save quick command.');
+    return false;
+  }
+
   document.getElementById('qc-manage-form')?.classList.add('hidden');
   qcManageEditId = null;
+  return true;
 }
 
 async function qcDeleteCommand(cmdId) {
@@ -10690,6 +10877,15 @@ async function handleSocketMessage(payload) {
       ? decodeSessionBytes(targetSessionId, payload.bytes)
       : decodeBase64Utf8(payload.data);
     enqueueTerminalData(targetSessionId, decoded);
+    return;
+  }
+  if (payload.type === 'recording.state') {
+    rememberRecordingResult(payload);
+    void loadRecordings();
+    return;
+  }
+  if (payload.type === 'recording.error') {
+    appendTerminal(`[app] Capture error: ${payload.message || 'unknown'}`);
     return;
   }
   if (payload.type === 'session.state') {
@@ -10901,12 +11097,21 @@ function enqueueTerminalData(sessionId, text, { timestamps = true } = {}) {
     batch.trimmed = true;
   }
   terminalDataQueue.set(key, batch);
-  if (terminalDataFlushFrame) return;
-  terminalDataFlushFrame = requestAnimationFrame(flushTerminalDataQueue);
+  scheduleTerminalDataFlush();
+}
+
+// A timer, not requestAnimationFrame. WebKitGTK (the Linux webview) often
+// delivers that frame 50-400ms late while its compositor is still finishing the
+// previous one, so every echoed keystroke sat in this queue that long and typing
+// fell behind. Chunks that arrive before the timer runs still form one batch,
+// and xterm paints on its own frame anyway.
+function scheduleTerminalDataFlush() {
+  if (terminalDataFlushTimer) return;
+  terminalDataFlushTimer = setTimeout(flushTerminalDataQueue, 0);
 }
 
 function flushTerminalDataQueue() {
-  terminalDataFlushFrame = 0;
+  terminalDataFlushTimer = 0;
   const batches = Array.from(terminalDataQueue.entries());
   terminalDataQueue.clear();
   for (const [sessionId, batch] of batches) {
@@ -10979,6 +11184,7 @@ function setActiveTab(tab) {
   const validTabs = ['home', 'terminal', 'iperf', 'sms-pdu', 'file-xfer', 'editor', 'usb-tree'];
   const nextTab = validTabs.includes(tab) ? tab : 'terminal';
   state.activeTab = nextTab;
+  if (TOOL_RAIL_ACTIONS.has(nextTab)) rememberLastTool(nextTab);
   els.panels.forEach((item) => {
     item.classList.toggle('is-active', item.dataset.panel === nextTab);
     item.style.removeProperty('display');
@@ -11005,7 +11211,7 @@ function setActiveTab(tab) {
     // chart its real width, which is zero while the panel is display:none.
     syncIperfCommand();
     if (iperfState().chartSeries?.length) {
-      renderIperfChart(iperfState().chartSeries);
+      renderIperfChart(iperfState().chartSeries, iperfState().chartOptions || {});
     }
   }
   // First visit loads; later visits reuse what is already on screen, because the
@@ -11020,6 +11226,7 @@ function setActiveTab(tab) {
   // whole bug this prevents.
   if (nextTab === 'home') {
     renderHomeView();
+    if (homePortsWatchStarted) { void pollHomePorts(); }
   }
   updateSummary('Tab', nextTab, state.sessionId || 'No active session');
   updateFooterStatus();
@@ -12070,13 +12277,18 @@ function bindSessionCtrlCardDelegation() {
       if (btn.classList.contains('action-disc')) {
         event.preventDefault();
         void disconnectDeviceCard(sid);
-      } else if (btn.classList.contains('action-capture')) {
+      } else if (btn.classList.contains('action-record-start')) {
         event.preventDefault();
-        void captureDeviceCard(sid);
+        void startRecording(sid);
+      } else if (btn.classList.contains('action-record-stop')) {
+        event.preventDefault();
+        void stopRecording(btn.getAttribute('data-recording-id') || '');
+      } else if (btn.classList.contains('action-record-open')) {
+        event.preventDefault();
+        void openAppPath('recordings');
       } else if (btn.classList.contains('action-retry')) {
         event.preventDefault();
-        const port = btn.getAttribute('data-device-port') || '';
-        if (port) void connectPort({ portOverride: port });
+        void retrySession(sid);
       } else if (btn.classList.contains('action-remove')) {
         event.preventDefault();
         void deleteSession(sid, state.sessionsCache);
@@ -12099,41 +12311,236 @@ async function disconnectDeviceCard(sessionId) {
   return disconnectSession(sessionId);
 }
 
-async function captureDeviceCard(sessionId) {
+// ── Capture recordings ──
+//
+// Capture records every byte a session receives from Start to Stop into one
+// .bin in the backend, independent of the terminal scrollback (whose line
+// numbers restart once it fills). A serial recording survives the port
+// dropping: when the same port reconnects, the backend appends to the same
+// file, so an unattended stress run that resets the module stays one file.
+
+const RECORDING_POLL_MS = 1000;
+
+function recordingState() {
+  state.recordings = state.recordings || [];
+  state.recordingResults = state.recordingResults || {};
+  return state;
+}
+
+function recordingSignature() {
+  return (state.recordings || []).map((r) => `${r.recordingId}:${r.state}:${r.sessionId || ''}`).join('|');
+}
+
+async function loadRecordings() {
+  recordingState();
+  try {
+    const payload = await requestJson('/api/recordings');
+    const before = recordingSignature();
+    const fetchedAt = Date.now();
+    state.recordings = (payload.recordings || []).map((r) => ({ ...r, fetchedAt }));
+    if (before !== recordingSignature()) {
+      renderSessionControls(state.sessionsCache);
+    } else {
+      updateRecordingStats();
+    }
+  } catch (error) {
+    console.error('[loadRecordings]', error.message);
+  }
+  syncRecordingPoll();
+}
+
+function syncRecordingPoll() {
+  const needed = (state.recordings || []).length > 0;
+  if (needed && !state.recordingPollId) {
+    state.recordingPollId = setInterval(() => void loadRecordings(), RECORDING_POLL_MS);
+  } else if (!needed && state.recordingPollId) {
+    clearInterval(state.recordingPollId);
+    state.recordingPollId = null;
+  }
+}
+
+function rememberRecordingResult(snapshot) {
+  if (!snapshot || snapshot.state !== 'stopped') return;
+  recordingState().recordingResults[String(snapshot.port || snapshot.sessionId || '')] = snapshot;
+}
+
+async function startRecording(sessionId) {
   if (!sessionId) {
-    appendTerminal('[app] No active session — connect a serial port first.');
+    appendTerminal('[app] No active session — connect a device first.');
     return;
   }
-  appendTerminal(`[app] Capturing session ${sessionId}…`);
   try {
-    const payload = await requestJson(`/api/serial/${encodeURIComponent(sessionId)}/capture`, {
-      method: 'POST',
-      body: {},
-    });
-    appendTerminal(`[app] Captured ${payload.lineCount} lines -> ${payload.outputPath}`);
-    updateSummary('Capture', `${payload.lineCount} lines`, payload.outputPath);
+    const snapshot = await requestJson('/api/recordings', { method: 'POST', body: { sessionId } });
+    appendTerminal(`[app] Capture started -> ${snapshot.path}`);
+    await loadRecordings();
   } catch (error) {
     appendTerminal(`[app] Capture failed: ${error.message}`);
   }
 }
 
+async function stopRecording(recordingId) {
+  if (!recordingId) return;
+  try {
+    const snapshot = await requestJson(`/api/recordings/${encodeURIComponent(recordingId)}/stop`, { method: 'POST', body: {} });
+    rememberRecordingResult(snapshot);
+    appendTerminal(`[app] Capture saved: ${formatRecordingCount(snapshot.lines)} lines, ${formatRecordingBytes(snapshot.bytes)} -> ${snapshot.path}`);
+    updateSummary('Capture', `${formatRecordingBytes(snapshot.bytes)}`, snapshot.path);
+  } catch (error) {
+    appendTerminal(`[app] Stop capture failed: ${error.message}`);
+  }
+  await loadRecordings();
+  renderSessionControls(state.sessionsCache);
+}
+
+/** Palette entry: start a capture on the active session, or stop its running one. */
+async function toggleActiveRecording() {
+  const running = recordingForSession(getActiveSessionInfo(state.sessionId));
+  if (running) {
+    await stopRecording(running.recordingId);
+  } else {
+    await startRecording(state.sessionId);
+  }
+}
+
+function recordingForSession(session) {
+  if (!session) return null;
+  const list = state.recordings || [];
+  const own = list.find((r) => r.sessionId === session.sessionId);
+  if (own) return own;
+  if (session.type === 'ssh' || session.type === 'telnet') return null;
+  return list.find((r) => r.state === 'waiting' && r.type === 'serial' && r.port && r.port === session.port) || null;
+}
+
+function formatRecordingCount(value) {
+  const n = Number(value) || 0;
+  if (n < 1000) return String(n);
+  if (n < 1e6) return `${(n / 1e3).toFixed(n < 1e4 ? 2 : 1)}K`;
+  return `${(n / 1e6).toFixed(n < 1e7 ? 2 : 1)}M`;
+}
+
+function formatRecordingBytes(value) {
+  let n = Number(value) || 0;
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let unit = 0;
+  while (n >= 1024 && unit < units.length - 1) { n /= 1024; unit += 1; }
+  return unit === 0 ? `${n} B` : `${n.toFixed(n < 10 ? 2 : 1)} ${units[unit]}`;
+}
+
+function formatRecordingDuration(ms) {
+  const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (v) => String(v).padStart(2, '0');
+  return h ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function recordingElapsedMs(recording) {
+  if (!recording) return 0;
+  const base = Number(recording.durationMs) || 0;
+  if (recording.state === 'stopped' || !recording.fetchedAt) return base;
+  return base + Math.max(0, Date.now() - recording.fetchedAt);
+}
+
+function recordingStatValues(recording) {
+  return {
+    lines: formatRecordingCount(recording.lines),
+    bytes: formatRecordingBytes(recording.bytes),
+    duration: formatRecordingDuration(recordingElapsedMs(recording)),
+  };
+}
+
+/** Refreshes the numbers in place so a running capture does not repaint the buttons under the pointer. */
+function updateRecordingStats() {
+  if (!els.sessionCtrlCards?.querySelectorAll) return;
+  for (const recording of state.recordings || []) {
+    const values = recordingStatValues(recording);
+    els.sessionCtrlCards.querySelectorAll(`[data-rec-stat][data-recording-id="${recording.recordingId}"]`).forEach((el) => {
+      const key = el.getAttribute('data-rec-stat');
+      if (values[key] !== undefined) el.textContent = values[key];
+    });
+  }
+}
+
+function recordingFileName(recording) {
+  return String(recording?.path || '').split(/[/\\]/).pop() || '';
+}
+
+function recordingPanelHtml(recording, { stopped = false } = {}) {
+  const id = escapeHtml(recording.recordingId || '');
+  const values = recordingStatValues(recording);
+  const stat = (key, label) => `
+      <div class="rec-stat">
+        <span class="rec-stat-value" data-rec-stat="${key}" data-recording-id="${id}">${escapeHtml(values[key])}</span>
+        <span class="rec-stat-label">${label}</span>
+      </div>`;
+  const reconnects = Number(recording.reconnects) || 0;
+  const reconnectNote = reconnects
+    ? `<span class="rec-file-note">${reconnects} reconnect${reconnects === 1 ? '' : 's'}</span>`
+    : '';
+  return `
+    <div class="rec-panel${stopped ? ' is-stopped' : ''}">
+      <div class="rec-stats">
+        ${stat('lines', 'Log Lines')}
+        ${stat('bytes', 'Received')}
+        ${stat('duration', 'Duration')}
+      </div>
+      <div class="rec-file" title="${escapeHtml(recording.path || '')}"><span class="rec-file-name">${escapeHtml(recordingFileName(recording))}</span>${reconnectNote}</div>
+    </div>`;
+}
+
+function recordingBadgeHtml(recording, result) {
+  if (recording?.state === 'recording') return '<span class="rec-badge is-recording">Recording</span>';
+  if (recording?.state === 'waiting') return '<span class="rec-badge is-waiting" title="The port dropped; the capture resumes into the same file when it reconnects.">Waiting for device</span>';
+  if (result) return '<span class="rec-badge is-saved">Saved</span>';
+  return '';
+}
+
+function sessionParamsText(session) {
+  if (session.type === 'ssh' || session.type === 'telnet') {
+    const user = session.username ? `${session.username}@` : '';
+    return `${String(session.type).toUpperCase()} · ${user}${session.host || session.port || ''}`;
+  }
+  if (!session.baudrate) return '';
+  const frame = `${session.bytesize || 8}${String(session.parity || 'N').slice(0, 1).toUpperCase()}${session.stopbits || 1}`;
+  return `${session.baudrate} baud · ${frame}`;
+}
+
+/** A capture whose session has gone (or is not the one on screen) still needs a Stop button. */
+function detachedRecordingCardHtml(recording) {
+  const id = escapeHtml(recording.recordingId);
+  return `
+    <div class="device-card rec-orphan-card" data-recording-card="${id}">
+      <div class="device-card-head">
+        <span class="device-card-name" title="${escapeHtml(recording.port || '')}">${escapeHtml(recording.port || recording.sessionId || '')}</span>
+        ${recordingBadgeHtml(recording)}
+      </div>
+      ${recordingPanelHtml(recording)}
+      <div class="device-card-body">
+        <button class="device-card-action action-record-stop" data-recording-id="${id}">Stop Capture</button>
+        <button class="device-card-action action-record-open" data-recording-id="${id}">Open Log</button>
+      </div>
+    </div>`;
+}
+
 function renderSessionControls(sessions) {
   if (!els.sessionCtrlCards) return;
+  recordingState();
   const deduped = deduplicateSessions(sessions);
-  
-  if (!deduped.length) {
-    els.sessionCtrlCards.innerHTML = '<div class="empty-note">No active sessions.<br>Connect a device to see controls.</div>';
-    return;
-  }
 
-  // Only render the currently active session's card.
-  // For a full list of all sessions use the sidebar Sessions drawer.
+  // Only the active session gets a full card; the Sessions drawer lists the rest.
   var activeSession = state.sessionId
     ? deduped.find(function (s) { return s.sessionId === state.sessionId; })
     : null;
+  const activeRecording = recordingForSession(activeSession);
+  const others = state.recordings.filter((r) => r !== activeRecording);
+  const othersHtml = others.map(detachedRecordingCardHtml).join('');
 
   if (!activeSession) {
-    els.sessionCtrlCards.innerHTML = '<div class="empty-note">No session selected.<br>Click a session in the sidebar or Sessions drawer to view controls.</div>';
+    const note = deduped.length
+      ? '<div class="empty-note">No session selected.<br>Click a session in the sidebar or Sessions drawer to view controls.</div>'
+      : '<div class="empty-note">No active sessions.<br>Connect a device to see controls.</div>';
+    els.sessionCtrlCards.innerHTML = note + othersHtml;
     return;
   }
 
@@ -12159,39 +12566,59 @@ function renderSessionControls(sessions) {
       : '';
     
     // Determine action buttons based on state
+    const sid = escapeHtml(session.sessionId);
+    const recording = activeRecording;
+    const result = recording ? null : state.recordingResults[String(session.port || session.sessionId)];
+    let captureHtml = '';
+    if (recording) {
+      captureHtml = `
+        <button class="device-card-action action-record-stop" data-device-sid="${sid}" data-recording-id="${escapeHtml(recording.recordingId)}">Stop Capture</button>
+        <button class="device-card-action action-record-open" data-device-sid="${sid}">Open Log</button>`;
+    } else if (isConnected) {
+      captureHtml = `
+        <button class="device-card-action action-record-start" data-device-sid="${sid}" title="Record every byte received from now until you stop, regardless of the terminal buffer">${iconMarkup('scan')}Start Capture</button>
+        ${result ? `<button class="device-card-action action-record-open" data-device-sid="${sid}">Open Log</button>` : ''}`;
+    }
     let actionsHtml = '';
     if (isConnected) {
       actionsHtml = `
-        <button class="device-card-action action-disc" data-device-sid="${escapeHtml(session.sessionId)}">${iconMarkup('power')}Disconnect</button>
-        <button class="device-card-action action-capture" data-device-sid="${escapeHtml(session.sessionId)}">${iconMarkup('scan')}Capture</button>
+        <button class="device-card-action action-disc" data-device-sid="${sid}">${iconMarkup('power')}Disconnect</button>
       `;
     } else if (isFailed) {
       actionsHtml = `
-        <button class="device-card-action action-retry" data-device-sid="${escapeHtml(session.sessionId)}" data-device-port="${escapeHtml(session.port || '')}">${iconMarkup('refresh')}Retry</button>
-        <button class="device-card-action action-remove" data-device-sid="${escapeHtml(session.sessionId)}">${iconMarkup('trash')}Remove</button>
+        <button class="device-card-action action-retry" data-device-sid="${sid}">${iconMarkup('refresh')}Retry</button>
+        <button class="device-card-action action-remove" data-device-sid="${sid}">${iconMarkup('trash')}Remove</button>
       `;
     } else {
       actionsHtml = `
-        <button class="device-card-action action-retry" data-device-sid="${escapeHtml(session.sessionId)}" data-device-port="${escapeHtml(session.port || '')}">${iconMarkup('refresh')}Retry</button>
-        <button class="device-card-action action-remove" data-device-sid="${escapeHtml(session.sessionId)}">${iconMarkup('trash')}Remove</button>
+        <button class="device-card-action action-retry" data-device-sid="${sid}">${iconMarkup('refresh')}Retry</button>
+        <button class="device-card-action action-remove" data-device-sid="${sid}">${iconMarkup('trash')}Remove</button>
       `;
     }
-    
+    const params = sessionParamsText(session);
+    const shownRecording = recording || result;
+
     return `
-    <div class="device-card${isActive ? ' is-active' : ''}" data-device-sid="${escapeHtml(session.sessionId)}" role="button" tabindex="0">
+    <div class="device-card${isActive ? ' is-active' : ''}${recording?.state === 'recording' ? ' is-recording' : ''}" data-device-sid="${sid}" role="button" tabindex="0">
       <div class="device-card-head">
         <span class="device-card-status ${escapeHtml(stateLabel)}"></span>
         ${typeBadge}
         <span class="device-card-name" title="${escapeHtml(liveSessionTargetName(session))}">${displayName}</span>
         <span class="device-card-state ${escapeHtml(stateLabel)}">${stateText}</span>
       </div>
+      <div class="device-card-sub">
+        <span class="device-card-params">${escapeHtml(params)}</span>
+        ${recordingBadgeHtml(recording, result)}
+      </div>
+      ${shownRecording ? recordingPanelHtml(shownRecording, { stopped: !recording }) : ''}
       <div class="device-card-body">
         ${errorHtml}
-        ${actionsHtml}
+        ${captureHtml ? `<div class="device-card-row">${captureHtml}</div>` : ''}
+        <div class="device-card-row">${actionsHtml}</div>
       </div>
     </div>
     `;
-  }).join('');
+  }).join('') + othersHtml;
 }
 
 
@@ -12235,30 +12662,43 @@ function sessionInstanceTag(session, sessions, separator = ' · ') {
 }
 
 async function requestJson(pathname, options = {}) {
-  const response = await fetch(`${apiBaseUrl}${pathname}`, {
-    method: options.method || 'GET',
-    headers: authHeaders({
-      'content-type': 'application/json',
-      'x-probex-client': 'desktop-renderer',
-    }),
-    body: options.body ? JSON.stringify(options.body) : undefined,
-  });
-  const payload = await response.json();
-  if (!response.ok || payload.error) {
-    // Two error shapes reach here: the structured `{error: {code, message}}` the
-    // backend uses for refusals, and the flat `{error: "usb tree failed",
-    // message: "..."}` the desktop-only routes use. Reading only the first turned
-    // every failure of those routes into a bare "HTTP 500", dropping the sentence
-    // the backend wrote on purpose -- including the node-not-found message that
-    // lists the ports you can actually open.
-    const error = new Error(payload.error?.message || payload.message || `HTTP ${response.status}`);
-    // Callers that have to tell one refusal from another (SESSION_BUSY vs a
-    // dead app) need the code, not just the sentence.
-    error.code = payload.error?.code || '';
-    error.status = response.status;
+  const timeoutMs = Math.max(0, Number(options.timeoutMs) || 0);
+  const controller = timeoutMs > 0 ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const response = await fetch(`${apiBaseUrl}${pathname}`, {
+      method: options.method || 'GET',
+      headers: authHeaders({
+        'content-type': 'application/json',
+        'x-probex-client': 'desktop-renderer',
+      }),
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      signal: options.signal || controller?.signal,
+    });
+    const payload = await response.json();
+    if (!response.ok || payload.error) {
+      // Two error shapes reach here: the structured `{error: {code, message}}` the
+      // backend uses for refusals, and the flat `{error: "usb tree failed",
+      // message: "..."}` the desktop-only routes use. Reading only the first turned
+      // every failure of those routes into a bare "HTTP 500", dropping the sentence
+      // the backend wrote on purpose -- including the node-not-found message that
+      // lists the ports you can actually open.
+      const error = new Error(payload.error?.message || payload.message || `HTTP ${response.status}`);
+      // Callers that have to tell one refusal from another (SESSION_BUSY vs a
+      // dead app) need the code, not just the sentence.
+      error.code = payload.error?.code || '';
+      error.status = response.status;
+      throw error;
+    }
+    return payload;
+  } catch (error) {
+    if (controller?.signal.aborted && error?.name === 'AbortError') {
+      throw new Error(options.timeoutMessage || `Request timed out after ${Math.round(timeoutMs / 1000)}s.`);
+    }
     throw error;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
-  return payload;
 }
 
 // ── iPerf3 ───────────────────────────────────────────────────────────────
@@ -12291,6 +12731,10 @@ function iperfElements() {
 
 function bindIperfUi() {
   els.iperfStatusBtn?.addEventListener('click', () => void refreshIperfStatus());
+  els.iperfSetupToggle?.addEventListener('click', () => setIperfSetupCollapsed(!iperfState().setupCollapsed));
+  els.iperfRunbarStop?.addEventListener('click', () => stopIperfTest());
+  els.iperfGetBtn?.addEventListener('click', () => void startIperfInstall(''));
+  els.iperfGetZip?.addEventListener('click', () => void pickIperfInstallZip());
   els.iperfRunBtn?.addEventListener('click', () => void runIperfTest());
   els.iperfStopBtn?.addEventListener('click', () => stopIperfTest());
   els.iperfParseJson?.addEventListener('click', () => void parseIperfJsonReport());
@@ -12309,6 +12753,28 @@ function bindIperfUi() {
   });
   els.iperfProbeBtn?.addEventListener('click', () => void probeIperfPeer());
   els.iperfChartTableToggle?.addEventListener('click', () => setIperfChartTableVisible(!state.iperf.chartTable));
+  els.iperfChartReset?.addEventListener('click', () => resetIperfChartView());
+  bindIperfChartInteractions();
+  els.iperfConsoleClear?.addEventListener('click', () => clearIperfConsole('Output of the next run appears here.'));
+  els.iperfConsoleCopy?.addEventListener('click', () => {
+    writeClipboardText(iperfState().consoleText.join(''));
+    setIperfRunStatus('Output copied', 'ok');
+  });
+  els.iperfMonitorSample?.addEventListener('click', () => void sampleIperfMonitorNow());
+  els.iperfMonitorDevices?.addEventListener('click', () => void refreshIperfAdbDevices());
+  els.iperfMonitorSerial?.addEventListener('change', () => {
+    iperfState().monitorSerial = String(els.iperfMonitorSerial.value || '');
+    saveIperfForm();
+  });
+  for (const element of [
+    els.iperfMonitorEnabled, els.iperfMonitorSource, els.iperfMonitorInterval,
+    els.iperfMonitorProcesses, els.iperfMonitorCommand,
+  ]) {
+    element?.addEventListener('change', () => {
+      syncIperfMonitorControls();
+      saveIperfForm();
+    });
+  }
   // Every input that changes the path or the command redraws the summary, so
   // what is about to be sent is always the thing on screen.
   for (const element of [
@@ -12336,6 +12802,7 @@ function bindIperfUi() {
     });
   }
   restoreIperfForm();
+  syncIperfMonitorControls();
 }
 
 function iperfState() {
@@ -12353,9 +12820,89 @@ function iperfState() {
     liveStartedAt: 0,
     liveDurationMs: 0,
     chartTable: false,
+    chartView: null,
+    chartOptions: null,
+    chartModel: null,
+    chartDrag: null,
+    chartBound: false,
+    setupCollapsed: false,
     lastError: '',
+    consoleText: [],
+    consoleHtml: [],
+    consoleTimer: null,
+    progressTimer: null,
+    monitorSerial: '',
+    monitorSamples: [],
+    monitorDevicesLoaded: false,
+    phase: 'idle',
+    runToken: 0,
+    runId: '',
+    runBody: null,
+    stopRequested: false,
+    stopTimer: null,
+    liveRenderTimer: null,
   };
   return state.iperf;
+}
+
+function setIperfSetupCollapsed(collapsed) {
+  const iperf = iperfState();
+  iperf.setupCollapsed = Boolean(collapsed);
+  els.iperfStage?.classList.toggle('is-setup-collapsed', iperf.setupCollapsed);
+  els.iperfSetupColumn?.classList.toggle('hidden', iperf.setupCollapsed);
+  els.iperfSetupToggle?.setAttribute('aria-expanded', String(!iperf.setupCollapsed));
+  if (els.iperfSetupToggle) {
+    els.iperfSetupToggle.textContent = iperf.setupCollapsed ? 'Show setup' : 'Collapse setup';
+  }
+}
+
+function syncIperfOutputLayout() {
+  const monitorVisible = Boolean(els.iperfMonitorCard && !els.iperfMonitorCard.classList.contains('hidden'));
+  els.iperfOutputColumn?.classList.toggle('has-live-monitor', monitorVisible);
+}
+
+function setIperfRunbarState(text, tone) {
+  if (!els.iperfRunbarState) return;
+  els.iperfRunbarState.textContent = String(text || '');
+  els.iperfRunbarState.classList.toggle('is-running', tone === 'running');
+  els.iperfRunbarState.classList.toggle('is-ok', tone === 'ok');
+  els.iperfRunbarState.classList.toggle('is-error', tone === 'error');
+}
+
+function setIperfRunbarPath(body = iperfRequestBody()) {
+  if (!els.iperfRunbarPath) return;
+  if (body.mode === 'server') {
+    const local = body.bind || (iperfState().localAddresses || [])[0]?.address || 'this machine';
+    els.iperfRunbarPath.textContent = `Peer client → ${local}:${body.port}`;
+    return;
+  }
+  const direction = body.direction === 'reverse' ? '← reverse'
+    : body.direction === 'bidir' ? '↔ bidirectional' : '→ forward';
+  els.iperfRunbarPath.textContent = `This machine ${direction} ${body.host || '<peer>'}:${body.port} · ${body.duration}s × ${body.parallel}`;
+}
+
+function setIperfRunbarThroughput(bits) {
+  if (els.iperfRunbarThroughput) {
+    els.iperfRunbarThroughput.textContent = Number(bits) > 0 ? formatIperfBits(bits) : '—';
+  }
+}
+
+function setIperfRunbarMonitor(sample) {
+  if (els.iperfRunbarCpu) {
+    els.iperfRunbarCpu.textContent = sample?.ok ? formatIperfCpu(sample.cpuUsed) : '—';
+  }
+  if (els.iperfRunbarWatch) {
+    const watched = (sample?.watched || []).filter((entry) => entry.found);
+    els.iperfRunbarWatch.textContent = watched.length
+      ? watched.slice(0, 3).map((entry) => `${entry.name} ${formatIperfCpu(entry.cpu)}`).join(' · ')
+      : (sample?.source ? `${sample.source} · no watched process` : '');
+  }
+}
+
+function clearIperfRunbarVitals() {
+  setIperfRunbarThroughput(0);
+  if (els.iperfRunbarCpu) els.iperfRunbarCpu.textContent = '—';
+  if (els.iperfRunbarWatch) els.iperfRunbarWatch.textContent = '';
 }
 
 // ── environment ──────────────────────────────────────────────────────
@@ -12377,7 +12924,12 @@ async function refreshIperfStatus() {
         ? ' · older than 3.7: live per-second progress may be unavailable'
         : '';
       setIperfStatus(versionText ? `iperf3 ready · ${versionText}` : 'iperf3 ready', 'ok');
-      setIperfEnv('ok', `${versionText || 'iperf3'} · ${status.executable}${recommended}`, status.versionInfo?.recommended === false ? 'warn' : 'ok');
+      const source = {
+        managed: ' · managed by probeX',
+        local: ' · beside probeX',
+        env: ' · PROBEX_IPERF3',
+      }[status.source] || '';
+      setIperfEnv('ok', `${versionText || 'iperf3'}${source} · ${status.executable}${recommended}`, status.versionInfo?.recommended === false ? 'warn' : 'ok');
     } else {
       setIperfStatus('iperf3 unavailable', 'error');
       setIperfEnv('error', status.message || 'iperf3 was not found on PATH');
@@ -12409,6 +12961,8 @@ const IPERF_FORM_FIELDS = [
   'iperfRole', 'iperfHost', 'iperfPort', 'iperfRemoteLabel', 'iperfLink', 'iperfDirection',
   'iperfProtocol', 'iperfDuration', 'iperfInterval', 'iperfParallel', 'iperfBitrate',
   'iperfOmit', 'iperfTitle', 'iperfZerocopy',
+  'iperfMonitorEnabled', 'iperfMonitorSource', 'iperfMonitorInterval', 'iperfMonitorProcesses',
+  'iperfMonitorCommand',
 ];
 
 function saveIperfForm() {
@@ -12418,6 +12972,8 @@ function saveIperfForm() {
     if (!element) continue;
     values[key] = element.type === 'checkbox' ? Boolean(element.checked) : String(element.value ?? '');
   }
+  // The adb serial is kept apart: its options arrive later, from adb itself.
+  values.monitorSerial = String(iperfState().monitorSerial || '');
   try { window.localStorage?.setItem(IPERF_FORM_STORAGE_KEY, JSON.stringify(values)); } catch { /* storage unavailable */ }
 }
 
@@ -12425,6 +12981,7 @@ function restoreIperfForm() {
   let values = null;
   try { values = JSON.parse(window.localStorage?.getItem(IPERF_FORM_STORAGE_KEY) || 'null'); } catch { values = null; }
   if (!values || typeof values !== 'object') return;
+  if (typeof values.monitorSerial === 'string') iperfState().monitorSerial = values.monitorSerial;
   for (const key of IPERF_FORM_FIELDS) {
     const element = els[key];
     if (!element || !(key in values)) continue;
@@ -12454,6 +13011,7 @@ function renderIperfEnvironment(status) {
     ].map(([name, present]) => `<span class="${present ? 'iperf-helper-ok' : 'iperf-helper-missing'}" title="${escapeHtml(name + (present ? ' found' : ' not found'))}">${escapeHtml(name)}${present ? '' : ' ✗'}</span>`);
     els.iperfEnvHelpers.innerHTML = parts.join('');
   }
+  renderIperfManaged(status);
   if (els.iperfInstall) {
     const show = status.available === false && status.install;
     els.iperfInstall.classList.toggle('hidden', !show);
@@ -12470,6 +13028,93 @@ function renderIperfEnvironment(status) {
     els.iperfBind.value = (status.localAddresses || []).some((entry) => entry.address === current) ? current : '';
   }
   iperfState().localAddresses = status.localAddresses || [];
+}
+
+// ── probeX-managed iperf3 (Windows) ──────────────────────────────────
+
+// 3.17 added --json-stream; with it results arrive per interval, so anything
+// older is worth replacing.
+function iperfManagedOffer(status) {
+  const managed = status?.managed;
+  if (!managed?.supported) return '';
+  if (status.source === 'managed') return '';
+  const stuck = (status.skipped || []).find((entry) => entry.source === 'managed');
+  if (stuck) {
+    const fallback = status.available ? ` Using ${status.executable} for now.` : '';
+    return `The downloaded iperf3 did not respond.${fallback} ${stuck.message}`;
+  }
+  if (!status.available) return 'No usable iperf3 was found. probeX can download iperf3 3.22.1 (1.2 MB) into its data folder.';
+  const info = status.versionInfo || {};
+  const old = Number(info.major) < 3 || (Number(info.major) === 3 && Number(info.minor) < 17);
+  return old ? 'This iperf3 is too old to report results live. probeX can download iperf3 3.22.1 (1.2 MB) into its data folder.' : '';
+}
+
+function renderIperfManaged(status) {
+  const iperf = iperfState();
+  const managed = status?.managed || {};
+  const busy = managed.phase === 'downloading' || managed.phase === 'installing' || managed.phase === 'verifying';
+  const offer = iperfManagedOffer(status);
+  if (!els.iperfGet) return;
+  els.iperfGet.classList.toggle('hidden', !offer && !busy && !iperf.installError);
+  const stuck = (status?.skipped || []).some((entry) => entry.source === 'managed');
+  els.iperfGet.classList.toggle('is-error', (Boolean(iperf.installError) || stuck) && !busy);
+  if (els.iperfGetBtn) {
+    els.iperfGetBtn.disabled = busy;
+    els.iperfGetBtn.textContent = iperf.installError && !busy ? 'Retry' : stuck ? 'Reinstall' : 'Download';
+  }
+  if (els.iperfGetZip) {
+    els.iperfGetZip.disabled = busy;
+    els.iperfGetZip.classList.toggle('hidden', !window.probexDesktop?.showOpenDialog);
+  }
+  const total = Number(managed.total) || 0;
+  const percent = managed.phase === 'installing' ? 100
+    : total > 0 ? Math.min(100, Math.round((Number(managed.received) || 0) * 100 / total)) : 0;
+  els.iperfGetProgress?.classList.toggle('hidden', !busy);
+  if (els.iperfGetBar) els.iperfGetBar.style.width = `${percent}%`;
+  if (els.iperfGetNote) {
+    els.iperfGetNote.textContent = busy
+      ? (managed.phase === 'installing' ? 'Verifying and unpacking…'
+        : managed.phase === 'verifying' ? 'Checking that Windows can start iperf3…'
+          : `Downloading… ${percent}%`)
+      : (iperf.installError || offer);
+  }
+}
+
+async function pickIperfInstallZip() {
+  if (!window.probexDesktop?.showOpenDialog) return;
+  const result = await window.probexDesktop.showOpenDialog({
+    title: 'Choose iperf-3.22.1-win64.zip',
+    properties: ['openFile'],
+    filters: [{ name: 'Zip', extensions: ['zip'] }],
+  });
+  const path = result?.filePaths?.[0];
+  if (path) await startIperfInstall(path);
+}
+
+async function startIperfInstall(zipPath) {
+  const iperf = iperfState();
+  if (iperf.installing) return;
+  iperf.installing = true;
+  iperf.installError = '';
+  try {
+    let managed = await requestJson('/api/iperf/install', {
+      method: 'POST',
+      body: zipPath ? { zipPath } : {},
+    });
+    while (managed.phase === 'downloading' || managed.phase === 'installing' || managed.phase === 'verifying') {
+      renderIperfManaged({ ...(iperf.status || {}), managed });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      managed = await requestJson('/api/iperf/install');
+    }
+    if (managed.phase === 'error') throw new Error(managed.message || 'iperf3 install failed');
+    showEditorToast(managed.message || 'iperf3 installed', 'success');
+    await refreshIperfStatus();
+  } catch (error) {
+    iperf.installError = String(error?.message || error);
+    renderIperfManaged(iperf.status || {});
+  } finally {
+    iperf.installing = false;
+  }
 }
 
 function renderIperfInstallPlan(plan) {
@@ -12541,6 +13186,8 @@ function iperfRequestBody() {
   // A TCP run with a bitrate is a rate limit, not an error — iperf3 accepts -b
   // there too, so it is passed through only when the user typed one.
   if (protocol !== 'udp' && bitrate && body.rateLimit !== false) body.bitrate = bitrate;
+  const monitor = iperfMonitorSpec();
+  if (monitor) body.monitor = monitor;
   return body;
 }
 
@@ -12575,6 +13222,7 @@ function syncIperfCommand() {
   if (els.iperfPeerCommand) els.iperfPeerCommand.textContent = peer;
   iperfState().command = command;
   iperfState().peerCommand = peer;
+  setIperfRunbarPath(body);
   if (els.iperfProbeBtn) els.iperfProbeBtn.disabled = isServer || !body.host;
 }
 
@@ -12664,7 +13312,7 @@ function setIperfProbeStatus(text, tone) {
 
 async function runIperfTest() {
   const iperf = iperfState();
-  if (iperf.running) return;
+  if (iperf.running || (iperf.phase && iperf.phase !== 'idle')) return;
   if (!iperf.statusChecked) await refreshIperfStatus();
   if (iperf.statusChecked && !iperf.available) {
     // Say why up front instead of letting the spawn fail mid-run.
@@ -12691,50 +13339,132 @@ async function runIperfTest() {
   startIperfRun(body);
 }
 
+// The run is one state machine. `phase` alone decides which buttons work;
+// `finishIperfRun` is the only place a run ends, so every surface (status,
+// progress, result card, console, monitor) is settled together. Each run gets
+// a token: events from a run that already ended are ignored, so Stop → Run in
+// quick succession cannot paint the old run over the new one.
+function setIperfPhase(phase, text, tone) {
+  const iperf = iperfState();
+  iperf.phase = phase;
+  iperf.running = phase !== 'idle';
+  const busy = phase !== 'idle';
+  if (els.iperfRunBtn) els.iperfRunBtn.disabled = busy;
+  if (els.iperfParseJson) els.iperfParseJson.disabled = busy;
+  if (els.iperfStopBtn) {
+    els.iperfStopBtn.classList.toggle('hidden', !busy);
+    els.iperfStopBtn.disabled = phase === 'stopping';
+    els.iperfStopBtn.textContent = phase === 'stopping' ? 'Stopping…' : 'Stop';
+  }
+  if (els.iperfRunbarStop) {
+    els.iperfRunbarStop.classList.toggle('hidden', !busy);
+    els.iperfRunbarStop.disabled = phase === 'stopping';
+    els.iperfRunbarStop.textContent = phase === 'stopping' ? 'Stopping…' : 'Stop';
+  }
+  if (text !== undefined) setIperfRunStatus(text, tone || (busy ? 'running' : ''));
+}
+
 function startIperfRun(body) {
   const iperf = iperfState();
-  iperf.running = true;
+  const token = (iperf.runToken || 0) + 1;
+  iperf.runToken = token;
+  iperf.runId = '';
+  iperf.runBody = body;
+  iperf.stopRequested = false;
   iperf.lastError = '';
   iperf.liveSeries = [];
+  iperf.chartView = null;
+  iperf.lastLiveBits = 0;
   iperf.liveStartedAt = Date.now();
   iperf.liveDurationMs = Math.max(1000, (Number(body.duration) || 10) * 1000);
-  setIperfRunningUi(true, body.mode === 'server' ? 'Waiting for the peer…' : 'Connecting…');
+  clearIperfRunbarVitals();
+  setIperfRunbarPath(body);
+  setIperfSetupCollapsed(true);
+  setIperfPhase('starting', body.mode === 'server' ? 'Starting server…' : `Connecting to ${body.host}:${body.port}…`);
   renderIperfEmptyResult('Test running…');
-  showIperfProgress(0);
+  if (els.iperfResultMeta) els.iperfResultMeta.textContent = 'Starting…';
+  showIperfProgress(0, body.mode === 'server' ? 'Waiting for the peer…' : 'Connecting…');
+  clearIperfConsole('');
+  resetIperfMonitorView(Boolean(body.monitor));
+  if (body.monitor) setIperfMonitorStatus('Waiting for the first sample…', 'running');
+  if (els.iperfConsoleMeta) els.iperfConsoleMeta.textContent = 'Starting…';
   const controller = new AbortController();
   iperf.controller = controller;
   let terminalEvent = null;
+  const current = () => iperfState().runToken === token;
   requestSseStream('/api/iperf/stream', body, {
     signal: controller.signal,
     onEvent(event, data) {
+      if (!current()) return;
       if (event === 'started') {
+        iperf.runId = String(data?.runId || '');
         iperf.lastPath = data?.path || null;
         if (data?.commandText && els.iperfCommand) els.iperfCommand.textContent = data.commandText;
-        setIperfRunStatus(data?.live ? 'Running · live' : 'Running · progress at the end', 'running');
-        showIperfProgress(0);
+        appendIperfConsole('command', `$ ${data?.commandText || 'iperf3'}\n`);
+        if (!data?.live) {
+          // Old Windows builds (3.1.x) cannot flush per interval into a pipe:
+          // the numbers only arrive when iperf3 exits. Say so instead of
+          // leaving an empty console looking broken.
+          appendIperfConsole('note', 'This iperf3 has no --forceflush, so its output is buffered and arrives when the test ends. iperf3 3.7+ streams it live.\n');
+        }
+        if (els.iperfConsoleMeta) {
+          els.iperfConsoleMeta.textContent = data?.mode === 'text-pty' ? 'Live · via terminal' : (data?.live ? 'Live' : 'Buffered by iperf3');
+        }
+        if (iperf.stopRequested) {
+          // Stop was pressed before the id was known; deliver it now.
+          void requestIperfStop(token);
+          return;
+        }
+        if (body.mode === 'server') {
+          setIperfPhase('running', `Listening on port ${body.port} · waiting for the peer`);
+          showIperfProgress(0, 'Waiting for the peer…');
+        } else {
+          // Spawning iperf3 only proves that the process exists. The test has
+          // not started carrying traffic until the server accepts the control
+          // connection; a refused or timed-out connection must not advance a
+          // duration clock that makes the run look active.
+          setIperfPhase('running', `Connecting to ${body.host}:${body.port}…`);
+          showIperfProgress(0, 'Connecting…');
+        }
+        return;
+      }
+      if (event === 'output') {
+        if (data?.text) appendIperfConsole(data.stream === 'stderr' ? 'stderr' : 'stdout', String(data.text));
+        if (body.mode === 'server' && !iperf.progressTimer && iperf.phase === 'running' && data?.stream === 'stdout'
+          && /Accepted connection|connected to/i.test(String(data.text))) {
+          setIperfRunStatus('Peer connected · running', 'running');
+          startIperfProgressClock();
+        }
+        return;
+      }
+      if (event === 'monitor') {
+        appendIperfMonitorSample(data);
         return;
       }
       if (event === 'peer') {
         if (data?.remoteHost && els.iperfResultMeta) {
           els.iperfResultMeta.textContent = `Connected to ${data.remoteHost}${data.protocol ? ` · ${data.protocol}` : ''}`;
         }
+        // `peer` comes from iperf3's test_start record: both ends completed the
+        // control handshake. That is the point where traffic can be counted.
+        if (!iperf.progressTimer) {
+          setIperfRunStatus('Peer connected · running', 'running');
+          startIperfProgressClock();
+        }
         return;
       }
       if (event === 'interval') {
+        // Older text-mode builds do not emit a separate peer event. The first
+        // interval is equally direct evidence that traffic is flowing.
+        if (!iperf.progressTimer) {
+          setIperfRunStatus('Running · live', 'running');
+          startIperfProgressClock();
+        }
         appendIperfLiveInterval(data);
         return;
       }
-      if (event === 'stderr' && data?.message) {
-        // iperf3 writes its progress to stderr in text mode; it is shown as the
-        // run status rather than treated as an error on its own.
-        if (data.message) setIperfRunStatus(String(data.message).slice(0, 140), 'running');
-        return;
-      }
-      if (event === 'result') {
-        terminalEvent = { event, data };
-        return;
-      }
-      if (event === 'error') {
+      // `stderr` is already in the console; the outcome is decided at the end.
+      if (event === 'result' || event === 'error') {
         terminalEvent = { event, data };
         return;
       }
@@ -12743,49 +13473,126 @@ function startIperfRun(body) {
       }
     },
   }).then(() => {
-    iperf.running = false;
-    iperf.controller = null;
-    setIperfRunningUi(false);
-    hideIperfProgress();
+    if (!current()) return;
     if (terminalEvent?.event === 'result' && terminalEvent.data?.analysis) {
-      renderIperfResult(terminalEvent.data);
-      const cancelled = terminalEvent.data.cancelled === true;
-      setIperfRunStatus(cancelled ? 'Stopped — partial result kept' : 'Completed', cancelled ? 'ok' : 'ok');
-      setIperfStatus(cancelled ? 'Stopped · partial result' : `Completed · ${terminalEvent.data.exitCode === 0 ? 'exit 0' : `exit ${terminalEvent.data.exitCode}`}`, 'ok');
+      finishIperfRun(token, terminalEvent.data.cancelled === true ? 'stopped' : 'completed', terminalEvent.data);
     } else {
-      const message = terminalEvent?.data?.message || iperf.lastError || 'iperf3 ended without results.';
-      iperf.lastError = message;
-      renderIperfError(message);
-      setIperfRunStatus('Failed', 'error');
-      setIperfStatus(message, 'error');
+      const data = terminalEvent?.data || {};
+      const stopped = data.cancelled === true || iperf.stopRequested;
+      finishIperfRun(token, stopped ? 'stopped' : 'failed', data,
+        data.message || 'iperf3 ended without reporting a result.');
     }
   }).catch((error) => {
-    iperf.running = false;
-    iperf.controller = null;
-    setIperfRunningUi(false);
-    hideIperfProgress();
+    if (!current()) return;
     if (error && error.name === 'AbortError') {
-      // The user pressed Stop: whatever arrived before the abort is already in
-      // the chart and stays there, with the status saying it is partial.
-      setIperfRunStatus('Stopped — no result document', 'error');
-      setIperfStatus('Stopped', 'error');
-      if (!iperf.lastAnalysis) renderIperfError('Stopped before iperf3 reported a result.');
+      finishIperfRun(token, 'stopped', {}, 'Stopped before iperf3 reported a result.');
       return;
     }
-    iperf.lastError = error.message || String(error);
-    renderIperfError(`iperf3 failed: ${iperf.lastError}`);
-    setIperfRunStatus('Failed', 'error');
-    setIperfStatus(`Run failed: ${iperf.lastError}`, 'error');
+    finishIperfRun(token, 'failed', {}, error?.message || String(error));
   });
+}
+
+/** The single exit of a run: `kind` is completed | stopped | failed. */
+function finishIperfRun(token, kind, data, message) {
+  const iperf = iperfState();
+  if (iperf.runToken !== token || iperf.phase === 'idle') return;
+  if (iperf.stopTimer) clearTimeout(iperf.stopTimer);
+  iperf.stopTimer = null;
+  iperf.controller = null;
+  iperf.runId = '';
+  if (iperf.liveRenderTimer) clearTimeout(iperf.liveRenderTimer);
+  iperf.liveRenderTimer = null;
+  stopIperfProgressClock();
+  hideIperfProgress();
+  const payload = data || {};
+  const partial = kind === 'stopped' && Boolean(payload.analysis);
+  if (kind === 'completed' || partial) {
+    renderIperfResult(payload);
+    finishIperfConsole({ event: 'result', data: payload });
+  } else {
+    finishIperfConsole({ event: 'error', data: { message: kind === 'stopped' ? 'Stopped.' : message } });
+  }
+  if (payload.monitor) renderIperfMonitorSummary(payload.monitor);
+  else if (iperf.runBody?.monitor) setIperfMonitorStatus(kind === 'stopped' ? 'Stopped' : 'No samples', kind === 'failed' ? 'error' : '');
+
+  if (kind === 'completed') {
+    const code = Number(payload.exitCode) || 0;
+    setIperfPhase('idle', code === 0 ? 'Completed' : `Completed · iperf3 exit ${code}`, 'ok');
+    return;
+  }
+  if (kind === 'stopped') {
+    if (!partial) {
+      // Keep the live chart if intervals arrived; otherwise say plainly.
+      if (iperf.liveSeries.length) setIperfChartData(iperf.liveSeries, { live: false });
+      else renderIperfEmptyResult('Stopped before iperf3 reported a result.');
+    }
+    if (els.iperfResultMeta) els.iperfResultMeta.textContent = partial ? 'Stopped · partial result' : 'Stopped';
+    setIperfPhase('idle', partial ? 'Stopped · partial result kept' : 'Stopped', '');
+    return;
+  }
+  const friendly = iperfFriendlyError(message, iperf.runBody || {});
+  iperf.lastError = friendly;
+  renderIperfError(friendly);
+  if (els.iperfResultMeta) els.iperfResultMeta.textContent = 'Failed';
+  setIperfPhase('idle', 'Failed · see the result card and Live output', 'error');
+}
+
+/** iperf3's own sentence, turned into what to do next. */
+function iperfFriendlyError(message, body) {
+  const raw = String(message || '').trim();
+  const text = raw.replace(/^iperf3:\s*error\s*-\s*/i, '');
+  const target = `${body.host || 'the peer'}:${body.port || 5201}`;
+  const rules = [
+    [/connection refused/i, `No iperf3 server is listening on ${target}. Start "iperf3 -s -p ${body.port || 5201}" on the peer (Probe peer checks it), then run again.`],
+    [/server is busy/i, `The server at ${target} is busy with another test. Wait for it to finish or restart it.`],
+    [/no route to host|network is unreachable|host is unreachable/i, `No route to ${body.host || 'the peer'}. Check the cable, interface, IP and route table.`],
+    [/timed out|timeout/i, `No answer from ${target}. Check the address and that a firewall is not dropping the port.`],
+    [/name or service not known|nodename nor servname|could not resolve|no address associated/i, `The host name "${body.host}" did not resolve.`],
+    [/address already in use|unable to start listener/i, `Port ${body.port || 5201} is already in use on this machine. Close the other iperf3 server or pick another port.`],
+    [/control socket has closed|unable to receive control message|connection reset|broken pipe/i, 'The peer closed the test early (server restarted, crashed or killed).'],
+    [/permission denied|access is denied|os error 5/i, 'iperf3 could not be started (access denied). Press Recheck and see the environment strip.'],
+  ];
+  const hit = rules.find(([pattern]) => pattern.test(raw));
+  if (!hit) return text || 'iperf3 failed.';
+  return text && text !== hit[1] ? `${hit[1]}\niperf3: ${text}` : hit[1];
+}
+
+async function requestIperfStop(token) {
+  const iperf = iperfState();
+  if (iperf.runToken !== token) return;
+  // If iperf3 does not wind down in time, drop the stream: the server kills
+  // the process tree when the response closes.
+  if (!iperf.stopTimer) {
+    iperf.stopTimer = setTimeout(() => {
+      if (iperf.runToken === token && iperf.phase !== 'idle') iperf.controller?.abort();
+    }, 6000);
+  }
+  try {
+    const result = await requestJson('/api/iperf/stop', { method: 'POST', body: { runId: iperf.runId } });
+    // `stopped: false` means the run already ended; its done event is on the way.
+    if (result?.stopped === false && iperf.runToken === token && iperf.phase !== 'idle') {
+      setIperfRunStatus('Finishing…', 'running');
+    }
+  } catch {
+    if (iperf.runToken === token) iperf.controller?.abort();
+  }
 }
 
 function stopIperfTest() {
   const iperf = iperfState();
-  if (!iperf.running) return;
-  setIperfRunStatus('Stopping…', 'running');
-  // Aborting the fetch closes the response, which is what tells the server to
-  // kill the child; the end document it already produced is still analyzed.
-  iperf.controller?.abort();
+  if (iperf.phase === 'idle' || iperf.phase === 'stopping' || !iperf.phase) return;
+  iperf.stopRequested = true;
+  const token = iperf.runToken;
+  setIperfPhase('stopping', 'Stopping…');
+  showIperfProgress(0, 'Stopping…');
+  stopIperfProgressClock();
+  // Before `started` there is no id yet; the started handler sends the stop.
+  if (iperf.runId) void requestIperfStop(token);
+  else if (!iperf.stopTimer) {
+    iperf.stopTimer = setTimeout(() => {
+      if (iperf.runToken === token && iperf.phase !== 'idle') iperf.controller?.abort();
+    }, 6000);
+  }
 }
 
 function appendIperfLiveInterval(data) {
@@ -12793,11 +13600,33 @@ function appendIperfLiveInterval(data) {
   const series = data?.series || null;
   if (!series) return;
   iperf.liveSeries.push(series);
-  const elapsed = Math.max(0, (Date.now() - iperf.liveStartedAt) / 1000);
-  const progress = Math.min(100, Math.round((elapsed / (iperf.liveDurationMs / 1000)) * 100));
-  showIperfProgress(progress, `${progress}% · ${formatIperfBits(series.clientToServer + series.serverToClient)}`);
-  renderIperfLiveSummary(series, iperf.liveSeries.length);
-  setIperfChartData(iperf.liveSeries, { live: true });
+  iperf.lastLiveBits = series.clientToServer + series.serverToClient;
+  setIperfRunbarThroughput(iperf.lastLiveBits);
+  updateIperfProgressClock();
+  // A long run can deliver thousands of intervals; repaint at most ~4×/s.
+  if (!iperf.liveRenderTimer) {
+    iperf.liveRenderTimer = setTimeout(() => {
+      iperf.liveRenderTimer = null;
+      if (!iperf.liveSeries.length) return;
+      renderIperfLiveSummary(iperf.liveSeries[iperf.liveSeries.length - 1], iperf.liveSeries.length);
+      setIperfChartData(iperf.liveSeries, { live: true, plannedSeconds: iperf.liveDurationMs / 1000 });
+    }, 250);
+  }
+}
+
+/** Average and peak of the live intervals, per direction and in total. */
+function iperfLiveStats(points) {
+  const totals = points.map((point) => point.clientToServer + point.serverToClient);
+  const avg = (values) => (values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0);
+  return {
+    avg: avg(totals),
+    peak: Math.max(0, ...totals),
+    min: totals.length ? Math.min(...totals) : 0,
+    avgForward: avg(points.map((point) => point.clientToServer)),
+    avgBackward: avg(points.map((point) => point.serverToClient)),
+    retransmits: points.reduce((sum, point) => sum + (Number(point.retransmits) || 0), 0),
+    elapsed: points.length ? Number(points[points.length - 1].end) || 0 : 0,
+  };
 }
 
 // ── result rendering ─────────────────────────────────────────────────
@@ -12816,12 +13645,19 @@ function renderIperfLiveSummary(series, count) {
   const last = series;
   const total = last.clientToServer + last.serverToClient;
   const dataPath = iperf.lastPath || iperfDataPathFromForm();
+  const stats = iperfLiveStats(iperf.liveSeries || [series]);
+  const bidirectional = !last.combined && (stats.avgForward > 0 && stats.avgBackward > 0);
   if (els.iperfSummary) {
     els.iperfSummary.innerHTML = [
       '<div class="iperf-kpi-row">',
-      iperfKpi('Live throughput', formatIperfBits(total), { headline: true, sub: `${count} interval${count === 1 ? '' : 's'}` }),
-      iperfKpi('Client → server', formatIperfBits(last.clientToServer), { sub: last.combined ? 'combined with reverse' : '' }),
-      iperfKpi('Server → client', formatIperfBits(last.serverToClient)),
+      iperfKpi('Now', formatIperfBits(total), { headline: true, sub: `${formatIperfSeconds(stats.elapsed)} · ${count} interval${count === 1 ? '' : 's'}` }),
+      iperfKpi('Average', formatIperfBits(stats.avg), {
+        sub: bidirectional ? `↑ ${formatIperfBits(stats.avgForward)} · ↓ ${formatIperfBits(stats.avgBackward)}` : '',
+      }),
+      iperfKpi('Peak', formatIperfBits(stats.peak), { sub: `min ${formatIperfBits(stats.min)}` }),
+      last.packets
+        ? iperfKpi('Loss', formatIperfPercent(last.lostPercent), { sub: last.jitterMs ? `jitter ${formatIperfMs(last.jitterMs)}` : '' })
+        : iperfKpi('Retransmits', String(stats.retransmits), { sub: `last ${Number(last.retransmits) || 0}` }),
       '</div>',
     ].join('');
   }
@@ -12842,6 +13678,7 @@ function renderIperfResult(payload) {
   iperf.lastPath = payload.path || iperf.lastPath || iperfDataPathFromForm();
   iperf.liveSeries = [];
   const primary = analysis.primary || {};
+  setIperfRunbarThroughput(primary.bitsPerSecond);
   const flows = analysis.directions || {};
   const forward = flows.clientToServer || null;
   const backward = flows.serverToClient || null;
@@ -13010,6 +13847,7 @@ function buildIperfChartSeries(analysis) {
 function setIperfChartData(series, options = {}) {
   const iperf = iperfState();
   iperf.chartSeries = Array.isArray(series) ? series : [];
+  iperf.chartOptions = { ...options };
   if (!els.iperfChartBlock) return;
   const points = iperf.chartSeries;
   const hasData = points.some((point) => point.clientToServer > 0 || point.serverToClient > 0);
@@ -13020,7 +13858,8 @@ function setIperfChartData(series, options = {}) {
   }
   renderIperfChart(points, options);
   renderIperfChartLegend(points);
-  renderIperfIntervalTable(points);
+  // The table is only rebuilt live when it is on screen.
+  if (!options.live || iperf.chartTable) renderIperfIntervalTable(points);
 }
 
 function renderIperfChartLegend(points) {
@@ -13040,44 +13879,143 @@ function renderIperfChartLegend(points) {
   els.iperfChartLegend.innerHTML = items.map(([kind, label]) => `<span class="iperf-legend-item"><span class="iperf-legend-swatch ${kind}"></span>${escapeHtml(label)}</span>`).join('');
 }
 
+function iperfChartFullEnd(points, options = {}) {
+  const times = (points || []).map((point) => Number(point.end) || 0);
+  const planned = options.live ? Number(options.plannedSeconds) || 0 : 0;
+  return Math.max(1, planned, ...times);
+}
+
+function normalizeIperfChartView(view, fullEnd) {
+  const full = Math.max(1, Number(fullEnd) || 1);
+  let start = Number(view?.start);
+  let end = Number(view?.end);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+    start = 0;
+    end = full;
+  }
+  const followEnd = view?.followEnd === true || end >= full - 0.001;
+  let span = Math.max(0.5, Math.min(full, end - start));
+  if (followEnd) {
+    end = full;
+    start = Math.max(0, end - span);
+  } else {
+    start = Math.max(0, Math.min(full - span, start));
+    end = start + span;
+  }
+  span = end - start;
+  return { start, end, followEnd: end >= full - 0.001, fullEnd: full };
+}
+
+function currentIperfChartView(fullEnd) {
+  const iperf = iperfState();
+  iperf.chartView = normalizeIperfChartView(iperf.chartView, fullEnd);
+  return iperf.chartView;
+}
+
+function zoomIperfChartView(view, anchor, factor, fullEnd) {
+  const current = normalizeIperfChartView(view, fullEnd);
+  const full = current.fullEnd;
+  const oldSpan = current.end - current.start;
+  const nextSpan = Math.max(0.5, Math.min(full, oldSpan * Math.max(0.05, Number(factor) || 1)));
+  const at = Math.max(current.start, Math.min(current.end, Number(anchor) || current.start));
+  const ratio = (at - current.start) / Math.max(0.000001, oldSpan);
+  let start = at - ratio * nextSpan;
+  start = Math.max(0, Math.min(full - nextSpan, start));
+  const end = start + nextSpan;
+  return { start, end, followEnd: end >= full - 0.001, fullEnd: full };
+}
+
+function panIperfChartView(view, deltaSeconds, fullEnd) {
+  const current = normalizeIperfChartView(view, fullEnd);
+  const span = current.end - current.start;
+  const start = Math.max(0, Math.min(current.fullEnd - span, current.start + (Number(deltaSeconds) || 0)));
+  const end = start + span;
+  return { start, end, followEnd: end >= current.fullEnd - 0.001, fullEnd: current.fullEnd };
+}
+
+function updateIperfChartZoomUi(view) {
+  const iperf = iperfState();
+  const full = Math.max(1, Number(view?.fullEnd) || 1);
+  const zoomed = Boolean(view && (view.start > 0.001 || view.end < full - 0.001));
+  if (els.iperfChart) {
+    els.iperfChart.classList.toggle('is-zoomed', zoomed);
+    els.iperfChart.setAttribute('aria-label', zoomed
+      ? `Throughput per interval, showing ${formatIperfSeconds(view.start)} to ${formatIperfSeconds(view.end)}`
+      : 'Throughput per interval, full test');
+  }
+  if (els.iperfChartReset) {
+    els.iperfChartReset.disabled = !zoomed;
+    els.iperfChartReset.title = zoomed
+      ? `Show the full ${formatIperfSeconds(full)} run`
+      : 'The full run is already visible';
+  }
+}
+
+function resetIperfChartView() {
+  const iperf = iperfState();
+  const full = iperfChartFullEnd(iperf.chartSeries || [], iperf.chartOptions || {});
+  iperf.chartView = { start: 0, end: full, followEnd: true, fullEnd: full };
+  hideIperfChartTooltip();
+  renderIperfChart(iperf.chartSeries || [], iperf.chartOptions || {});
+}
+
+function hideIperfChartTooltip() {
+  const crosshair = els.iperfChart?.querySelector?.('svg .iperf-crosshair');
+  if (crosshair) crosshair.setAttribute('opacity', '0');
+  els.iperfChartTooltip?.classList.add('hidden');
+}
+
 /**
- * Draws the chart. Width/height come from the element's own client size so the
- * SVG scales with the card; a zero-size element (the panel not yet laid out)
- * draws nothing and the next render call — on a resize or the next interval —
- * catches up.
+ * Draws the chart in the current x-axis window. Width/height come from the
+ * element's own client size, so the curve tracks the card. Wheel zoom and drag
+ * pan only change chartView; data remains the untouched interval series.
  */
 function renderIperfChart(points, options = {}) {
   const host = els.iperfChart;
   if (!host) return;
+  const iperf = iperfState();
+  iperf.chartOptions = { ...options };
   const width = Math.max(240, Math.round(host.clientWidth || 480));
   const height = Math.max(140, Math.round(host.clientHeight || 190));
   const margin = { top: 10, right: 10, bottom: 20, left: 48 };
   const plotW = width - margin.left - margin.right;
   const plotH = height - margin.top - margin.bottom;
-  const times = points.map((point) => Number(point.end) || 0);
-  const maxTime = Math.max(1, ...times);
+  const fullEnd = iperfChartFullEnd(points, options);
+  const view = currentIperfChartView(fullEnd);
+  const viewStart = view.start;
+  const viewEnd = view.end;
+  const viewSpan = Math.max(0.5, viewEnd - viewStart);
+  const visible = points.filter((point) => {
+    const end = Number(point.end) || 0;
+    const start = Number.isFinite(Number(point.start)) ? Number(point.start) : end;
+    return end >= viewStart && start <= viewEnd;
+  });
+  const scalePoints = visible.length ? visible : points;
   const values = [];
-  for (const point of points) {
+  for (const point of scalePoints) {
     if (point.combined) values.push(point.clientToServer);
     else values.push(point.clientToServer, point.serverToClient);
   }
   const maxValue = Math.max(1, ...values);
   const yMax = niceIperfAxisMax(maxValue);
-  const x = (time) => margin.left + (Math.max(0, time) / maxTime) * plotW;
+  const x = (time) => margin.left + ((Math.max(viewStart, Math.min(viewEnd, time)) - viewStart) / viewSpan) * plotW;
   const y = (value) => margin.top + plotH - (Math.max(0, value) / yMax) * plotH;
   const ticks = niceIperfTicks(yMax, 4);
   const svg = [];
-  svg.push(`<svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="Throughput per interval">`);
+  svg.push(`<svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="${escapeHtml(`Throughput per interval, showing ${formatIperfSeconds(viewStart)} to ${formatIperfSeconds(viewEnd)}`)}">`);
+  svg.push(`<defs><clipPath id="iperf-plot-clip"><rect x="${margin.left}" y="${margin.top}" width="${plotW}" height="${plotH}"/></clipPath></defs>`);
   for (const tick of ticks) {
     const yPos = y(tick);
     svg.push(`<line class="iperf-grid-line" x1="${margin.left}" y1="${yPos.toFixed(1)}" x2="${width - margin.right}" y2="${yPos.toFixed(1)}"/>`);
     svg.push(`<text class="iperf-axis-label" x="${margin.left - 6}" y="${(yPos + 3).toFixed(1)}" text-anchor="end">${escapeHtml(formatIperfBits(tick))}</text>`);
   }
-  const xTickCount = Math.min(5, Math.max(2, Math.round(maxTime / Math.max(1, maxTime / 5))));
+  const xTickCount = 5;
   for (let index = 0; index <= xTickCount; index += 1) {
-    const seconds = (maxTime / xTickCount) * index;
+    const seconds = viewStart + (viewSpan / xTickCount) * index;
     const xPos = x(seconds);
-    svg.push(`<text class="iperf-axis-label" x="${xPos.toFixed(1)}" y="${height - 6}" text-anchor="middle">${escapeHtml(`${Math.round(seconds)}s`)}</text>`);
+    svg.push(`<line class="iperf-grid-line" x1="${xPos.toFixed(1)}" y1="${margin.top}" x2="${xPos.toFixed(1)}" y2="${margin.top + plotH}"/>`);
+    const label = viewSpan < 10 ? seconds.toFixed(1) : String(Math.round(seconds));
+    svg.push(`<text class="iperf-axis-label" x="${xPos.toFixed(1)}" y="${height - 6}" text-anchor="middle">${escapeHtml(`${label}s`)}</text>`);
   }
   const linePath = (key) => points
     .map((point, index) => `${index === 0 ? 'M' : 'L'}${x(point.end).toFixed(1)},${y(point[key]).toFixed(1)}`)
@@ -13088,6 +14026,7 @@ function renderIperfChart(points, options = {}) {
       + ` L${x(points[points.length - 1].end).toFixed(1)},${y(0).toFixed(1)} Z`
     : '';
   const combined = points.some((point) => point.combined);
+  svg.push(`<g clip-path="url(#iperf-plot-clip)">`);
   if (combined) {
     svg.push(`<path class="iperf-area is-forward" d="${areaPath('clientToServer')}"/>`);
     svg.push(`<path class="iperf-line is-combined" d="${linePath('clientToServer')}"/>`);
@@ -13101,8 +14040,6 @@ function renderIperfChart(points, options = {}) {
       svg.push(`<path class="iperf-line is-backward" d="${linePath('serverToClient')}"/>`);
     }
   }
-  // End markers: filled, 8px, ringed in the surface colour so they read on top
-  // of the line and each other.
   for (const [key, cls] of combined
     ? [['clientToServer', 'is-combined']]
     : [['clientToServer', 'is-forward'], ['serverToClient', 'is-backward']]) {
@@ -13110,60 +14047,150 @@ function renderIperfChart(points, options = {}) {
     if (!last || !(last[key] > 0)) continue;
     svg.push(`<circle cx="${x(last.end).toFixed(1)}" cy="${y(last[key]).toFixed(1)}" r="4" fill="${IPERF_FLOW_COLORS[cls === 'is-combined' ? 'combined' : (cls === 'is-forward' ? 'forward' : 'backward')]}" stroke="#05090d" stroke-width="2"/>`);
   }
+  if (options.live && visible.length) {
+    const totals = visible.map((point) => (combined ? point.clientToServer : point.clientToServer + point.serverToClient));
+    const average = totals.reduce((sum, value) => sum + value, 0) / totals.length;
+    const avgY = y(average).toFixed(1);
+    svg.push(`<line class="iperf-avg-line" x1="${margin.left}" y1="${avgY}" x2="${width - margin.right}" y2="${avgY}"/>`);
+    svg.push(`<text class="iperf-axis-label iperf-avg-label" x="${width - margin.right - 4}" y="${(Number(avgY) - 4).toFixed(1)}" text-anchor="end">avg ${escapeHtml(formatIperfBits(average))}</text>`);
+    const last = visible[visible.length - 1];
+    const key = last.clientToServer >= last.serverToClient || combined ? 'clientToServer' : 'serverToClient';
+    svg.push(`<circle class="iperf-live-pulse" cx="${x(last.end).toFixed(1)}" cy="${y(last[key]).toFixed(1)}" r="4"/>`);
+  }
+  svg.push('</g>');
+  if (options.live && points.length) {
+    svg.push(`<text class="iperf-live-tag" x="${margin.left + 6}" y="${margin.top + 11}">● LIVE${viewEnd < fullEnd - 0.001 ? ' · HISTORY' : ''}</text>`);
+  }
   svg.push(`<line class="iperf-crosshair" x1="0" y1="${margin.top}" x2="0" y2="${margin.top + plotH}" opacity="0"/>`);
   svg.push(`<rect class="iperf-hit" x="${margin.left}" y="${margin.top}" width="${plotW}" height="${plotH}"/>`);
   svg.push('</svg>');
   host.innerHTML = svg.join('');
-  bindIperfChartHover({ points, width, height, margin, plotW, plotH, x, y, maxTime, combined });
+  iperf.chartModel = {
+    points,
+    width,
+    height,
+    margin,
+    plotW,
+    plotH,
+    viewStart,
+    viewEnd,
+    viewSpan,
+    fullEnd,
+    combined,
+    timeToX: x,
+    valueToY: y,
+    maxTime: fullEnd,
+  };
+  updateIperfChartZoomUi(view);
+  hideIperfChartTooltip();
 }
 
-function bindIperfChartHover({ points, width, margin, plotW, plotH, x, y, maxTime, combined, height }) {
+function iperfChartPointer(event) {
+  const model = iperfState().chartModel;
+  const host = els.iperfChart;
+  if (!model || !host) return null;
+  const rect = host.getBoundingClientRect();
+  const sx = rect.width ? ((event.clientX - rect.left) / rect.width) * model.width : 0;
+  const sy = rect.height ? ((event.clientY - rect.top) / rect.height) * model.height : 0;
+  const inside = sx >= model.margin.left - 2
+    && sx <= model.margin.left + model.plotW + 2
+    && sy >= model.margin.top - 2
+    && sy <= model.margin.top + model.plotH + 2;
+  const ratio = Math.max(0, Math.min(1, (sx - model.margin.left) / Math.max(1, model.plotW)));
+  return { model, rect, sx, sy, inside, time: model.viewStart + ratio * model.viewSpan };
+}
+
+function updateIperfChartHover(event) {
+  const pointer = iperfChartPointer(event);
   const host = els.iperfChart;
   const tooltip = els.iperfChartTooltip;
-  if (!host || !tooltip) return;
-  const svg = host.querySelector('svg');
-  if (!svg) return;
-  const crosshair = svg.querySelector('.iperf-crosshair');
-  const hit = svg.querySelector('.iperf-hit');
-  if (!hit) return;
-  const pointAt = (clientX) => {
-    const rect = host.getBoundingClientRect();
-    const ratio = rect.width ? (clientX - rect.left) / rect.width : 0;
-    const svgX = ratio * width;
-    const time = ((svgX - margin.left) / plotW) * maxTime;
-    let best = points[0];
-    for (const point of points) {
-      if (Math.abs(point.end - time) < Math.abs(best.end - time)) best = point;
-    }
-    return best;
-  };
-  hit.addEventListener('pointermove', (event) => {
-    const point = pointAt(event.clientX);
-    if (!point) return;
-    crosshair.setAttribute('x1', x(point.end).toFixed(1));
-    crosshair.setAttribute('x2', x(point.end).toFixed(1));
-    crosshair.setAttribute('opacity', '1');
-    const rows = [];
-    const total = point.clientToServer + point.serverToClient;
-    if (combined) {
-      rows.push(iperfTooltipRow('combined', 'Both directions', total));
-    } else {
-      rows.push(iperfTooltipRow('forward', IPERF_FLOW_LABELS.clientToServer, point.clientToServer));
-      if (point.serverToClient > 0) rows.push(iperfTooltipRow('backward', IPERF_FLOW_LABELS.serverToClient, point.serverToClient));
-    }
-    if (point.retransmits) rows.push(`<div class="iperf-tip-row"><span class="iperf-tip-name">Retransmits</span><span class="iperf-tip-value">${point.retransmits}</span></div>`);
-    if (point.packets) rows.push(`<div class="iperf-tip-row"><span class="iperf-tip-name">Loss</span><span class="iperf-tip-value">${formatIperfPercent(point.lostPercent)}</span></div>`);
-    tooltip.innerHTML = `<div class="iperf-tip-time">${escapeHtml(`${formatIperfSeconds(point.start)} – ${formatIperfSeconds(point.end)}`)}</div>${rows.join('')}`;
-    tooltip.classList.remove('hidden');
-    const rect = host.getBoundingClientRect();
-    const left = Math.min(rect.width - 168, Math.max(4, (x(point.end) / width) * rect.width + 10));
-    const top = Math.max(4, Math.min(rect.height - 70, (y(total) / height) * rect.height - 10));
-    tooltip.style.left = `${left}px`;
-    tooltip.style.top = `${top}px`;
+  if (!pointer || !tooltip || !pointer.inside) { hideIperfChartTooltip(); return; }
+  const { model, rect, sx, time } = pointer;
+  const candidates = model.points.filter((point) => point.end >= model.viewStart && point.start <= model.viewEnd);
+  if (!candidates.length) { hideIperfChartTooltip(); return; }
+  let point = candidates[0];
+  for (const candidate of candidates) {
+    const candidateEnd = Math.min(model.viewEnd, Math.max(model.viewStart, Number(candidate.end) || 0));
+    const bestEnd = Math.min(model.viewEnd, Math.max(model.viewStart, Number(point.end) || 0));
+    if (Math.abs(candidateEnd - time) < Math.abs(bestEnd - time)) point = candidate;
+  }
+  const crosshair = host.querySelector('svg .iperf-crosshair');
+  if (!crosshair) return;
+  const pointX = model.timeToX(Math.min(model.viewEnd, Math.max(model.viewStart, point.end)));
+  crosshair.setAttribute('x1', pointX.toFixed(1));
+  crosshair.setAttribute('x2', pointX.toFixed(1));
+  crosshair.setAttribute('opacity', '1');
+  const rows = [];
+  const total = point.clientToServer + point.serverToClient;
+  if (model.combined) rows.push(iperfTooltipRow('combined', 'Both directions', total));
+  else {
+    rows.push(iperfTooltipRow('forward', IPERF_FLOW_LABELS.clientToServer, point.clientToServer));
+    if (point.serverToClient > 0) rows.push(iperfTooltipRow('backward', IPERF_FLOW_LABELS.serverToClient, point.serverToClient));
+  }
+  if (point.retransmits) rows.push(`<div class="iperf-tip-row"><span class="iperf-tip-name">Retransmits</span><span class="iperf-tip-value">${point.retransmits}</span></div>`);
+  if (point.packets) rows.push(`<div class="iperf-tip-row"><span class="iperf-tip-name">Loss</span><span class="iperf-tip-value">${formatIperfPercent(point.lostPercent)}</span></div>`);
+  tooltip.innerHTML = `<div class="iperf-tip-time">${escapeHtml(`${formatIperfSeconds(point.start)} – ${formatIperfSeconds(point.end)}`)}</div>${rows.join('')}`;
+  tooltip.classList.remove('hidden');
+  const left = Math.min(rect.width - 168, Math.max(4, (pointX / model.width) * rect.width + 10));
+  const top = Math.max(4, Math.min(rect.height - 70, (model.valueToY(total) / model.height) * rect.height - 10));
+  tooltip.style.left = `${left}px`;
+  tooltip.style.top = `${top}px`;
+}
+
+function bindIperfChartInteractions() {
+  const iperf = iperfState();
+  const host = els.iperfChart;
+  if (!host || iperf.chartBound) return;
+  iperf.chartBound = true;
+  host.addEventListener('wheel', (event) => {
+    const pointer = iperfChartPointer(event);
+    if (!pointer?.inside || !iperf.chartModel) return;
+    event.preventDefault();
+    const factor = event.deltaY < 0 ? 0.8 : 1.25;
+    iperf.chartView = zoomIperfChartView(iperf.chartView, pointer.time, factor, iperf.chartModel.fullEnd);
+    hideIperfChartTooltip();
+    renderIperfChart(iperf.chartSeries || [], iperf.chartOptions || {});
+  }, { passive: false });
+  host.addEventListener('pointerdown', (event) => {
+    const pointer = iperfChartPointer(event);
+    if (!pointer?.inside || event.button !== 0 || !iperf.chartModel) return;
+    event.preventDefault();
+    iperf.chartDrag = {
+      pointerId: event.pointerId,
+      clientX: event.clientX,
+      view: { ...normalizeIperfChartView(iperf.chartView, iperf.chartModel.fullEnd) },
+    };
+    host.classList.add('is-panning');
+    try { host.setPointerCapture?.(event.pointerId); } catch { /* pointer already gone */ }
+    hideIperfChartTooltip();
   });
-  hit.addEventListener('pointerleave', () => {
-    crosshair.setAttribute('opacity', '0');
-    tooltip.classList.add('hidden');
+  host.addEventListener('pointermove', (event) => {
+    const drag = iperf.chartDrag;
+    if (drag && drag.pointerId === event.pointerId && iperf.chartModel) {
+      const deltaPx = event.clientX - drag.clientX;
+      const deltaSeconds = -(deltaPx / Math.max(1, iperf.chartModel.plotW)) * (drag.view.end - drag.view.start);
+      iperf.chartView = panIperfChartView(drag.view, deltaSeconds, iperf.chartModel.fullEnd);
+      renderIperfChart(iperf.chartSeries || [], iperf.chartOptions || {});
+      return;
+    }
+    updateIperfChartHover(event);
+  });
+  const endDrag = (event) => {
+    if (!iperf.chartDrag || iperf.chartDrag.pointerId !== event.pointerId) return;
+    iperf.chartDrag = null;
+    host.classList.remove('is-panning');
+    try { host.releasePointerCapture?.(event.pointerId); } catch { /* capture already released */ }
+    updateIperfChartHover(event);
+  };
+  host.addEventListener('pointerup', endDrag);
+  host.addEventListener('pointercancel', endDrag);
+  host.addEventListener('pointerleave', (event) => {
+    if (!iperf.chartDrag) hideIperfChartTooltip();
+    else updateIperfChartHover(event);
+  });
+  host.addEventListener('dblclick', (event) => {
+    const pointer = iperfChartPointer(event);
+    if (pointer?.inside) resetIperfChartView();
   });
 }
 
@@ -13224,19 +14251,11 @@ function setIperfChartTableVisible(visible) {
     els.iperfChartTableToggle.setAttribute('aria-pressed', String(iperf.chartTable));
     els.iperfChartTableToggle.textContent = iperf.chartTable ? 'Chart' : 'Table';
   }
-  if (!iperf.chartTable) renderIperfChart(iperf.chartSeries || []);
+  if (iperf.chartTable) renderIperfIntervalTable(iperf.chartSeries || []);
+  else renderIperfChart(iperf.chartSeries || [], { live: iperf.phase === 'running', plannedSeconds: iperf.liveDurationMs / 1000 });
 }
 
 // ── run status and progress ──────────────────────────────────────────
-
-function setIperfRunningUi(running, label) {
-  const iperf = iperfState();
-  iperf.running = Boolean(running);
-  if (els.iperfRunBtn) els.iperfRunBtn.disabled = Boolean(running);
-  if (els.iperfParseJson) els.iperfParseJson.disabled = Boolean(running);
-  if (els.iperfStopBtn) els.iperfStopBtn.classList.toggle('hidden', !running);
-  if (running && label) setIperfRunStatus(label, 'running');
-}
 
 function setIperfRunStatus(text, tone) {
   if (!els.iperfRunStatus) return;
@@ -13244,6 +14263,7 @@ function setIperfRunStatus(text, tone) {
   els.iperfRunStatus.classList.toggle('is-running', tone === 'running');
   els.iperfRunStatus.classList.toggle('is-ok', tone === 'ok');
   els.iperfRunStatus.classList.toggle('is-error', tone === 'error');
+  setIperfRunbarState(text, tone);
 }
 
 function showIperfProgress(percent, label) {
@@ -13253,11 +14273,299 @@ function showIperfProgress(percent, label) {
   els.iperfProgress.setAttribute('aria-valuenow', String(value));
   if (els.iperfProgressBar) els.iperfProgressBar.style.width = `${value}%`;
   if (els.iperfProgressLabel) els.iperfProgressLabel.textContent = label || `${value}%`;
+  els.iperfRunbarProgress?.classList.remove('hidden');
+  if (els.iperfRunbarProgressBar) els.iperfRunbarProgressBar.style.width = `${value}%`;
 }
 
 function hideIperfProgress() {
   els.iperfProgress?.classList.add('hidden');
   if (els.iperfProgressBar) els.iperfProgressBar.style.width = '0%';
+  els.iperfRunbarProgress?.classList.add('hidden');
+  if (els.iperfRunbarProgressBar) els.iperfRunbarProgressBar.style.width = '0%';
+}
+
+// The bar follows the clock, not the intervals: an iperf3 that buffers its
+// output (or a quiet server) would otherwise sit at 0 % for the whole run.
+function startIperfProgressClock() {
+  const iperf = iperfState();
+  stopIperfProgressClock();
+  iperf.liveStartedAt = Date.now();
+  iperf.lastLiveBits = 0;
+  updateIperfProgressClock();
+  iperf.progressTimer = setInterval(updateIperfProgressClock, 500);
+}
+
+function stopIperfProgressClock() {
+  const iperf = iperfState();
+  if (iperf.progressTimer) clearInterval(iperf.progressTimer);
+  iperf.progressTimer = null;
+}
+
+function updateIperfProgressClock() {
+  const iperf = iperfState();
+  if (iperf.phase !== 'running') return;
+  const total = Math.max(1, iperf.liveDurationMs / 1000);
+  const elapsed = Math.max(0, (Date.now() - iperf.liveStartedAt) / 1000);
+  const percent = Math.min(99, Math.round((elapsed / total) * 100));
+  const rate = iperf.lastLiveBits ? ` · ${formatIperfBits(iperf.lastLiveBits)}` : '';
+  const label = elapsed >= total
+    ? `Finishing…${rate}`
+    : `${percent}% · ${Math.floor(elapsed)}s / ${Math.round(total)}s${rate}`;
+  showIperfProgress(percent, label);
+}
+
+// ── live output ──────────────────────────────────────────────────────
+
+const IPERF_CONSOLE_LIMIT = 400000;
+
+function clearIperfConsole(placeholder) {
+  const iperf = iperfState();
+  iperf.consoleText = [];
+  iperf.consoleHtml = [];
+  if (iperf.consoleTimer) clearTimeout(iperf.consoleTimer);
+  iperf.consoleTimer = null;
+  if (els.iperfConsole) els.iperfConsole.textContent = placeholder || '';
+}
+
+function appendIperfConsole(kind, text) {
+  const iperf = iperfState();
+  const value = String(text || '');
+  if (!value) return;
+  iperf.consoleText.push(value);
+  iperf.consoleHtml.push(kind === 'stdout' ? escapeHtml(value) : `<span class="is-${kind}">${escapeHtml(value)}</span>`);
+  let size = iperf.consoleText.reduce((sum, chunk) => sum + chunk.length, 0);
+  while (size > IPERF_CONSOLE_LIMIT && iperf.consoleText.length > 1) {
+    size -= iperf.consoleText.shift().length;
+    iperf.consoleHtml.shift();
+  }
+  // Repaint at most every 80 ms: iperf3 can write many small chunks.
+  if (!iperf.consoleTimer) iperf.consoleTimer = setTimeout(flushIperfConsole, 80);
+}
+
+function flushIperfConsole() {
+  const iperf = iperfState();
+  iperf.consoleTimer = null;
+  if (!els.iperfConsole) return;
+  els.iperfConsole.innerHTML = iperf.consoleHtml.join('');
+  if (els.iperfConsoleFollow?.checked !== false) els.iperfConsole.scrollTop = els.iperfConsole.scrollHeight;
+}
+
+function finishIperfConsole(terminal) {
+  const data = terminal?.data || {};
+  if (terminal?.event === 'result' || terminal?.event === 'done') {
+    const code = data.exitCode ?? 0;
+    appendIperfConsole(code === 0 ? 'note' : 'stderr', `\n[iperf3 exited with code ${code}${data.cancelled ? ', stopped' : ''}]\n`);
+    if (els.iperfConsoleMeta) els.iperfConsoleMeta.textContent = `Finished · exit ${code}`;
+  } else {
+    appendIperfConsole('stderr', `\n[${data.message || 'iperf3 ended without results.'}]\n`);
+    if (els.iperfConsoleMeta) els.iperfConsoleMeta.textContent = 'Failed';
+  }
+  flushIperfConsole();
+}
+
+// ── monitor ──────────────────────────────────────────────────────────
+
+const IPERF_MONITOR_COLORS = ['#e76624', '#2bd995', '#c678dd', '#e2ab2f', '#56b6c2', '#ff7a90'];
+
+/** `body.monitor` for the stream, or null when monitoring is off. */
+function iperfMonitorSpec(force) {
+  if (!force && !els.iperfMonitorEnabled?.checked) return null;
+  const source = String(els.iperfMonitorSource?.value || 'adb') === 'local' ? 'local' : 'adb';
+  const spec = {
+    enabled: true,
+    source,
+    intervalSec: Math.max(1, Number(els.iperfMonitorInterval?.value || 2) || 2),
+    processes: String(els.iperfMonitorProcesses?.value || '').split(',').map((item) => item.trim()).filter(Boolean),
+  };
+  if (source === 'adb') {
+    spec.serial = String(els.iperfMonitorSerial?.value || '');
+    const command = String(els.iperfMonitorCommand?.value || '').trim();
+    if (command) spec.command = command;
+  }
+  return spec;
+}
+
+function syncIperfMonitorControls() {
+  const iperf = iperfState();
+  const enabled = Boolean(els.iperfMonitorEnabled?.checked);
+  const adb = String(els.iperfMonitorSource?.value || 'adb') !== 'local';
+  if (els.iperfMonitorSerial) els.iperfMonitorSerial.disabled = !adb;
+  if (els.iperfMonitorDevices) els.iperfMonitorDevices.disabled = !adb;
+  if (els.iperfMonitorCommand) els.iperfMonitorCommand.disabled = !adb;
+  if (!iperf.running) {
+    const every = Math.max(1, Number(els.iperfMonitorInterval?.value || 2) || 2);
+    setIperfMonitorStatus(enabled ? `On · every ${every}s during the run` : 'Off', enabled ? 'ok' : '');
+  }
+  if (enabled && adb && !iperf.monitorDevicesLoaded) void refreshIperfAdbDevices();
+}
+
+function setIperfMonitorStatus(text, tone) {
+  if (!els.iperfMonitorStatus) return;
+  els.iperfMonitorStatus.textContent = String(text || '');
+  els.iperfMonitorStatus.classList.toggle('is-ok', tone === 'ok');
+  els.iperfMonitorStatus.classList.toggle('is-error', tone === 'error');
+  els.iperfMonitorStatus.classList.toggle('is-running', tone === 'running');
+}
+
+async function refreshIperfAdbDevices() {
+  const iperf = iperfState();
+  iperf.monitorDevicesLoaded = true;
+  if (!els.iperfMonitorSerial) return;
+  try {
+    const result = await requestJson('/api/iperf/adb-devices');
+    const devices = Array.isArray(result.devices) ? result.devices : [];
+    const wanted = iperf.monitorSerial || String(els.iperfMonitorSerial.value || '');
+    els.iperfMonitorSerial.innerHTML = ['<option value="">Default adb device</option>'].concat(devices.map((device) => {
+      const label = `${device.serial}${device.model ? ` · ${device.model}` : ''}${device.state && device.state !== 'device' ? ` (${device.state})` : ''}`;
+      return `<option value="${escapeHtml(device.serial)}">${escapeHtml(label)}</option>`;
+    })).join('');
+    if (devices.some((device) => device.serial === wanted)) els.iperfMonitorSerial.value = wanted;
+    if (result.available === false) setIperfMonitorStatus(result.message || 'adb not found', 'error');
+    else if (!devices.length) setIperfMonitorStatus('No adb device attached', 'error');
+  } catch (error) {
+    setIperfMonitorStatus(`adb devices failed: ${error.message}`, 'error');
+  }
+}
+
+async function sampleIperfMonitorNow() {
+  const spec = iperfMonitorSpec(true);
+  setIperfMonitorStatus('Sampling…', 'running');
+  if (els.iperfMonitorSample) els.iperfMonitorSample.disabled = true;
+  try {
+    const sample = await requestJson('/api/iperf/monitor/sample', { method: 'POST', body: spec });
+    if (!iperfState().running) resetIperfMonitorView(true);
+    appendIperfMonitorSample({ ...sample, index: 1, elapsedMs: 0 });
+    setIperfMonitorStatus(sample.ok ? `Sampled in ${sample.latencyMs} ms` : (sample.message || 'Sample failed'), sample.ok ? 'ok' : 'error');
+  } catch (error) {
+    setIperfMonitorStatus(`Sample failed: ${error.message}`, 'error');
+  } finally {
+    if (els.iperfMonitorSample) els.iperfMonitorSample.disabled = false;
+  }
+}
+
+function resetIperfMonitorView(show) {
+  const iperf = iperfState();
+  iperf.monitorSamples = [];
+  els.iperfMonitorCard?.classList.toggle('hidden', !show);
+  if (els.iperfMonitorMeta) els.iperfMonitorMeta.textContent = show ? 'Waiting for the first sample…' : 'No sample yet';
+  if (els.iperfMonitorKpis) els.iperfMonitorKpis.innerHTML = '';
+  if (els.iperfMonitorTable) els.iperfMonitorTable.innerHTML = '';
+  if (els.iperfMonitorChart) els.iperfMonitorChart.innerHTML = '';
+  if (els.iperfMonitorLegend) els.iperfMonitorLegend.innerHTML = '';
+  if (els.iperfMonitorCustom) els.iperfMonitorCustom.textContent = '—';
+  if (!show) setIperfRunbarMonitor(null);
+  syncIperfOutputLayout();
+}
+
+function appendIperfMonitorSample(sample) {
+  if (!sample) return;
+  const iperf = iperfState();
+  iperf.monitorSamples.push(sample);
+  if (iperf.monitorSamples.length > 2000) iperf.monitorSamples.shift();
+  els.iperfMonitorCard?.classList.remove('hidden');
+  syncIperfOutputLayout();
+  renderIperfMonitorSample(sample);
+  setIperfRunbarMonitor(sample);
+  renderIperfMonitorChart(iperf.monitorSamples);
+  if (iperf.running) {
+    setIperfMonitorStatus(sample.ok ? `Sample ${sample.index} · ${sample.latencyMs} ms` : (sample.message || 'Sample failed'), sample.ok ? 'running' : 'error');
+  }
+}
+
+function formatIperfCpu(value) {
+  return Number.isFinite(value) ? `${Number(value).toFixed(1)} %` : '—';
+}
+
+function renderIperfMonitorSample(sample) {
+  const seconds = Math.round((Number(sample.elapsedMs) || 0) / 1000);
+  if (els.iperfMonitorMeta) {
+    els.iperfMonitorMeta.textContent = sample.ok
+      ? `${sample.source} · sample ${sample.index} at ${seconds}s`
+      : `${sample.source} · ${sample.message || 'sample failed'}`;
+  }
+  if (!sample.ok) return;
+  const watched = Array.isArray(sample.watched) ? sample.watched : [];
+  if (els.iperfMonitorKpis) {
+    els.iperfMonitorKpis.innerHTML = [
+      iperfKpi('CPU used', formatIperfCpu(sample.cpuUsed), { headline: true, sub: sample.cpuLine ? String(sample.cpuLine).slice(0, 60) : '' }),
+    ].concat(watched.slice(0, 4).map((entry) => iperfKpi(entry.name, entry.found ? formatIperfCpu(entry.cpu) : 'not running', {
+      sub: entry.found ? `pid ${entry.pids.join(', ')}${entry.mem ? ` · ${entry.mem}` : ''}` : '',
+    }))).join('');
+  }
+  if (els.iperfMonitorTable) {
+    const rows = ['<tr><th>Process</th><th>PID</th><th>CPU</th><th>Mem</th></tr>'];
+    if (sample.memLine) rows.push(`<tr class="is-section"><td colspan="4">${escapeHtml(sample.memLine)}</td></tr>`);
+    if (watched.length) rows.push('<tr class="is-section"><td colspan="4">Watched</td></tr>');
+    for (const entry of watched) {
+      if (!entry.found) {
+        rows.push(`<tr><td>${escapeHtml(entry.name)}</td><td class="is-missing" colspan="3">not running</td></tr>`);
+        continue;
+      }
+      for (const row of entry.rows || []) rows.push(iperfMonitorRow(row));
+    }
+    if ((sample.top || []).length) rows.push('<tr class="is-section"><td colspan="4">Top</td></tr>');
+    for (const row of sample.top || []) rows.push(iperfMonitorRow(row));
+    els.iperfMonitorTable.innerHTML = rows.join('');
+  }
+  if (els.iperfMonitorCustom) {
+    els.iperfMonitorCustom.textContent = sample.custom == null ? '—' : String(sample.custom || '(no output)');
+  }
+}
+
+function iperfMonitorRow(row) {
+  const cpu = Number(row.cpu);
+  const hot = Number.isFinite(cpu) && cpu >= 50;
+  return `<tr><td title="${escapeHtml(row.name)}">${escapeHtml(String(row.name).slice(0, 48))}</td><td>${escapeHtml(row.pid)}</td>`
+    + `<td class="${hot ? 'is-hot' : ''}">${escapeHtml(formatIperfCpu(row.cpu))}</td><td>${escapeHtml(row.mem || '')}</td></tr>`;
+}
+
+function renderIperfMonitorChart(samples) {
+  if (!els.iperfMonitorChart) return;
+  const good = samples.filter((sample) => sample.ok);
+  if (good.length < 2) {
+    els.iperfMonitorChart.innerHTML = '';
+    if (els.iperfMonitorLegend) els.iperfMonitorLegend.innerHTML = '';
+    return;
+  }
+  const names = [];
+  for (const sample of good) {
+    for (const entry of sample.watched || []) if (!names.includes(entry.name)) names.push(entry.name);
+  }
+  const series = [{ name: 'CPU used', color: '#338ced', values: good.map((s) => [s.elapsedMs / 1000, s.cpuUsed]) }]
+    .concat(names.map((name, index) => ({
+      name,
+      color: IPERF_MONITOR_COLORS[index % IPERF_MONITOR_COLORS.length],
+      values: good.map((s) => [s.elapsedMs / 1000, ((s.watched || []).find((w) => w.name === name) || {}).cpu]),
+    })));
+  const width = 600;
+  const height = 120;
+  const pad = { l: 34, r: 8, t: 8, b: 18 };
+  const maxT = Math.max(1, ...good.map((s) => s.elapsedMs / 1000));
+  const maxY = Math.max(10, ...series.flatMap((line) => line.values.map(([, v]) => (Number.isFinite(v) ? v : 0))));
+  const yTop = maxY > 100 ? Math.ceil(maxY / 50) * 50 : 100;
+  const x = (t) => pad.l + (t / maxT) * (width - pad.l - pad.r);
+  const y = (v) => pad.t + (1 - v / yTop) * (height - pad.t - pad.b);
+  const grid = [0, 0.5, 1].map((f) => {
+    const value = Math.round(yTop * f);
+    return `<line x1="${pad.l}" x2="${width - pad.r}" y1="${y(value)}" y2="${y(value)}" stroke="rgba(140,160,180,0.15)"/>`
+      + `<text x="${pad.l - 4}" y="${y(value) + 3}" text-anchor="end" font-size="9" fill="#74879e">${value}%</text>`;
+  }).join('');
+  const lines = series.map((line) => {
+    const points = line.values.filter(([, v]) => Number.isFinite(v)).map(([t, v]) => `${x(t).toFixed(1)},${y(v).toFixed(1)}`);
+    return points.length ? `<polyline fill="none" stroke="${line.color}" stroke-width="1.6" points="${points.join(' ')}"/>` : '';
+  }).join('');
+  const axis = `<text x="${width - pad.r}" y="${height - 4}" text-anchor="end" font-size="9" fill="#74879e">${Math.round(maxT)}s</text>`;
+  els.iperfMonitorChart.innerHTML = `<svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img">${grid}${lines}${axis}</svg>`;
+  if (els.iperfMonitorLegend) {
+    els.iperfMonitorLegend.innerHTML = series.map((line) => `<span class="iperf-legend-item"><span class="iperf-legend-swatch" style="background:${line.color}"></span>${escapeHtml(line.name)}</span>`).join('');
+  }
+}
+
+function renderIperfMonitorSummary(summary) {
+  if (!summary || !els.iperfMonitorMeta) return;
+  const failed = summary.failed ? ` · ${summary.failed} failed` : '';
+  els.iperfMonitorMeta.textContent = `${summary.samples} samples${failed} · CPU avg ${formatIperfCpu(summary.cpuAvg)}, max ${formatIperfCpu(summary.cpuMax)}`;
+  setIperfMonitorStatus(`Done · ${summary.samples} samples`, summary.samples ? 'ok' : 'error');
 }
 
 // ── reports and imported JSON ────────────────────────────────────────
@@ -13319,13 +14627,12 @@ async function parseIperfJsonReport() {
         reverse: String(els.iperfDirection?.value || '') === 'reverse',
       },
     });
+    iperfState().chartView = null;
     renderIperfResult(payload);
     setIperfRunStatus('Analyzed imported JSON', 'ok');
-    setIperfStatus('Report generated from imported JSON', 'ok');
   } catch (error) {
     renderIperfError(`JSON analysis failed: ${error.message}`);
     setIperfRunStatus('Import failed', 'error');
-    setIperfStatus(`Report failed: ${error.message}`, 'error');
   } finally {
     setIperfBusy(false);
   }
@@ -13345,6 +14652,9 @@ function clearIperfReport() {
   iperf.lastAnalysis = null;
   iperf.lastReport = '';
   iperf.liveSeries = [];
+  iperf.chartView = null;
+  clearIperfRunbarVitals();
+  setIperfSetupCollapsed(false);
   if (els.iperfJsonInput) els.iperfJsonInput.value = '';
   renderIperfEmptyResult('Run a test, or import iperf3 JSON below, to see the measurement.');
   renderIperfFindings([]);
@@ -13353,7 +14663,6 @@ function clearIperfReport() {
     els.iperfReport.classList.add('hidden');
   }
   setIperfRunStatus('Idle', '');
-  setIperfStatus('Ready', 'ok');
 }
 
 // ── formatting ───────────────────────────────────────────────────────
@@ -15148,6 +16457,12 @@ function createHighlightWriteWrapper(origWrite) {
   var holdSince = 0;
   var CARRY_FLUSH_MS = 60;
   var CARRY_HOLD_MAX_MS = 400;
+  // Until this time an unterminated chunk is treated as the device echoing a
+  // keystroke and is written at once. Holding it for the carry timer delayed
+  // every typed character by ~60ms, and up to CARRY_HOLD_MAX_MS when the key
+  // happened to start a rule (`t` → timeout, `e` → ERROR, `l` → login:).
+  var interactiveUntil = 0;
+  var INTERACTIVE_ECHO_MS = 500;
 
   function visibleText(text) {
     return String(text || '').replace(ANSI_ANY_PATTERN, '');
@@ -15267,8 +16582,12 @@ function createHighlightWriteWrapper(origWrite) {
       carryOver = remainder;
     }
 
+    // Echo of a keystroke: a short chunk with no line terminator right after
+    // the user typed. Bulk output still keeps its tail for cross-chunk matching.
+    var echo = carryOver && Date.now() < interactiveUntil && !/[\r\n]/.test(String(data));
+
     // Safety: if carryOver grows excessively, force-flush it with this write
-    if (carryOver.length > 8192) {
+    if (echo || carryOver.length > 8192) {
       if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
       holdSince = 0;
       out += highlightLinePreserveSgr(carryOver);
@@ -15326,6 +16645,7 @@ function createHighlightWriteWrapper(origWrite) {
   }
 
   write.probexRawWrite = writeUnwrapped;
+  write.probexNoteInput = function() { interactiveUntil = Date.now() + INTERACTIVE_ECHO_MS; };
 
   return write;
 }
@@ -16658,6 +17978,9 @@ function analysisConsoleShowsText() {
 }
 
 function scheduleAnalysisRefresh() {
+  // The snapshot walks the whole scrollback. Its only consumers live in the
+  // dock, and opening the dock takes a fresh one, so skip it while shut.
+  if (!state.analysisDock.open) { return; }
   if (state.analysis.refreshTimer) { return; }
   state.analysis.refreshTimer = setTimeout(() => {
     state.analysis.refreshTimer = 0;
@@ -16666,39 +17989,125 @@ function scheduleAnalysisRefresh() {
   }, 120);
 }
 
+// Reads the logical line starting at `row` and what the analysis finds in it.
+function scanAnalysisLine(term, buffer, row, end) {
+  const start = row;
+  let line = '';
+  for (; row < end; row += 1) {
+    const wraps = row + 1 < end && buffer.getLine(row + 1)?.isWrapped;
+    line += buffer.getLine(row)?.translateToString(!wraps) || '';
+    if (!wraps) { break; }
+  }
+  const entry = { row: start, line, term, buffer };
+  const problems = ProbexAnalysis.matchProblems(line).map((problem) => ({ ...entry, ...problem }));
+  const markers = ProbexAnalysis.matchMarkers(line)
+    .map((marker) => ({ ...entry, ...marker, source: ProbexAnalysis.phaseLabel(marker.phase) }));
+  return { entry, problems, markers, next: row + 1 };
+}
+
+// Start row of the logical (possibly wrapped) line that contains `row`.
+function analysisLogicalLineStart(buffer, row) {
+  let start = Math.max(0, row);
+  while (start > 0 && buffer.getLine(start)?.isWrapped) { start -= 1; }
+  return start;
+}
+
+// Drops entries that scrolled out of the buffer and renumbers the rest. Each
+// list is in row order, so the dropped ones are a prefix.
+function shiftAnalysisRows(list, shift) {
+  let drop = 0;
+  while (drop < list.length && list[drop].row < shift) { drop += 1; }
+  if (drop) { list.splice(0, drop); }
+  for (const entry of list) { entry.row -= shift; }
+}
+
+function truncateAnalysisRows(list, fromRow) {
+  let keep = list.length;
+  while (keep > 0 && list[keep - 1].row >= fromRow) { keep -= 1; }
+  list.length = keep;
+}
+
+/**
+ * Re-scans only what can have changed since the last snapshot.
+ *
+ * Rows above the screen (`baseY`) are scrollback: escape sequences cannot
+ * rewrite them, so the lines, problems and markers found there are kept and
+ * only renumbered when xterm trims the top of a full scrollback. Walking the
+ * whole buffer on every refresh cost tens of milliseconds per 120ms tick with a
+ * full scrollback, which showed up as stutter while the dock was open.
+ *
+ * A marker pinned to the end of the cached region measures the trim. Anything
+ * that invalidates the cache -- another terminal or buffer (alt screen), a
+ * reflow on a width change, or a clear that disposes the marker -- falls back
+ * to a full scan.
+ */
 function refreshAnalysisSnapshot() {
   const analysis = state.analysis;
   const term = activeTerminalForJump();
   const buffer = term?.buffer?.active;
   analysis.term = term;
-  analysis.lines = [];
-  analysis.problems = [];
-  analysis.markers = [];
   const length = terminalLineCount(term);
-  if (length && typeof buffer?.getLine === 'function') {
-    const end = length;
-    for (let row = 0; row < end; row += 1) {
-      const start = row;
-      let line = '';
-      do {
-        const wraps = row + 1 < end && buffer.getLine(row + 1)?.isWrapped;
-        line += buffer.getLine(row)?.translateToString(!wraps) || '';
-        if (!wraps) { break; }
-        row += 1;
-      } while (row < end);
-      const entry = { row: start, line, term, buffer };
-      analysis.lines.push(entry);
-      for (const problem of ProbexAnalysis.matchProblems(line)) {
-        analysis.problems.push({ ...entry, ...problem });
+  const previous = analysis.scan;
+  analysis.scan = null;
+  if (!length || typeof buffer?.getLine !== 'function') {
+    previous?.anchor?.dispose?.();
+    analysis.lines = [];
+    analysis.problems = [];
+    analysis.markers = [];
+    updateAnalysisBadges();
+    return;
+  }
+  let from = 0;
+  if (previous && previous.term === term && previous.buffer === buffer && previous.cols === term.cols
+      && previous.anchor && !previous.anchor.isDisposed) {
+    const shift = previous.anchorRow - previous.anchor.line;
+    const kept = previous.stableEnd - shift;
+    if (shift >= 0 && kept > 0 && kept <= length) {
+      if (shift > 0) {
+        shiftAnalysisRows(analysis.lines, shift);
+        shiftAnalysisRows(analysis.problems, shift);
+        shiftAnalysisRows(analysis.markers, shift);
+        // The trim can cut a wrapped line in half; what is left of it now
+        // starts the buffer and reads as a line of its own.
+        if (buffer.getLine(0)?.isWrapped) {
+          const scanned = scanAnalysisLine(term, buffer, 0, length);
+          analysis.lines.unshift(scanned.entry);
+          analysis.problems.unshift(...scanned.problems);
+          analysis.markers.unshift(...scanned.markers);
+        }
       }
-      for (const marker of ProbexAnalysis.matchMarkers(line)) {
-        analysis.markers.push({ ...entry, ...marker, source: ProbexAnalysis.phaseLabel(marker.phase) });
-      }
+      // A taller window can pull scrollback rows back onto the screen.
+      from = Math.min(kept, analysisLogicalLineStart(buffer, buffer.baseY));
     }
-    const cursorRow = buffer.baseY + buffer.cursorY;
-    while (analysis.lines.length && analysis.lines.at(-1).row > cursorRow && !analysis.lines.at(-1).line) {
-      analysis.lines.pop();
-    }
+  }
+  previous?.anchor?.dispose?.();
+  if (from > 0) {
+    truncateAnalysisRows(analysis.lines, from);
+    truncateAnalysisRows(analysis.problems, from);
+    truncateAnalysisRows(analysis.markers, from);
+  } else {
+    analysis.lines = [];
+    analysis.problems = [];
+    analysis.markers = [];
+  }
+  for (let row = from; row < length;) {
+    const scanned = scanAnalysisLine(term, buffer, row, length);
+    analysis.lines.push(scanned.entry);
+    analysis.problems.push(...scanned.problems);
+    analysis.markers.push(...scanned.markers);
+    row = scanned.next;
+  }
+  const cursorRow = buffer.baseY + buffer.cursorY;
+  while (analysis.lines.length && analysis.lines.at(-1).row > cursorRow && !analysis.lines.at(-1).line) {
+    analysis.lines.pop();
+  }
+  const stableEnd = analysisLogicalLineStart(buffer, buffer.baseY);
+  const anchor = stableEnd > 0 && typeof term.registerMarker === 'function'
+    ? term.registerMarker(stableEnd - cursorRow) : null;
+  if (anchor && anchor.line === stableEnd) {
+    analysis.scan = { term, buffer, cols: term.cols, anchor, anchorRow: stableEnd, stableEnd };
+  } else {
+    anchor?.dispose?.();
   }
   updateAnalysisBadges();
 }
@@ -17130,7 +18539,7 @@ function getPaletteCommands() {
     { id: 'hex-mode', title: 'HEX Send Mode', description: 'Switch to hex command mode', action: () => setSendMode('hex') },
 
     // ── Data / Analysis ───────────────────────────────────────────────────
-    { id: 'capture', title: 'Capture Session Log', description: 'Save current buffer to file', action: () => void captureSessionLog() },
+    { id: 'capture', title: 'Start / Stop Capture', description: 'Record everything the active session receives to a .bin until stopped', action: () => void toggleActiveRecording() },
     { id: 'export-log', title: 'Export Terminal Log', description: 'Export terminal log to file', action: () => void exportTerminalLog() },
     { id: 'export-ai', title: 'Export AI Prompt File', description: 'Download markdown prompt for external AI', action: () => void exportAiPrompt() },
     { id: 'scan', title: 'Scan Log for Failures', description: 'Run pattern matching analysis', shortcut: 'Ctrl+Shift+S', action: () => void scanCurrentLog() },
@@ -17160,6 +18569,7 @@ function getPaletteCommands() {
 }
 
 function openCommandPalette() {
+  closeAppMenu();
   state.paletteOpen = true;
   state.paletteIndex = 0;
   els.paletteShell?.classList.remove('hidden');
@@ -20850,7 +22260,10 @@ function decodeSelected(text) {
 let decodePopupMode = '';
 let decodePopupPinned = false;
 let lastHoverToken = '';
+let lastDecodePointer = null;
 let decodePopupDrag = { active: false, startX: 0, startY: 0, origLeft: 0, origTop: 0 };
+const DECODE_POPUP_EDGE = 8;
+const DECODE_POPUP_GAP = 12;
 
 function buildDecodeResultHtml(results) {
   let html = '';
@@ -20864,6 +22277,24 @@ function buildDecodeResultHtml(results) {
   return html;
 }
 
+function clampDecodePopupPosition(left, top, popupW, popupH) {
+  const viewportW = Math.max(0, window.innerWidth || document.documentElement?.clientWidth || 0);
+  const viewportH = Math.max(0, window.innerHeight || document.documentElement?.clientHeight || 0);
+  const maxLeft = Math.max(DECODE_POPUP_EDGE, viewportW - popupW - DECODE_POPUP_EDGE);
+  const maxTop = Math.max(DECODE_POPUP_EDGE, viewportH - popupH - DECODE_POPUP_EDGE);
+  return {
+    left: Math.min(maxLeft, Math.max(DECODE_POPUP_EDGE, left)),
+    top: Math.min(maxTop, Math.max(DECODE_POPUP_EDGE, top)),
+  };
+}
+
+function positionDecodePopupAtPointer(x, y, popupW, popupH) {
+  let left = x + DECODE_POPUP_GAP;
+  let top = y - popupH - DECODE_POPUP_EDGE;
+  if (top < DECODE_POPUP_EDGE) { top = y + DECODE_POPUP_GAP; }
+  return clampDecodePopupPosition(left, top, popupW, popupH);
+}
+
 function showDecodePopup(results, x, y, mode) {
   if (!els.decodePopup || !els.decodePopupResults) { return; }
   els.decodePopupResults.innerHTML = buildDecodeResultHtml(results);
@@ -20871,18 +22302,9 @@ function showDecodePopup(results, x, y, mode) {
   els.decodePopup.style.display = 'block';
   decodePopupMode = mode || '';
 
-  const host = els.xtermHost || els.decodePopup.parentElement;
-  if (!host) { return; }
-  const hostRect = host.getBoundingClientRect();
   const popupW = els.decodePopup.offsetWidth || 220;
   const popupH = els.decodePopup.offsetHeight || 60;
-
-  let left = x - hostRect.left + 12;
-  let top = y - hostRect.top - popupH - 8;
-  if (top < 4) { top = y - hostRect.top + 12; }
-  if (left + popupW > hostRect.width - 4) { left = hostRect.width - popupW - 4; }
-  if (left < 4) { left = 4; }
-
+  const { left, top } = positionDecodePopupAtPointer(x, y, popupW, popupH);
   els.decodePopup.style.left = left + 'px';
   els.decodePopup.style.top = top + 'px';
 }
@@ -20965,6 +22387,11 @@ function getNumeralTokenAtMouse(event) {
 // ── Trigger functions ────────────────────────────────────────
 let hoverDecodeTimer = null;
 
+function rememberDecodePointer(event) {
+  if (!event || typeof event.clientX !== 'number' || typeof event.clientY !== 'number') { return; }
+  lastDecodePointer = { x: event.clientX, y: event.clientY };
+}
+
 function tryDecodeHover(event) {
   if (!state.decodeEnabled || !event) { return; }
   if (xterm && typeof xterm.hasSelection === 'function' && xterm.hasSelection()) { return; }
@@ -20972,6 +22399,10 @@ function tryDecodeHover(event) {
 
   hoverDecodeTimer = setTimeout(() => {
     hoverDecodeTimer = null;
+    // A double-click can start this timer before xterm has committed the
+    // selection. Re-check when it fires so the hover path cannot replace the
+    // selection popup after the user has already chosen that interaction.
+    if (xterm && typeof xterm.hasSelection === 'function' && xterm.hasSelection()) { return; }
     const token = getNumeralTokenAtMouse(event);
     if (!token) {
       if (decodePopupMode === 'hover') { hideDecodePopup(); }
@@ -20997,8 +22428,9 @@ function tryDecodeSelection(event) {
     if (!xterm || typeof xterm.getSelection !== 'function') { return; }
     const sel = xterm.getSelection();
     if (!sel || sel.trim().length === 0) { return; }
-    let point = event && typeof event.clientX === 'number'
+    const eventPoint = event && typeof event.clientX === 'number'
       ? { x: event.clientX, y: event.clientY } : null;
+    let point = eventPoint || lastDecodePointer;
     if (!point) {
       const el = els.xtermHost || document.body;
       const rect = el.getBoundingClientRect();
@@ -21050,12 +22482,16 @@ function bindDecodePopup() {
       tryDecodeHover(event);
     });
 
-    els.xtermHost.addEventListener('mouseleave', () => {
+    els.xtermHost.addEventListener('mousedown', rememberDecodePointer);
+
+    els.xtermHost.addEventListener('mouseleave', (event) => {
       if (hoverDecodeTimer) { clearTimeout(hoverDecodeTimer); hoverDecodeTimer = null; }
+      if (els.decodePopup?.contains(event.relatedTarget)) { return; }
       if (decodePopupMode === 'hover') { hideDecodePopup(); }
     });
 
     els.xtermHost.addEventListener('mouseup', (event) => {
+      rememberDecodePointer(event);
       tryDecodeSelection(event);
     });
   }
@@ -21093,11 +22529,19 @@ function bindDecodePopup() {
     els.decodePopupResults.addEventListener('click', handleDecodeCopyClick);
   }
 
+  // Hover popups live outside the terminal in the DOM, so moving onto the
+  // popup leaves the host. Once there, keep the popup alive until the pointer
+  // really leaves both surfaces; this is what makes pin, copy and drag usable.
+  els.decodePopup.addEventListener('mouseleave', (event) => {
+    if (decodePopupMode !== 'hover' || decodePopupPinned) { return; }
+    if (els.xtermHost?.contains(event.relatedTarget)) { return; }
+    hideDecodePopup();
+  });
+
   // ── Drag popup by header ──────────────────────────────────
   if (els.decodePopup) {
     const header = els.decodePopup.querySelector('.decode-popup-header');
     let dragRaf = null;
-    let dragHostRect = null;
     let dragPw = 220;
     let dragPh = 60;
 
@@ -21106,8 +22550,6 @@ function bindDecodePopup() {
         if (event.target.closest('button')) { return; }
         event.preventDefault();
         const popupRect = els.decodePopup.getBoundingClientRect();
-        const host = els.xtermHost || els.decodePopup.parentElement;
-        dragHostRect = host ? host.getBoundingClientRect() : { left: 0, top: 0, width: 9999, height: 9999 };
         dragPw = popupRect.width || 220;
         dragPh = popupRect.height || 60;
         decodePopupDrag.active = true;
@@ -21126,13 +22568,12 @@ function bindDecodePopup() {
         dragRaf = null;
         const dx = event.clientX - decodePopupDrag.startX;
         const dy = event.clientY - decodePopupDrag.startY;
-        const hr = dragHostRect;
-        let newLeft = decodePopupDrag.origLeft - hr.left + dx;
-        let newTop = decodePopupDrag.origTop - hr.top + dy;
-        if (newLeft < 4) { newLeft = 4; }
-        if (newTop < 4) { newTop = 4; }
-        if (newLeft + dragPw > hr.width - 4) { newLeft = hr.width - dragPw - 4; }
-        if (newTop + dragPh > hr.height - 4) { newTop = hr.height - dragPh - 4; }
+        const { left: newLeft, top: newTop } = clampDecodePopupPosition(
+          decodePopupDrag.origLeft + dx,
+          decodePopupDrag.origTop + dy,
+          dragPw,
+          dragPh,
+        );
         els.decodePopup.style.left = newLeft + 'px';
         els.decodePopup.style.top = newTop + 'px';
       });
