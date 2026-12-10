@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use once_cell::sync::Lazy;
+use regex::Regex;
 use serde_json::Value;
+
+use super::pyutil::py_strip;
 
 const QUECTEL_MODULES: &[(&str, &str)] = &[
     ("0x2C7C:0x0125", "Quectel EC20/EC25/EG25-G"),
@@ -53,6 +56,91 @@ const USB_UART_BRIDGES: &[(&str, &str)] = &[
 ];
 
 pub const DEVICE_MAP_FILE: &str = "serial-device-map.json";
+
+static MODULE_NAME: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(?:Quectel\s+)?((?:EC|EG|EP|EM|RG|RM|BG|BC|AG|SG|FC|UC|MC|AF|LG|SC)[0-9A-Z-]{2,})\b").expect("regex")
+});
+static MODULE_CORE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(?:EC|EG|EP|EM|RG|RM|BG|BC|AG|SG|FC|UC|MC|AF|LG|SC)[0-9A-Z-]{2,}\b")
+        .expect("regex")
+});
+static GENERIC_NAMES: Lazy<Vec<Regex>> = Lazy::new(|| {
+    [
+        r"(?i)^USB Composite Device$",
+        r"(?i)^Quectel USB (?:AT|DIAG|Modem) Port",
+        r"(?i)^Remote NDIS",
+        r"(?i)^Android ADB",
+    ]
+    .iter()
+    .map(|pattern| Regex::new(pattern).expect("regex"))
+    .collect()
+});
+static COMPOSITE_SUFFIX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)\s+USB\s+Composite\s+Device$").expect("regex"));
+static COM_NAME_SUFFIX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)\s+\(COM\d+\)$").expect("regex"));
+static EMPTY_PARENS: Lazy<Regex> = Lazy::new(|| Regex::new(r"[（(]\s*[）)]").expect("regex"));
+
+fn clean_windows_usb_module_name(name: &str) -> String {
+    let mut text = py_strip(name).to_string();
+    if text.is_empty() {
+        return String::new();
+    }
+    if text.contains(';') && text.starts_with('@') {
+        text = py_strip(text.rsplit(';').next().unwrap_or("")).to_string();
+    }
+    text = py_strip(&COMPOSITE_SUFFIX.replace(&text, "")).to_string();
+    py_strip(&COM_NAME_SUFFIX.replace(&text, "")).to_string()
+}
+
+fn looks_like_specific_module_name(name: &str) -> bool {
+    let text = py_strip(name);
+    if text.is_empty() || GENERIC_NAMES.iter().any(|pattern| pattern.is_match(text)) {
+        return false;
+    }
+    MODULE_CORE.is_match(text)
+}
+
+/// Every concrete module name in `name`, in first-seen order, without duplicates.
+///
+/// Windows sometimes puts the same module name in every function's friendly name
+/// while leaving the composite device itself generic. Keeping the full list here
+/// lets both the USB tree and port listing use the same extraction rules.
+pub fn module_names_from_text(name: &str) -> Vec<String> {
+    let text = clean_windows_usb_module_name(name);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for found in MODULE_NAME.captures_iter(&text) {
+        let name = py_strip(&found[1]).to_string();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// A concrete module name (`EC200A-EUAB`) in a device name, or `""`.
+pub fn specific_module_name_from_text(name: &str) -> String {
+    let text = clean_windows_usb_module_name(name);
+    if !looks_like_specific_module_name(&text) {
+        return String::new();
+    }
+    module_names_from_text(&text)
+        .into_iter()
+        .next()
+        .unwrap_or(text)
+}
+
+/// Remove a module name and the empty parentheses it leaves behind.
+pub fn remove_module_name(name: &str, module: &str) -> String {
+    if name.is_empty() || module.is_empty() {
+        return name.to_string();
+    }
+    let without = name.replace(module, "");
+    py_strip(&EMPTY_PARENS.replace_all(&without, "")).to_string()
+}
 
 fn builtin(key: &str) -> Option<&'static str> {
     QUECTEL_MODULES

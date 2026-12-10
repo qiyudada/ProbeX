@@ -18,9 +18,7 @@ use serde_json::{json, Value};
 
 use crate::export::{build_ai_prompt_from_log, PromptOptions};
 use crate::models::{LogRecord, SessionMetadata};
-use crate::observe::{
-    dry_run_summary, format_report_markdown, parse_observe_yaml_str, ObserveEngine, VerifyRunner,
-};
+use crate::observe::{format_report_markdown, parse_observe_yaml_str, ObserveEngine, VerifyRunner};
 use crate::patterns::LIVE_FAILURE_PATTERNS;
 use crate::sms::{decode_pdu, encode_pdu, parse_int_base0, SmsError};
 use crate::util::{
@@ -100,75 +98,6 @@ pub fn sms_decode(body: &Value) -> Result<Value, ProbeXError> {
 // ---------------------------------------------------------------------------
 // Observe
 // ---------------------------------------------------------------------------
-
-static YAML_PATTERN_LINE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"^-\s+pattern:\s*["']?(.+?)["']?\s*$"#).expect("re"));
-
-/// `POST /api/observe/parse-config` (`parseObserveConfig`).
-///
-/// `config_dir` is what the dry run reports as `Config dir:` (upstream: the
-/// throw-away temp directory holding `observe.yaml`); nothing is written.
-pub fn observe_parse_config(body: &Value, config_dir: &Path) -> Result<Value, ProbeXError> {
-    let yaml_text = string_or_empty(body, "yamlText");
-    if js_trim(&yaml_text).is_empty() {
-        return Err(ProbeXError::app("yamlText is empty"));
-    }
-    let display = config_dir.join("observe.yaml").display().to_string();
-    match parse_observe_yaml_str(&yaml_text, &display, config_dir.to_path_buf()) {
-        Ok(config) => {
-            let mut watch_items: Vec<Value> = config
-                .watch
-                .iter()
-                .map(|item| json!({"name": item.name, "pattern": item.pattern, "isRegex": item.is_regex}))
-                .collect();
-            if watch_items.is_empty() {
-                let first = yaml_text.split('\n').next().unwrap_or("");
-                watch_items.push(json!({
-                    "name": "from-yaml",
-                    "pattern": if first.is_empty() { ".*" } else { first },
-                    "isRegex": true,
-                }));
-            }
-            let assertions: Vec<Value> = config
-                .expect
-                .iter()
-                .map(|item| ("expect", item))
-                .chain(config.absence.iter().map(|item| ("absence", item)))
-                .map(|(kind, item)| json!({"type": kind, "pattern": item.pattern, "isRegex": item.is_regex}))
-                .collect();
-            let summary = dry_run_summary(&config);
-            Ok(json!({
-                "parsed": true,
-                "watchItems": watch_items,
-                "assertions": assertions,
-                "dryRunOutput": js_slice_prefix(&summary, 2000),
-            }))
-        }
-        Err(error) => {
-            let watch_items: Vec<Value> = js_split_lines(&yaml_text)
-                .into_iter()
-                .filter_map(|line| {
-                    YAML_PATTERN_LINE
-                        .captures(js_trim(line))
-                        .map(|caps| caps[1].to_string())
-                })
-                .map(|pattern| json!({"name": pattern, "pattern": pattern, "isRegex": false}))
-                .collect();
-            if watch_items.is_empty() {
-                return Err(ProbeXError::app(format!(
-                    "Failed to parse observe config: Config error: {}",
-                    error.message
-                )));
-            }
-            Ok(json!({
-                "parsed": true,
-                "watchItems": watch_items,
-                "assertions": [],
-                "dryRunOutput": "",
-            }))
-        }
-    }
-}
 
 /// `POST /api/observe/run` (`runObserve`).
 ///

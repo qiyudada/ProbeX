@@ -45,6 +45,37 @@ function quickCommandHarness() {
   return probe;
 }
 
+test('quick command groups normalize and move as complete category order', () => {
+  const probe = quickCommandHarness();
+  try {
+    assert.deepEqual(
+      Array.from(probe.call('qcNormalizeGroupOrder', ['linux', 'bogus', 'linux'])),
+      ['linux', 'at', 'custom'],
+    );
+    assert.deepEqual(
+      Array.from(probe.call('qcMoveGroupInOrder', ['at', 'linux', 'custom'], 'custom', 'at', false)),
+      ['custom', 'at', 'linux'],
+    );
+    assert.deepEqual(
+      Array.from(probe.call('qcMoveGroupInOrder', ['at', 'linux', 'custom'], 'at', 'linux', true)),
+      ['linux', 'at', 'custom'],
+    );
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('the quick command group order is carried into saved settings', () => {
+  const probe = quickCommandHarness();
+  try {
+    probe.read("state.quickCommandGroupOrder = ['linux', 'custom', 'at']");
+    const settings = probe.call('readAppSettings');
+    assert.deepEqual(Array.from(settings.quickCommandGroupOrder), ['linux', 'custom', 'at']);
+  } finally {
+    probe.cleanup();
+  }
+});
+
 test('a new quick command can omit its display name', async () => {
   const probe = quickCommandHarness();
   try {

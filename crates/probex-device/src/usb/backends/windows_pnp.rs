@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use crate::usb::compositions::{
     load_compositions, lookup_composition, CompositionTable, ModuleComposition,
 };
+use crate::usb::device_types::{module_names_from_text, remove_module_name};
 use crate::usb::model::{self as m, UsbNode, UsbTree};
 use crate::usb::pyutil::{py_str, py_strip, py_truthy};
 use crate::usb::roles::{classify_interface, InterfaceFacts, InterfaceRole};
@@ -42,12 +43,16 @@ static SUBCLASS: Lazy<Regex> =
 static PROT: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)Prot_([0-9A-F]{2})").expect("regex"));
 static LOCATION: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)Port_#(\d+)\.Hub_#(\d+)").expect("regex"));
+static LOCATION_PATH_PORT: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)#USB\((\d+)\)").expect("regex"));
 static COM_SUFFIX: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\s*\(COM\d+\)\s*$").expect("regex"));
 static COM_NAME: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^COM\d+$").expect("regex"));
 static COM_IN_NAME: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\((COM\d+)\)").expect("regex"));
 static MI_SUFFIX: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)&MI_[0-9A-F]{2}").expect("regex"));
 static REV_SUFFIX: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)&REV_[0-9A-F]{4}").expect("regex"));
 static DIGITS: Lazy<Regex> = Lazy::new(|| Regex::new(r"\d+").expect("regex"));
+static COMPACT_USB_PATH: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)^(?:usb)?\d+(?:[-.]\d+)*$").expect("regex"));
 
 const HUB_CLASS: i64 = 0x09;
 const ROOT_HUB_PREFIX: &str = "USB\\ROOT_HUB";
@@ -60,10 +65,33 @@ const HUB_IDS: [&str; 3] = ["USB20_HUB", "USB30_HUB", "ROOT_HUB"];
 /// `hardware_ids`, `compatible_ids`.
 pub type PnpItem = Map<String, Value>;
 
+/// One real hub port from the Windows USB hub IOCTL. `connected` distinguishes a
+/// present device from the empty ports shown in a usbtree-style topology.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubPortFact {
+    pub hub_id: String,
+    pub number: i64,
+    pub connected: bool,
+    pub speed: String,
+}
+
 /// Build the tree from the PnP database. `include_descriptors` is accepted and
 /// ignored -- the platform has none to give.
 pub fn collect_tree(_include_descriptors: bool) -> UsbTree {
-    collect_tree_from(enumerate_usb_items())
+    let result = enumerate_usb_items();
+    #[cfg(windows)]
+    let hub_ports = result
+        .as_ref()
+        .ok()
+        .map(|items| native::hub_port_facts(items))
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let tree = collect_tree_from(result);
+    #[cfg(windows)]
+    let mut tree = collect_tree_from(result);
+    #[cfg(windows)]
+    apply_hub_port_facts(&mut tree, &hub_ports);
+    tree
 }
 
 /// The tree for an enumeration outcome; pure, so the degradation paths are testable.
@@ -325,13 +353,15 @@ pub fn build_hosts_with(items: &[PnpItem], compositions: &CompositionTable) -> V
         if node.kind == m::DEVICE && node.children.iter().any(|c| c.kind == m::INTERFACE) {
             node.roles.clear();
         }
+        lift_composite_module_names(&mut node);
         node
     }
 
     let mut hosts = Vec::new();
-    for root in roots {
+    for (root_index, root) in roots.into_iter().enumerate() {
         let mut node = assemble(&root, &mut nodes, &children);
         aggregate_tty(&mut node);
+        assign_usb_paths(&mut node, None, root_index as i64 + 1);
         if node.kind == m::HOST {
             for child in &mut node.children {
                 label_root_hub(child);
@@ -344,6 +374,263 @@ pub fn build_hosts_with(items: &[PnpItem], compositions: &CompositionTable) -> V
     hosts
 }
 
+/// Fill in the compact Windows display path (`1-9-3-2`) when LocationPaths did
+/// not provide one. The tree already carries the parent chain and each device's
+/// port number, so this is deterministic and testable off-Windows.
+fn assign_usb_paths(node: &mut UsbNode, parent_path: Option<&str>, fallback_bus: i64) {
+    if node.kind == m::HOST {
+        for child in &mut node.children {
+            assign_usb_paths(child, None, fallback_bus);
+        }
+        return;
+    }
+
+    let is_root_hub = node.kind == m::HUB && parent_path.is_none();
+    if is_root_hub {
+        node.usb_path = format!("usb{fallback_bus}");
+    } else if node.kind == m::INTERFACE {
+        if let Some(parent_path) = parent_path {
+            node.usb_path = parent_path.to_string();
+        }
+    } else if let (Some(parent_path), Some(port)) = (parent_path, node.port_number) {
+        node.usb_path = if let Some(bus) = parent_path.strip_prefix("usb") {
+            format!("{bus}-{port}")
+        } else {
+            format!("{parent_path}-{port}")
+        };
+    }
+
+    let child_parent = Some(node.usb_path.as_str());
+    for child in &mut node.children {
+        assign_usb_paths(child, child_parent, fallback_bus);
+    }
+}
+
+fn location_ports(item: &PnpItem) -> Vec<i64> {
+    let paths = text(item, "location_paths");
+    let first = paths.split_whitespace().next().unwrap_or("");
+    LOCATION_PATH_PORT
+        .captures_iter(first)
+        .filter_map(|found| found[1].parse().ok())
+        .collect()
+}
+
+fn local_usb_path(item: &PnpItem, instance: &str) -> String {
+    let bus = digits(&text(item, "bus_number")).unwrap_or(1);
+    let ports = location_ports(item);
+    if ports.is_empty() {
+        if instance.to_uppercase().starts_with(ROOT_HUB_PREFIX) {
+            return format!("usb{bus}");
+        }
+        return instance.to_string();
+    }
+    format!(
+        "{bus}-{}",
+        ports
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join("-")
+    )
+}
+
+/// Insert explicit port nodes under every hub and decorate them with the real
+/// connection state and link speed from the hub IOCTLs. Connected children move
+/// under their physical port; empty ports remain visible with their compact path.
+pub fn apply_hub_port_facts(tree: &mut UsbTree, facts: &[HubPortFact]) {
+    for host in &mut tree.hosts {
+        apply_hub_port_facts_to_node(host, facts);
+    }
+}
+
+fn apply_hub_port_facts_to_node(node: &mut UsbNode, facts: &[HubPortFact]) {
+    let mut hub_facts: Vec<&HubPortFact> = facts
+        .iter()
+        .filter(|fact| fact.hub_id.eq_ignore_ascii_case(&node.id))
+        .collect();
+    hub_facts.sort_by_key(|fact| fact.number);
+
+    if node.kind == m::HUB && !hub_facts.is_empty() {
+        let old_children = std::mem::take(&mut node.children);
+        let mut matched: HashMap<i64, Vec<UsbNode>> = HashMap::new();
+        let mut unmatched = Vec::new();
+        for child in old_children {
+            if let Some(port) = child
+                .port_number
+                .filter(|port| hub_facts.iter().any(|fact| fact.number == *port))
+            {
+                matched.entry(port).or_default().push(child);
+            } else {
+                unmatched.push(child);
+            }
+        }
+
+        let mut ports = Vec::new();
+        for fact in hub_facts {
+            let path = if let Some(bus) = node.usb_path.strip_prefix("usb") {
+                format!("{bus}-{}", fact.number)
+            } else if COMPACT_USB_PATH.is_match(&node.usb_path) {
+                format!("{}-{}", node.usb_path, fact.number)
+            } else {
+                String::new()
+            };
+            let mut port = UsbNode::new(
+                format!("{}#port-{}", node.id, fact.number),
+                m::PORT,
+                format!("端口 {}", fact.number),
+            );
+            port.usb_path = path;
+            port.port_number = Some(fact.number);
+            port.speed = fact.speed.clone();
+            port.state = if fact.connected || matched.contains_key(&fact.number) {
+                "connected".to_string()
+            } else {
+                "empty".to_string()
+            };
+            port.children = matched.remove(&fact.number).unwrap_or_default();
+            for child in &mut port.children {
+                if child.speed.is_empty() {
+                    child.speed = port.speed.clone();
+                }
+            }
+            port.tty = union_tty(&port.children);
+            ports.push(port);
+        }
+        node.children = ports;
+        node.children.extend(unmatched);
+    }
+
+    for child in &mut node.children {
+        apply_hub_port_facts_to_node(child, facts);
+    }
+}
+
+fn union_tty(nodes: &[UsbNode]) -> Vec<String> {
+    let mut ttys = Vec::new();
+    for node in nodes {
+        for tty in &node.tty {
+            if !ttys.contains(tty) {
+                ttys.push(tty.clone());
+            }
+        }
+    }
+    ttys
+}
+
+/// Windows often leaves the `usbccgp` container named "USB Composite Device"
+/// while putting the actual module name in parentheses on every child function.
+/// Move that name to the container so it is shown once, at the level a reader
+/// treats as the physical module, and remove the repeated copies beneath it.
+fn lift_composite_module_names(node: &mut UsbNode) {
+    if node.kind != m::DEVICE || !node.children.iter().any(|child| child.kind == m::INTERFACE) {
+        return;
+    }
+
+    let mut modules = Vec::new();
+    for child in &node.children {
+        collect_module_names(child, &mut modules);
+    }
+    if modules.is_empty() {
+        return;
+    }
+
+    if node.label.to_lowercase().contains("usb composite device") {
+        let mut parts = Vec::new();
+        push_unique(&mut parts, &node.manufacturer);
+        let mut brands = Vec::new();
+        for child in &node.children {
+            collect_known_brands(child, &mut brands);
+        }
+        for brand in brands {
+            push_unique(&mut parts, &brand);
+        }
+        for module in &modules {
+            push_unique(&mut parts, module);
+        }
+        push_unique(&mut parts, "USB Composite Device");
+        node.label = parts.join(" ");
+    } else {
+        let missing: Vec<String> = modules
+            .iter()
+            .filter(|module| !node.label.contains(module.as_str()))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            node.label = format!("{}（{}）", node.label, missing.join(" / "));
+        }
+    }
+
+    let product_names_module = modules
+        .iter()
+        .all(|module| node.product.contains(module.as_str()));
+    if node.product.is_empty() || !product_names_module {
+        node.product = modules.join(" / ");
+    }
+
+    for child in &mut node.children {
+        strip_module_names(child, &modules);
+    }
+}
+
+fn push_unique(parts: &mut Vec<String>, value: &str) {
+    let value = py_strip(value);
+    if !value.is_empty() && !parts.iter().any(|seen| seen.eq_ignore_ascii_case(value)) {
+        parts.push(value.to_string());
+    }
+}
+
+fn collect_known_brands(node: &UsbNode, out: &mut Vec<String>) {
+    const BRANDS: [&str; 10] = [
+        "Quectel",
+        "Fibocom",
+        "Thales",
+        "Telit",
+        "Sierra Wireless",
+        "u-blox",
+        "MeiG",
+        "Huawei",
+        "ZTE",
+        "Anysmart",
+    ];
+    let text = format!("{} {} {}", node.label, node.product, node.manufacturer);
+    for brand in BRANDS {
+        if text.to_lowercase().contains(&brand.to_lowercase())
+            && !out.iter().any(|seen| seen.eq_ignore_ascii_case(brand))
+        {
+            out.push(brand.to_string());
+        }
+    }
+    for child in &node.children {
+        collect_known_brands(child, out);
+    }
+}
+
+fn collect_module_names(node: &UsbNode, out: &mut Vec<String>) {
+    for text in [&node.label, &node.product] {
+        for module in module_names_from_text(text) {
+            if !out
+                .iter()
+                .any(|seen: &String| seen.eq_ignore_ascii_case(&module))
+            {
+                out.push(module);
+            }
+        }
+    }
+    for child in &node.children {
+        collect_module_names(child, out);
+    }
+}
+
+fn strip_module_names(node: &mut UsbNode, modules: &[String]) {
+    for module in modules {
+        node.label = remove_module_name(&node.label, module);
+        node.product = remove_module_name(&node.product, module);
+    }
+    for child in &mut node.children {
+        strip_module_names(child, modules);
+    }
+}
+
 fn build_node(item: &PnpItem, compositions: &CompositionTable) -> UsbNode {
     let instance = instance_id(item);
     let number = interface_number(item);
@@ -353,30 +640,33 @@ fn build_node(item: &PnpItem, compositions: &CompositionTable) -> UsbNode {
     let name = display_name(item);
 
     let (kind, label) = if is_host_controller(item) {
-        (
-            m::HOST,
-            if name.is_empty() {
-                instance.clone()
-            } else {
-                name.clone()
-            },
-        )
+        let description = text(item, "device_desc");
+        let label = if name.is_empty() {
+            instance.clone()
+        } else if description.is_empty()
+            || name.to_lowercase().contains(&description.to_lowercase())
+        {
+            name.clone()
+        } else {
+            format!("{name} - {description}")
+        };
+        (m::HOST, label)
     } else if let Some(number) = number {
         let label = if name.is_empty() {
             format!("接口 {number}")
         } else {
-            format!("接口 {number}（{name}）")
+            name.clone()
         };
         (m::INTERFACE, label)
     } else if hub {
-        (m::HUB, device_label(item, &name, &instance))
+        (m::HUB, hub_label(item, &name, &instance))
     } else {
         (m::DEVICE, device_label(item, &name, &instance))
     };
 
     let host = kind == m::HOST;
     let mut node = UsbNode::new(instance.clone(), kind, label);
-    node.usb_path = instance.clone();
+    node.usb_path = local_usb_path(item, &instance);
     node.bus = digits(&text(item, "bus_number"));
     node.address = digits(&text(item, "address"));
     node.port_number = port_number(item);
@@ -415,6 +705,23 @@ fn build_node(item: &PnpItem, compositions: &CompositionTable) -> UsbNode {
         )];
     }
     node
+}
+
+fn hub_label(item: &PnpItem, name: &str, instance: &str) -> String {
+    if instance.to_uppercase().starts_with(ROOT_HUB_PREFIX) {
+        return device_label(item, name, instance);
+    }
+    let reported = text(item, "bus_reported");
+    let manufacturer = text(item, "manufacturer");
+    if reported.is_empty()
+        || manufacturer.is_empty()
+        || reported
+            .to_lowercase()
+            .contains(&manufacturer.to_lowercase())
+    {
+        return device_label(item, name, instance);
+    }
+    format!("{manufacturer} {reported}")
 }
 
 /// A device's or hub's label: the Windows name, plus the product string the device
@@ -487,7 +794,9 @@ fn label_root_hub(root: &mut UsbNode) {
     if root.kind != m::HUB || root.children.is_empty() {
         return;
     }
-    root.label = format!("根集线器 {}", root.label);
+    if !root.label.contains("根集线器") && !root.label.to_lowercase().contains("root hub") {
+        root.label = format!("根集线器 {}", root.label);
+    }
 }
 
 fn completeness_warnings(items: &[PnpItem]) -> Vec<String> {
@@ -556,25 +865,39 @@ pub(crate) mod native {
     use serde_json::{json, Value};
     use windows_sys::core::GUID;
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-        CM_Get_DevNode_Status, CM_Get_Device_IDW, CM_Get_Parent, SetupDiClassGuidsFromNameW,
+        CM_Get_DevNode_Status, CM_Get_Device_IDW, CM_Get_Device_Interface_ListW,
+        CM_Get_Device_Interface_List_SizeW, CM_Get_Parent, SetupDiClassGuidsFromNameW,
         SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
         SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW,
         SetupDiGetDeviceRegistryPropertyW, SetupDiOpenDevRegKey, SetupDiOpenDeviceInfoW,
-        CR_SUCCESS, DICS_FLAG_GLOBAL, DIGCF_ALLCLASSES, DIGCF_PRESENT, DIREG_DEV, DN_HAS_PROBLEM,
-        HDEVINFO, SP_DEVINFO_DATA,
+        CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CR_SUCCESS, DICS_FLAG_GLOBAL, DIGCF_ALLCLASSES,
+        DIGCF_PRESENT, DIREG_DEV, DN_HAS_PROBLEM, HDEVINFO, SP_DEVINFO_DATA,
     };
     use windows_sys::Win32::Devices::Properties::{
         DEVPKEY_Device_Address, DEVPKEY_Device_BusNumber, DEVPKEY_Device_BusReportedDeviceDesc,
         DEVPKEY_Device_Class, DEVPKEY_Device_CompatibleIds, DEVPKEY_Device_DeviceDesc,
         DEVPKEY_Device_DriverDesc, DEVPKEY_Device_FriendlyName, DEVPKEY_Device_HardwareIds,
-        DEVPKEY_Device_LocationInfo, DEVPKEY_Device_Manufacturer, DEVPKEY_Device_Parent,
-        DEVPKEY_Device_Service, DEVPROPKEY, DEVPROPTYPE, DEVPROP_TYPE_STRING,
-        DEVPROP_TYPE_STRING_LIST, DEVPROP_TYPE_UINT32,
+        DEVPKEY_Device_LocationInfo, DEVPKEY_Device_LocationPaths, DEVPKEY_Device_Manufacturer,
+        DEVPKEY_Device_Parent, DEVPKEY_Device_Service, DEVPROPKEY, DEVPROPTYPE,
+        DEVPROP_TYPE_STRING, DEVPROP_TYPE_STRING_LIST, DEVPROP_TYPE_UINT32,
     };
-    use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Devices::Usb::{
+        DeviceConnected, UsbFullSpeed, UsbHighSpeed, UsbLowSpeed, UsbSuperSpeed,
+        GUID_DEVINTERFACE_USB_HUB, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,
+        IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2, IOCTL_USB_GET_NODE_INFORMATION,
+        USB_NODE_CONNECTION_INFORMATION_EX, USB_NODE_CONNECTION_INFORMATION_EX_V2,
+        USB_NODE_INFORMATION,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
     use windows_sys::Win32::System::Registry::{RegCloseKey, RegQueryValueExW, HKEY, KEY_READ};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
 
-    use super::PnpItem;
+    use super::{HubPortFact, PnpItem};
 
     pub(crate) fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -842,6 +1165,233 @@ pub(crate) mod native {
         guids
     }
 
+    struct HubHandle(HANDLE);
+
+    impl Drop for HubHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from CreateFileW and is closed exactly once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn open_hub(instance_id: &str) -> Option<HubHandle> {
+        let instance = wide(instance_id);
+        let mut length = 0u32;
+        // SAFETY: the GUID and NUL-terminated instance id are valid for the call.
+        let result = unsafe {
+            CM_Get_Device_Interface_List_SizeW(
+                &mut length,
+                &GUID_DEVINTERFACE_USB_HUB,
+                instance.as_ptr(),
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+            )
+        };
+        if result != CR_SUCCESS || length == 0 {
+            return None;
+        }
+        let mut interfaces = vec![0u16; length as usize];
+        // SAFETY: the output buffer has `length` UTF-16 units as requested.
+        let result = unsafe {
+            CM_Get_Device_Interface_ListW(
+                &GUID_DEVINTERFACE_USB_HUB,
+                instance.as_ptr(),
+                interfaces.as_mut_ptr(),
+                length,
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+            )
+        };
+        if result != CR_SUCCESS || interfaces.first().copied().unwrap_or(0) == 0 {
+            return None;
+        }
+        // SAFETY: the interface path points at the first NUL-terminated entry.
+        let handle = unsafe {
+            CreateFileW(
+                interfaces.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                0,
+            )
+        };
+        (handle != INVALID_HANDLE_VALUE && handle != 0).then_some(HubHandle(handle))
+    }
+
+    fn hub_port_count(hub: &HubHandle) -> Option<u32> {
+        // SAFETY: USB_NODE_INFORMATION is plain data and is fully overwritten by
+        // the IOCTL on success. The returned count is copied before the union is
+        // accessed again.
+        let mut info: USB_NODE_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut returned = 0u32;
+        // SAFETY: input and output both point at a valid USB_NODE_INFORMATION.
+        let ok = unsafe {
+            DeviceIoControl(
+                hub.0,
+                IOCTL_USB_GET_NODE_INFORMATION,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of_val(&info) as u32,
+                &mut info as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of_val(&info) as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: a successful GET_NODE_INFORMATION populated the HubInformation arm.
+        let hub_info = unsafe { info.u.HubInformation };
+        Some(hub_info.HubDescriptor.bNumberOfPorts as u32)
+    }
+
+    fn speed_mbps(speed: u8) -> String {
+        let value = speed as i32;
+        if value == UsbLowSpeed {
+            "1.5"
+        } else if value == UsbFullSpeed {
+            "12"
+        } else if value == UsbHighSpeed {
+            "480"
+        } else if value == UsbSuperSpeed {
+            "5000"
+        } else {
+            ""
+        }
+        .to_string()
+    }
+
+    fn hub_default_speed(item: &PnpItem) -> String {
+        let text = format!(
+            "{} {} {}",
+            super::text(item, "friendly"),
+            super::text(item, "bus_reported"),
+            super::text(item, "compatible_ids")
+        )
+        .to_lowercase();
+        if text.contains("usb30") || text.contains("usb 3") || text.contains("usb3.") {
+            "5000"
+        } else {
+            "480"
+        }
+        .to_string()
+    }
+
+    fn port_connection(hub: &HubHandle, number: u32, fallback_speed: &str) -> (bool, String) {
+        // SAFETY: the IOCTL fills the structure for the requested port index.
+        let mut info: USB_NODE_CONNECTION_INFORMATION_EX = unsafe { std::mem::zeroed() };
+        info.ConnectionIndex = number;
+        let mut returned = 0u32;
+        // SAFETY: input and output both point at a valid connection structure.
+        let ok = unsafe {
+            DeviceIoControl(
+                hub.0,
+                IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of_val(&info) as u32,
+                &mut info as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of_val(&info) as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        // Copy packed fields out before deriving a value from them. An empty
+        // root-hub port can make the EX query fail; V2 below may still report
+        // which protocol families the port supports.
+        let connected = ok != 0 && info.ConnectionStatus == DeviceConnected;
+        let speed = if ok != 0 {
+            speed_mbps(info.Speed)
+        } else {
+            String::new()
+        };
+
+        // V2 distinguishes SuperSpeed links and also exposes protocol support for
+        // an empty port, which is what lets untouched root-hub ports keep their
+        // SS/HS prefix in the tree.
+        const USB110: u32 = 0x01;
+        const USB200: u32 = 0x02;
+        const USB300: u32 = 0x04;
+        const OPERATING_SS_OR_HIGHER: u32 = 0x01;
+        const OPERATING_SS_PLUS: u32 = 0x04;
+        // SAFETY: the IOCTL fills the V2 structure on success.
+        let mut v2: USB_NODE_CONNECTION_INFORMATION_EX_V2 = unsafe { std::mem::zeroed() };
+        v2.ConnectionIndex = number;
+        v2.Length = std::mem::size_of_val(&v2) as u32;
+        v2.SupportedUsbProtocols.ul = USB110 | USB200 | USB300;
+        let mut returned = 0u32;
+        // SAFETY: input and output both point at a valid V2 structure.
+        let ok = unsafe {
+            DeviceIoControl(
+                hub.0,
+                IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2,
+                &v2 as *const _ as *const std::ffi::c_void,
+                std::mem::size_of_val(&v2) as u32,
+                &mut v2 as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of_val(&v2) as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            // SAFETY: both fields are plain u32 members of a populated packed struct/union.
+            let protocols = unsafe { v2.SupportedUsbProtocols.ul };
+            let flags = unsafe { v2.Flags.ul };
+            if flags & OPERATING_SS_PLUS != 0 {
+                return (connected, "10000".to_string());
+            }
+            if flags & OPERATING_SS_OR_HIGHER != 0 || speed == "5000" {
+                return (connected, "5000".to_string());
+            }
+            if connected && !speed.is_empty() {
+                return (connected, speed);
+            }
+            if protocols & USB300 != 0 {
+                return (connected, "5000".to_string());
+            }
+            if protocols & USB200 != 0 {
+                return (connected, "480".to_string());
+            }
+            if protocols & USB110 != 0 {
+                return (connected, "12".to_string());
+            }
+        }
+        (
+            connected,
+            if speed.is_empty() {
+                fallback_speed.to_string()
+            } else {
+                speed
+            },
+        )
+    }
+
+    pub(crate) fn hub_port_facts(items: &[PnpItem]) -> Vec<HubPortFact> {
+        let mut facts = Vec::new();
+        for item in items {
+            if !super::is_hub(item) {
+                continue;
+            }
+            let hub_id = super::instance_id(item);
+            let Some(handle) = open_hub(&hub_id) else {
+                continue;
+            };
+            let Some(count) = hub_port_count(&handle) else {
+                continue;
+            };
+            let fallback = hub_default_speed(item);
+            for number in 1..=count {
+                let (connected, speed) = port_connection(&handle, number, &fallback);
+                facts.push(HubPortFact {
+                    hub_id: hub_id.clone(),
+                    number: number as i64,
+                    connected,
+                    speed,
+                });
+            }
+        }
+        facts
+    }
+
     /// One record per present device under `enumerator`, keyed like the PowerShell
     /// query (plus `class` and `name`, which the module-name lookup reads).
     pub fn enumerate(enumerator: &str) -> Result<Vec<PnpItem>, String> {
@@ -855,7 +1405,7 @@ pub(crate) mod native {
             let mut item = PnpItem::new();
             item.insert("instance_id".into(), json!(instance));
             item.insert("status".into(), json!(status(data.DevInst)));
-            let props: [(&str, &DEVPROPKEY); 12] = [
+            let props: [(&str, &DEVPROPKEY); 13] = [
                 ("service", &DEVPKEY_Device_Service),
                 ("friendly", &DEVPKEY_Device_FriendlyName),
                 ("bus_reported", &DEVPKEY_Device_BusReportedDeviceDesc),
@@ -863,6 +1413,7 @@ pub(crate) mod native {
                 ("manufacturer", &DEVPKEY_Device_Manufacturer),
                 ("driver_desc", &DEVPKEY_Device_DriverDesc),
                 ("location", &DEVPKEY_Device_LocationInfo),
+                ("location_paths", &DEVPKEY_Device_LocationPaths),
                 ("address", &DEVPKEY_Device_Address),
                 ("bus_number", &DEVPKEY_Device_BusNumber),
                 ("parent", &DEVPKEY_Device_Parent),

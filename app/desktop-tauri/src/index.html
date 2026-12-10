@@ -84,6 +84,8 @@
       <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
       <symbol id="i-backspace" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M10 5a2 2 0 0 0-1.34.52l-6.33 5.74a1 1 0 0 0 0 1.48l6.33 5.74A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z"/><path d="m12 9 6 6M18 9l-6 6"/></g></symbol>
       <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/></symbol>
+      <!-- Six-dot drag handle for reorderable groups and rows. -->
+      <symbol id="i-grip-vertical" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.4" fill="currentColor" stroke="none"/></symbol>
       <symbol id="i-panel-right" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></symbol>
       <symbol id="i-book" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></g></symbol>
       <symbol id="i-send" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M14.5 21.7a.5.5 0 0 0 .94-.03l6.5-19a.5.5 0 0 0-.63-.63l-19 6.5a.5.5 0 0 0-.03.94l7.93 3.18a2 2 0 0 1 1.11 1.11z"/><path d="m21.85 2.15-10.94 10.94"/></g></symbol>
@@ -94,6 +96,7 @@
       <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></symbol>
       <symbol id="i-scan" viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2"/><path d="M16 4h2a2 2 0 0 1 2 2v2"/><path d="M20 16v2a2 2 0 0 1-2 2h-2"/><path d="M8 20H6a2 2 0 0 1-2-2v-2"/></symbol>
       <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5.2l3.4 1.9"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.6 2.9 8.1 7 10 4.1-1.9 7-5.4 7-10V6z"/><path d="m9.5 12 1.6 1.6 3.6-3.8"/></symbol>
       <symbol id="i-radio" viewBox="0 0 24 24"><g transform="translate(12 12) scale(0.9) translate(-12 -12)" stroke-width="2.222"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.2 19.1 19.1"/></g></symbol>
       <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1"/></symbol>
       <!-- The USB trident, for the device-tree mode. Drawn here rather than
@@ -218,12 +221,6 @@
           <div class="session-ctrl-cards" id="session-ctrl-cards">
             <div class="empty-note">No active sessions.<br>Connect a device to see controls.</div>
           </div>
-          <div class="global-actions" id="global-actions">
-            <div class="global-actions-divider"><span>Global Actions</span></div>
-            <div class="action-grid action-grid-global">
-              <button id="close-session" class="action-btn action-neutral">Close</button>
-            </div>
-          </div>
           </div>
         </section>
 
@@ -300,9 +297,7 @@
           <div id="track-hits" class="track-hits"></div>
           <div class="log-monitor-actions-row">
             <button id="log-monitor-clear" class="action-btn action-small action-neutral">Clear All</button>
-            <button id="log-monitor-load-observe" class="action-btn action-small action-neutral">Load Observe…</button>
           </div>
-          <input id="observe-file-input" type="file" accept=".yaml,.yml" hidden>
           <input id="config-file-input" type="file" accept=".json,application/json" hidden>
           </div>
         </section>
@@ -376,7 +371,7 @@
       <!-- data-active-tab starts on the mode the app opens in, so the matching
            .header-context-group is visible on first paint instead of waiting
            for setActiveTab to run at the end of boot. -->
-      <main class="workspace" data-active-tab="home">
+      <main class="workspace" data-active-tab="home" data-toolset-back="false">
         <header class="workspace-header">
           <!-- One box for the whole workspace, and the only one on this line:
                the active mode's name, then whatever that mode contributes.
@@ -407,9 +402,9 @@
                    buttons right. -->
               <span id="scan-result" class="info-copy info-copy-sm"></span>
               <span class="terminal-head-actions">
-                <button id="clear-line-selection-head" class="icon-btn clear-range-btn has-label hidden" title="Clear line selection"><svg class="icon"><use href="#i-backspace"/></svg>Clear</button>
-                <button id="copy-terminal-log" class="icon-btn copy-log-btn has-label" title="Copy log (selected range or full)"><svg class="icon"><use href="#i-copy"/></svg>Copy</button>
-                <button id="export-terminal-log" class="icon-btn export-log-btn has-label" title="Export log"><svg class="icon"><use href="#i-export"/></svg>Export</button>
+                <button id="clear-line-selection-head" class="icon-btn clear-range-btn hidden" title="Clear line selection" aria-label="Clear line selection"><svg class="icon"><use href="#i-backspace"/></svg></button>
+                <button id="copy-terminal-log" class="icon-btn copy-log-btn" title="Copy log (selected range or full)" aria-label="Copy log (selected range or full)"><svg class="icon"><use href="#i-copy"/></svg></button>
+                <button id="export-terminal-log" class="icon-btn export-log-btn" title="Export log" aria-label="Export log"><svg class="icon"><use href="#i-export"/></svg></button>
               </span>
             </div>
 
@@ -459,13 +454,14 @@
           </div>
 
           <div class="header-toolbar" id="header-toolbar">
-            <button type="button" class="at-status-pill" id="at-status-pill" title="AT Panel Off" aria-pressed="false">AT<span class="at-dot"></span></button>
-            <button type="button" id="terminal-timestamp-toggle" class="icon-btn has-label" title="Show serial timestamps" aria-label="Show serial timestamps" aria-pressed="false"><svg class="icon"><use href="#i-clock"/></svg>Timestamp</button>
+            <button type="button" class="icon-btn at-status-btn" id="at-status-pill" title="AT Panel Off" aria-label="AT Panel Off" aria-pressed="false"><svg class="icon"><use href="#i-usb-at"/></svg><span class="at-dot" aria-hidden="true"></span></button>
+            <button type="button" id="terminal-timestamp-toggle" class="icon-btn" title="Show serial timestamps" aria-label="Show serial timestamps" aria-pressed="false"><svg class="icon"><use href="#i-clock"/></svg></button>
+            <button type="button" id="terminal-log-shield-toggle" class="icon-btn terminal-log-shield-btn is-active" title="Hold kernel logs while a full-screen terminal app is open" aria-label="Hold kernel logs while a full-screen terminal app is open" aria-pressed="true"><svg class="icon"><use href="#i-shield"/></svg><span id="terminal-log-shield-count" class="terminal-log-shield-count hidden" aria-hidden="true"></span></button>
 
-            <button id="decode-toggle" class="icon-btn has-label" title="Toggle numeral decode (hover/select)"><svg class="icon"><use href="#i-swap"/></svg>Decode</button>
+            <button id="decode-toggle" class="icon-btn" title="Toggle numeral decode (hover/select)" aria-label="Toggle numeral decode (hover/select)" aria-pressed="false"><svg class="icon"><use href="#i-swap"/></svg></button>
 
             <div class="header-overflow">
-              <button class="icon-btn header-more-btn" id="header-more-btn" title="More actions"><svg class="icon"><use href="#i-more"/></svg></button>
+              <button class="icon-btn header-more-btn" id="header-more-btn" title="More actions" aria-label="More actions"><svg class="icon"><use href="#i-more"/></svg></button>
               <div class="header-overflow-menu hidden" id="header-overflow-menu">
                 <button id="header-clear-terminal" class="menu-item">Clear Terminal</button>
                 <button id="header-clear-range" class="menu-item hidden" data-menu-clear-range>Clear Range</button>
@@ -477,7 +473,7 @@
               </div>
             </div>
 
-            <button id="header-ai-panel-btn" class="icon-btn" title="Toggle AI Panel"><svg class="icon"><use href="#i-panel-right"/></svg></button>
+            <button id="header-ai-panel-btn" class="icon-btn" title="Toggle AI Panel" aria-label="Toggle AI Panel"><svg class="icon"><use href="#i-panel-right"/></svg></button>
           </div>
         </header>
 
@@ -602,7 +598,7 @@
                 <div class="terminal-live-body">
                   <pre id="xterm-line-numbers" class="xterm-line-numbers" aria-hidden="true"></pre>
                   <div id="xterm-host" class="xterm-host has-markers">
-                    <div id="track-rail" class="track-rail hidden" role="group" aria-label="Log Monitor markers" aria-hidden="true"></div>
+                    <div id="track-rail" class="track-rail hidden" role="group" aria-label="Terminal markers across the full log" aria-hidden="true"></div>
                     <div id="line-jump-marker" class="line-jump-marker hidden" aria-hidden="true"></div>
                     <!-- Go to line: floated over the terminal's top-left corner,
                          anchored to the host so it needs no coordinate math. -->
@@ -942,6 +938,25 @@
                 </div>
 
                 <div id="iperf-output-column" class="iperf-column iperf-output-column">
+                  <!-- iperf3's own console, mirrored: everything it prints on
+                       stdout and stderr, as it arrives. It leads the output
+                       column so the run can be watched before reading the
+                       finished report below. -->
+                  <div id="iperf-live-output-card" class="iperf-card">
+                    <div class="file-xfer-card-head">
+                      <span class="section-label">Live output</span>
+                      <span id="iperf-console-meta" class="info-copy info-copy-sm">iperf3 stdout / stderr</span>
+                      <span class="iperf-head-actions">
+                        <label class="toggle-label iperf-toggle"><input id="iperf-console-follow" type="checkbox" checked> Follow</label>
+                        <button id="iperf-console-copy" class="icon-btn" type="button" title="Copy output"><svg class="icon"><use href="#i-copy"/></svg></button>
+                        <button id="iperf-console-clear" class="action-btn action-small action-neutral" type="button">Clear</button>
+                      </span>
+                    </div>
+                    <div class="file-xfer-card-body">
+                      <pre id="iperf-console" class="iperf-console" tabindex="0">Output of the next run appears here.</pre>
+                    </div>
+                  </div>
+
                   <!-- Result: KPI tiles, both flows, the interval chart, the
                        findings. One card, read top to bottom, because the
                        numbers and what they mean belong together. -->
@@ -999,23 +1014,6 @@
                     </div>
                   </div>
 
-                  <!-- iperf3's own console, mirrored: everything it prints on
-                       stdout and stderr, as it arrives. -->
-                  <div class="iperf-card">
-                    <div class="file-xfer-card-head">
-                      <span class="section-label">Live output</span>
-                      <span id="iperf-console-meta" class="info-copy info-copy-sm">iperf3 stdout / stderr</span>
-                      <span class="iperf-head-actions">
-                        <label class="toggle-label iperf-toggle"><input id="iperf-console-follow" type="checkbox" checked> Follow</label>
-                        <button id="iperf-console-copy" class="icon-btn" type="button" title="Copy output"><svg class="icon"><use href="#i-copy"/></svg></button>
-                        <button id="iperf-console-clear" class="action-btn action-small action-neutral" type="button">Clear</button>
-                      </span>
-                    </div>
-                    <div class="file-xfer-card-body">
-                      <pre id="iperf-console" class="iperf-console" tabindex="0">Output of the next run appears here.</pre>
-                    </div>
-                  </div>
-
                   <!-- Imported results: the same analyzer, for a test run by
                        someone else's tool. Kept out of the way of the live flow. -->
                   <details class="iperf-card iperf-details iperf-import">
@@ -1047,7 +1045,7 @@
                 <div class="sms-pdu-card-body">
                   <label class="sms-field">
                     <span>Destination Number (DA)</span>
-                    <input id="sms-encode-da" class="compact-input" type="text" placeholder="+8613800138000">
+                    <input id="sms-encode-da" class="compact-input" type="text" placeholder="Enter destination number">
                   </label>
                   <label class="sms-field">
                     <span>Message Text</span>
@@ -1589,7 +1587,8 @@
               aria-controls="track-rail" aria-pressed="true"
               title="Hide terminal markers (0 Log Monitor hits)">Markers 0</button>
       <span class="status-item" id="footer-mode">Text</span>
-      <span class="status-item" id="footer-platform">Linux</span>
+      <!-- Replaced at boot from window.probexDesktop.platform; never hardcode the host OS. -->
+      <span class="status-item" id="footer-platform">Desktop</span>
       <!-- Filled from window.probexDesktop.appVersion on boot; never hardcode. -->
       <span class="status-item" id="footer-version">v—</span>
     </footer>
@@ -1599,6 +1598,35 @@
         <input id="palette-input" class="palette-input" type="text" placeholder="Type a command…">
         <div id="palette-list" class="palette-list"></div>
         <div class="palette-hint">Enter: run • Esc: close • ↑/↓: navigate</div>
+      </div>
+    </div>
+
+    <!-- Device output can outrun the configured scrollback. This dialog gets the
+         user's export decision before the reserved buffer is exhausted. -->
+    <div id="terminal-buffer-overflow-modal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-labelledby="terminal-buffer-overflow-title">
+      <div class="settings-window buffer-overflow-window">
+        <div class="settings-window-head">
+          <div>
+            <span class="section-label">Terminal Buffer</span>
+            <div id="terminal-buffer-overflow-title" class="settings-window-title">Buffer limit reached</div>
+          </div>
+        </div>
+        <div class="buffer-overflow-body">
+          <p id="terminal-buffer-overflow-message" class="buffer-overflow-message"></p>
+          <div class="buffer-overflow-stats">
+            <div><span>Port</span><strong id="terminal-buffer-overflow-port">—</strong></div>
+            <div><span>Buffered lines</span><strong id="terminal-buffer-overflow-lines">—</strong></div>
+            <div><span>Configured limit</span><strong id="terminal-buffer-overflow-limit">—</strong></div>
+            <div><span>Reserved buffer</span><strong id="terminal-buffer-overflow-reserve">—</strong></div>
+          </div>
+        </div>
+        <div class="ns-footer">
+          <span id="terminal-buffer-overflow-countdown" class="buffer-overflow-countdown" aria-live="polite"></span>
+          <span class="ns-footer-actions">
+            <button id="terminal-buffer-overflow-clear" class="toolbar-btn" type="button">Clear without export</button>
+            <button id="terminal-buffer-overflow-export" class="action-btn action-primary" type="button">Export log &amp; clear</button>
+          </span>
+        </div>
       </div>
     </div>
 
@@ -1644,7 +1672,7 @@
                   <div class="settings-row">
                     <div class="settings-row-text">
                       <label for="setting-terminal-markers-visible" class="settings-row-title">Show terminal markers</label>
-                      <div id="setting-terminal-markers-description" class="settings-row-desc">Show manual marks and Log Monitor hits in the terminal's right-side marker rail. On by default. Changes apply immediately and are remembered for next launch; the status bar's Markers button controls the same setting.</div>
+                      <div id="setting-terminal-markers-description" class="settings-row-desc">Show manual marks and Log Monitor hits across the terminal's full retained log in the right-side marker rail. Markers stay visible when their line scrolls away; click one to jump to it. On by default. Changes apply immediately and are remembered for next launch; the status bar's Markers button controls the same setting.</div>
                     </div>
                     <div class="settings-row-control">
                       <input id="setting-terminal-markers-visible" type="checkbox" checked aria-describedby="setting-terminal-markers-description">
@@ -1733,11 +1761,32 @@
                   <div class="settings-row">
                     <div class="settings-row-text">
                       <div id="setting-scrollback-label" class="settings-row-title">Scrollback</div>
-                      <div id="setting-scrollback-description" class="settings-row-desc">About <span id="setting-scrollback-memory">70</span> MB per terminal (estimate; varies with terminal width and content). Applies to new and open terminals immediately. Export long logs to a file.</div>
+                      <div id="setting-scrollback-description" class="settings-row-desc">About <span id="setting-scrollback-memory">210</span> MB per terminal (estimate; varies with terminal width and content). Applies to new and open terminals immediately. When the limit is reached, a reserved buffer keeps output flowing while probeX asks you to export; after 60 seconds it clears and resets line numbers.</div>
                     </div>
                     <div class="settings-row-control settings-scrollback-control">
-                      <input id="setting-scrollback" type="range" value="10000" min="1000" max="200000" step="1" aria-labelledby="setting-scrollback-label" aria-describedby="setting-scrollback-description" aria-valuetext="10,000 lines">
-                      <output id="setting-scrollback-lines" for="setting-scrollback">10,000 lines</output>
+                      <input id="setting-scrollback" type="range" value="30000" min="1000" max="200000" step="1" aria-labelledby="setting-scrollback-label" aria-describedby="setting-scrollback-description" aria-valuetext="30,000 lines">
+                      <output id="setting-scrollback-lines" for="setting-scrollback">30,000 lines</output>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-group settings-card" data-settings-group="capture-recording">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-capture-recording">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Capture Recording</span>
+                  </button>
+                </div>
+                <div id="settings-group-capture-recording" class="settings-group-body">
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <label for="setting-recording-max-mb" class="settings-row-title">Maximum capture file size</label>
+                      <div id="setting-recording-max-description" class="settings-row-desc">Stops and seals the .bin automatically at this size. Applies to new captures and prevents an unattended recording from growing without bound.</div>
+                    </div>
+                    <div class="settings-row-control settings-recording-limit-control">
+                      <input id="setting-recording-max-mb" class="compact-input settings-recording-limit-input" type="number" value="512" min="16" max="4096" step="16" aria-describedby="setting-recording-max-description">
+                      <span class="settings-row-suffix">MB</span>
                     </div>
                   </div>
                 </div>
@@ -2127,7 +2176,10 @@
 
         <!-- Serial config (shown when Serial tab active) -->
         <div id="ns-serial-fields" class="ns-type-fields">
-        <div class="ns-section-label">Available Ports</div>
+        <div class="ns-ports-head">
+          <div class="ns-section-label">Available Ports</div>
+          <div id="ns-port-legend" class="ns-port-legend hidden" aria-label="Port roles"></div>
+        </div>
         <div id="ns-port-list" class="ns-port-list">
           <div class="ns-loading">Scanning…</div>
         </div>
@@ -2386,6 +2438,10 @@
       <button class="qc-menu-item" data-qc-action="edit"><svg class="icon"><use href="#i-pencil"/></svg>Edit</button>
       <button class="qc-menu-item" data-qc-action="delete"><svg class="icon"><use href="#i-trash"/></svg>Delete</button>
     </div>
+
+    <!-- App-wide right-click menu. This replaces WebView2's browser context
+         menu so the shell keeps one visual language on every host platform. -->
+    <div id="app-context-menu" class="app-context-menu hidden" role="menu" aria-label="Context menu"></div>
 
     <!-- File explorer: "Open with" context menu -->
     <div id="file-context-menu" class="file-context-menu hidden" role="menu"></div>

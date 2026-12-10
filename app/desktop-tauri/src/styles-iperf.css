@@ -375,7 +375,7 @@
     align-items: start;
   }
 
-  .iperf-output-column.has-live-monitor .iperf-result-card {
+  .iperf-output-column.has-live-monitor #iperf-live-output-card {
     grid-column: 1;
     grid-row: 1;
   }
@@ -387,9 +387,17 @@
     grid-row: 1;
   }
 
-  .iperf-output-column.has-live-monitor > .iperf-card:not(.iperf-result-card):not(#iperf-monitor-card),
+  /* The report follows the live stream. It spans the full width once the
+     monitor has finished occupying the top-right slot. */
+  .iperf-output-column.has-live-monitor .iperf-result-card {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .iperf-output-column.has-live-monitor > .iperf-card:not(#iperf-live-output-card):not(.iperf-result-card):not(#iperf-monitor-card),
   .iperf-output-column.has-live-monitor > .iperf-import {
     grid-column: 1 / -1;
+    grid-row: 3;
   }
 }
 

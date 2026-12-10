@@ -17,6 +17,7 @@ use serde_json::{json, Map, Value};
 
 use super::backends::linux_sysfs::{file_name, realpath};
 use super::device_types::lookup_device_name;
+pub use super::device_types::specific_module_name_from_text;
 use super::model::UsbTree;
 use super::tree::port_usb_info;
 
@@ -928,28 +929,6 @@ pub fn parse_windows_location_information(location_info: &str) -> Option<String>
 
 pub const QUECTEL_USB_VID: &str = "2C7C";
 
-static MODULE_NAME: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\b(?:Quectel\s+)?((?:EC|EG|EP|EM|RG|RM|BG|BC|AG|SG|FC|UC|MC|AF|LG|SC)[0-9A-Z-]{2,})\b").expect("regex")
-});
-static MODULE_CORE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\b(?:EC|EG|EP|EM|RG|RM|BG|BC|AG|SG|FC|UC|MC|AF|LG|SC)[0-9A-Z-]{2,}\b")
-        .expect("regex")
-});
-static GENERIC_NAMES: Lazy<Vec<Regex>> = Lazy::new(|| {
-    [
-        r"(?i)^USB Composite Device$",
-        r"(?i)^Quectel USB (?:AT|DIAG|Modem) Port",
-        r"(?i)^Remote NDIS",
-        r"(?i)^Android ADB",
-    ]
-    .iter()
-    .map(|pattern| Regex::new(pattern).expect("regex"))
-    .collect()
-});
-static COMPOSITE_SUFFIX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\s+USB\s+Composite\s+Device$").expect("regex"));
-static COM_NAME_SUFFIX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\s+\(COM\d+\)$").expect("regex"));
 static INSTANCE_TOKEN: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:SER=)?([0-9A-F]+&[0-9A-F]+&[0-9A-F]+(?:&[0-9A-F]+)?)").expect("regex")
 });
@@ -982,18 +961,6 @@ fn windows_usb_instance_tokens(serial_number: &str, hwid: &str) -> Vec<String> {
     tokens
 }
 
-fn clean_windows_usb_module_name(name: &str) -> String {
-    let mut text = super::pyutil::py_strip(name).to_string();
-    if text.is_empty() {
-        return String::new();
-    }
-    if text.contains(';') && text.starts_with('@') {
-        text = super::pyutil::py_strip(text.rsplit(';').next().unwrap_or("")).to_string();
-    }
-    text = super::pyutil::py_strip(&COMPOSITE_SUFFIX.replace(&text, "")).to_string();
-    super::pyutil::py_strip(&COM_NAME_SUFFIX.replace(&text, "")).to_string()
-}
-
 fn windows_usb_device_names(item: &HashMap<String, String>) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for key in [
@@ -1003,32 +970,13 @@ fn windows_usb_device_names(item: &HashMap<String, String>) -> Vec<String> {
         "device_desc",
         "manufacturer",
     ] {
-        let name = clean_windows_usb_module_name(item.get(key).map(String::as_str).unwrap_or(""));
+        let name =
+            super::pyutil::py_strip(item.get(key).map(String::as_str).unwrap_or("")).to_string();
         if !name.is_empty() && !names.contains(&name) {
             names.push(name);
         }
     }
     names
-}
-
-fn looks_like_specific_module_name(name: &str) -> bool {
-    let text = super::pyutil::py_strip(name);
-    if text.is_empty() || GENERIC_NAMES.iter().any(|pattern| pattern.is_match(text)) {
-        return false;
-    }
-    MODULE_CORE.is_match(text)
-}
-
-/// A concrete Quectel module name (`EC200A-EUAB`) in a device name, or `""`.
-pub fn specific_module_name_from_text(name: &str) -> String {
-    let text = clean_windows_usb_module_name(name);
-    if !looks_like_specific_module_name(&text) {
-        return String::new();
-    }
-    match MODULE_NAME.captures(&text) {
-        Some(found) => super::pyutil::py_strip(&found[1]).to_string(),
-        None => text,
-    }
 }
 
 /// Best-effort module name for a USB composite device instance.

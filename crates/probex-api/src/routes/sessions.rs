@@ -268,9 +268,14 @@ pub async fn recordings(State(state): State<ApiState>) -> Response {
     ok(json!({ "recordings": state.service.recordings() }))
 }
 
-/// `POST /api/recordings` `{ sessionId }` — record the session's stream to a `.bin`.
+/// `POST /api/recordings` `{ sessionId, maxBytes? }` — record the session's
+/// stream to a `.bin`, sealing it automatically at the optional byte ceiling.
 pub async fn start_recording(State(state): State<ApiState>, JsonBody(body): JsonBody) -> ApiResult {
-    Ok(ok(state.service.start_recording(&s(&body, "sessionId"))?))
+    let max_bytes = body.get("maxBytes").and_then(Value::as_u64);
+    Ok(ok(state.service.start_recording_with_limit(
+        &s(&body, "sessionId"),
+        max_bytes,
+    )?))
 }
 
 pub async fn stop_recording(State(state): State<ApiState>, Path(id): Path<String>) -> ApiResult {

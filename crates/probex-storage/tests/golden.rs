@@ -15,21 +15,36 @@ fn golden() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/golden.json");
     let mut fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     fixture["defaultProfileText"] = json!(with_timestamp_setting(
-        fixture["defaultProfileText"].as_str().unwrap()
+        fixture["defaultProfileText"].as_str().unwrap(),
+        None,
+        true,
     ));
-    for key in ["profiles", "applies"] {
-        for case in fixture[key].as_array_mut().unwrap() {
-            if let Some(text) = case["text"].as_str() {
-                case["text"] = json!(with_timestamp_setting(text));
-            }
+    for case in fixture["profiles"].as_array_mut().unwrap() {
+        if let Some(text) = case["text"].as_str() {
+            case["text"] = json!(with_timestamp_setting(
+                text,
+                Some(case["inputText"].as_str().unwrap()),
+                true,
+            ));
+        }
+    }
+    for case in fixture["applies"].as_array_mut().unwrap() {
+        if let Some(text) = case["text"].as_str() {
+            case["text"] = json!(with_timestamp_setting(text, None, false));
         }
     }
     fixture
 }
 
-// The golden files predate the desktop timestamp setting; keep comparing every
-// legacy field while adding the new default to the expected profile.
-fn with_timestamp_setting(text: &str) -> String {
+// The golden files predate several desktop settings and the 30,000-line
+// scrollback default. Keep comparing every legacy field while projecting those
+// intentional changes onto the expected profile. A supplied input lets us tell
+// an omitted/invalid scrollback from a user who explicitly saved 10,000.
+fn with_timestamp_setting(
+    text: &str,
+    input_text: Option<&str>,
+    project_scrollback_default: bool,
+) -> String {
     let mut value: Value = serde_json::from_str(text).unwrap();
     let profile = if value.get("profile").is_some() {
         &mut value["profile"]
@@ -43,9 +58,29 @@ fn with_timestamp_setting(text: &str) -> String {
         settings.insert(key, entry);
         if is_anchor {
             settings.insert("terminalTimestamps".into(), json!(false));
+            settings.insert(
+                "recordingMaxMb".into(),
+                json!(profile::DEFAULT_RECORDING_MAX_MB),
+            );
         }
     }
+    if project_scrollback_default && input_text.is_none_or(uses_default_scrollback) {
+        profile["settings"]["scrollback"] = json!(profile::DEFAULT_WEBVIEW_SCROLLBACK);
+    }
     stringify_pretty(&value)
+}
+
+fn uses_default_scrollback(input_text: &str) -> bool {
+    let input: Value = serde_json::from_str(input_text).unwrap();
+    match input
+        .get("settings")
+        .and_then(|settings| settings.get("scrollback"))
+    {
+        Some(value) => {
+            profile::clamp_scrollback(Some(value)) == profile::DEFAULT_WEBVIEW_SCROLLBACK
+        }
+        None => true,
+    }
 }
 
 fn parse(text: &Value) -> Value {
@@ -91,6 +126,28 @@ fn default_profile_matches() {
         stringify_pretty(&profile::default_profile()),
         g["defaultProfileText"].as_str().unwrap()
     );
+}
+
+#[test]
+fn quick_command_group_order_is_normalized_and_round_trips() {
+    let input = json!({
+        "settings": {
+            "quickCommandGroupOrder": [" Linux ", "bogus", "linux", "custom"]
+        }
+    });
+    let sanitized = profile::sanitize_profile(&input).unwrap();
+    assert_eq!(
+        sanitized["settings"]["quickCommandGroupOrder"],
+        json!(["linux", "custom", "at"])
+    );
+
+    let dir = scratch("quick-command-group-order");
+    std::fs::write(
+        dir.join(profile::PROFILE_FILE),
+        stringify_pretty(&sanitized),
+    )
+    .unwrap();
+    assert_eq!(profile::read_profile(&dir), sanitized);
 }
 
 #[test]

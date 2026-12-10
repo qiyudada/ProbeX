@@ -1,7 +1,9 @@
 const assert = require('assert/strict');
+const fs = require('fs');
+const path = require('path');
 const test = require('node:test');
 
-const { bootRenderer } = require('./helpers/boot-renderer.js');
+const { bootRenderer, appRoot } = require('./helpers/boot-renderer.js');
 
 // Session Controls' Capture records to a .bin in the backend from Start to
 // Stop, so the card has to show the running numbers and a Stop for it -- and
@@ -60,6 +62,83 @@ test('without a capture the card offers Start Capture', async () => {
   }
 });
 
+test('every open session gets its own capture control', async () => {
+  const { probe, cards } = bootCards();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const second = { ...serial, sessionId: 'sess_2', port: 'COM300' };
+    probe.read(`state.sessionId = 'sess_1'; state.recordings = [];`);
+    probe.call('renderSessionControls', [serial, second]);
+    const html = cards.innerHTML;
+    assert.match(html, /data-device-sid="sess_1"/);
+    assert.match(html, /data-device-sid="sess_2"/);
+    assert.match(html, /data-device-sid="sess_1"[^>]*>[\s\S]*?action-record-start/);
+    assert.match(html, /data-device-sid="sess_2"[^>]*>[\s\S]*?action-record-start/);
+    assert.match(html, /COM299/);
+    assert.match(html, /COM300/);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('starting a capture sends the configured file-size ceiling', async () => {
+  const { probe } = bootCards();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.read(`state.profile.settings.recordingMaxMb = 128; state.recordings = [];`);
+    const calls = [];
+    probe.sandbox.requestJson = async (url, options) => {
+      calls.push({ url, options: structuredClone(options || {}) });
+      if (url === '/api/recordings' && options?.method === 'POST') {
+        return recording({ maxBytes: 128 * 1024 * 1024 });
+      }
+      if (url === '/api/recordings') return { recordings: [] };
+      return {};
+    };
+    await probe.call('startRecording', 'sess_1');
+    const start = calls.find((call) => call.options.method === 'POST');
+    assert.deepEqual(start.options.body, { sessionId: 'sess_1', maxBytes: 128 * 1024 * 1024 });
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('the size ceiling is configurable and Global Actions is gone', () => {
+  const html = fs.readFileSync(path.join(appRoot, 'index.html'), 'utf8');
+  assert.match(html, /id="setting-recording-max-mb"[^>]+min="16"[^>]+max="4096"/);
+  assert.match(html, /Maximum capture file size/);
+  assert.doesNotMatch(html, /Global Actions/);
+  assert.doesNotMatch(html, /id="global-actions"/);
+  assert.doesNotMatch(html, /id="close-session"/);
+});
+
+test('the recording-size setting clamps, persists, and round-trips through app settings', async () => {
+  const handlers = {};
+  const input = {
+    value: '512',
+    addEventListener(event, handler) { handlers[event] = handler; },
+  };
+  const probe = bootRenderer({ elements: { 'setting-recording-max-mb': () => input } });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    let saves = 0;
+    probe.sandbox.saveProfile = async () => { saves += 1; };
+    probe.call('applyAppSettings', { recordingMaxMb: 128 });
+    assert.equal(input.value, '128');
+    assert.equal(probe.call('readAppSettings').recordingMaxMb, 128);
+    assert.equal(saves, 0, 'loading the profile must not write it back');
+
+    input.value = '99999';
+    handlers.change();
+    assert.equal(input.value, '4096');
+    assert.equal(probe.read('state.profile.settings.recordingMaxMb'), 4096);
+    assert.equal(probe.call('readAppSettings').recordingMaxMb, 4096);
+    assert.equal(saves, 1);
+  } finally {
+    probe.cleanup();
+  }
+});
+
 test('a capture waiting for its dropped port keeps a Stop button with no session selected', async () => {
   const { probe, cards } = bootCards();
   try {
@@ -72,6 +151,24 @@ test('a capture waiting for its dropped port keeps a Stop button with no session
     assert.match(html, /Waiting for device/);
     assert.match(html, /2 reconnects/);
     assert.match(html, /action-record-stop[^>]*data-recording-id="rec_1"/);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('an automatic size-limit stop is shown as a saved result with Start available again', async () => {
+  const { probe, cards } = bootCards();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const stopped = recording({
+      state: 'stopped', sessionId: null, stoppedBy: 'size_limit',
+      maxBytes: 128 * 1024 * 1024, bytes: 128 * 1024 * 1024,
+    });
+    probe.read(`state.sessionId = 'sess_1'; state.recordings = []; state.recordingResults = { COM299: ${JSON.stringify(stopped)} };`);
+    probe.call('renderSessionControls', [serial]);
+    assert.match(cards.innerHTML, /Size Limit Reached/);
+    assert.match(cards.innerHTML, /limit 128\.0 MB/);
+    assert.match(cards.innerHTML, /action-record-start/);
   } finally {
     probe.cleanup();
   }

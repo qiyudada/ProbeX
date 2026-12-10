@@ -85,6 +85,104 @@ test('the new-session picker lists attached modules that have no serial port', (
   }
 });
 
+test('the new-session picker groups ownership, orders AT before DIAG, and never duplicates a port', () => {
+  const probe = boot();
+  try {
+    probe.sandbox.__ports = [
+      {
+        device: 'COM8', tree_group: 'EC200A-CNAA @ USB 1-2', role: 'at', roleLabel: 'AT',
+        roleConfidence: 'high', displayName: 'Quectel AT Port', usb: { usb_path: '1-2', vid_pid: '2c7c:6005' },
+      },
+      {
+        device: 'COM7', tree_group: 'EC200A-CNAA @ USB 1-2', role: 'diag', roleLabel: 'DIAG',
+        roleConfidence: 'high', displayName: 'Quectel DIAG Port', usb: { usb_path: '1-2', vid_pid: '2c7c:6005' },
+      },
+      {
+        device: 'COM9', tree_group: 'RG255AA-CN @ USB 1-3', role: 'serial', roleLabel: 'SERIAL',
+        roleConfidence: 'high', displayName: 'Quectel Serial Port', usb: { usb_path: '1-3', vid_pid: '2c7c:600c' },
+      },
+    ];
+    probe.read(`
+      nsModal.portList = { innerHTML: '', children: [], appendChild(c) { this.children.push(c); } };
+      nsModal.portLegend = { innerHTML: '', hidden: true, classList: { toggle(name, value) { this.hidden = value; } } };
+      nsModal.ports = __ports;
+      nsModal.groups = [
+        { name: 'EC200A-CNAA @ USB 1-2', ports: [__ports[0], __ports[1]] },
+        { name: 'EC200A-CNAA @ USB 1-2', ports: [__ports[0]] },
+        { name: 'Other Serial Ports', ports: [__ports[0]] }
+      ];
+      nsModal.devicesWithoutPorts = [];
+      nsModal.selectedPort = 'COM8';
+    `);
+    probe.read(`(() => {
+      const original = document.createElement;
+      document.createElement = () => ({ className: '', innerHTML: '', setAttribute() {}, addEventListener() {} });
+      try { renderModalPorts(); } finally { document.createElement = original; }
+    })()`);
+
+    const legend = probe.read('nsModal.portLegend.innerHTML');
+    assert.match(legend, /usb-ico is-at[^]*AT/);
+    assert.match(legend, /usb-ico is-diag[^]*DIAG/);
+
+    const rendered = probe.read('nsModal.portList.children.map((c) => c.className + " " + c.innerHTML).join("\\n")');
+    assert.match(rendered, /ns-port-group-head[^]*usb-ico is-module[^]*EC200A-CNAA @ USB 1-2[^]*2/);
+    // AT comes first inside the module, and the duplicated group entries do not repeat COM8.
+    assert.ok(rendered.indexOf('COM8') < rendered.indexOf('COM7'));
+    assert.equal(rendered.match(/COM8/g).length, 1);
+    assert.equal(rendered.match(/>EC200A-CNAA @ USB 1-2</g).length, 1);
+    assert.match(rendered, /ns-port-item ns-port-role-at is-selected[^]*usb-ico is-at[^]*AT/);
+    assert.match(rendered, /ns-port-item ns-port-role-diag[^]*usb-ico is-diag[^]*DIAG/);
+    // A port omitted from the backend group list still rejoins the module named by tree_group.
+    assert.match(rendered, /RG255AA-CN @ USB 1-3/);
+    assert.match(rendered, /COM9/);
+    assert.match(rendered, /AT ×1 · DIAG ×1 · USB 1-2 · 2c7c:6005/);
+    assert.deepEqual(probe.failures, []);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('the new-session picker renders generic USB serial functions as debug ports', () => {
+  const probe = boot();
+  try {
+    probe.sandbox.__ports = [
+      {
+        device: 'COM41', tree_group: 'Module A @ USB 2-1', role: 'debug', roleLabel: 'DEBUG',
+        roleConfidence: 'medium', roleBasis: ['Windows 设备友好名="USB Serial"'],
+        displayName: 'USB Serial', usb: { usb_path: '2-1', vid_pid: '2c7c:6005' },
+      },
+      {
+        device: 'COM42', tree_group: 'Module B @ USB 2-2', role: 'debug', roleLabel: 'DEBUG',
+        roleConfidence: 'medium', roleBasis: ['Windows 设备友好名="USB Single Serial"'],
+        displayName: 'USB Single Serial', usb: { usb_path: '2-2', vid_pid: '2c7c:600c' },
+      },
+    ];
+    probe.read(`
+      nsModal.portList = { innerHTML: '', children: [], appendChild(c) { this.children.push(c); } };
+      nsModal.portLegend = { innerHTML: '', hidden: true, classList: { toggle(name, value) { this.hidden = value; } } };
+      nsModal.ports = __ports;
+      nsModal.groups = [{ name: 'Module A @ USB 2-1', ports: [__ports[0]] }, { name: 'Module B @ USB 2-2', ports: [__ports[1]] }];
+      nsModal.devicesWithoutPorts = [];
+      nsModal.selectedPort = '';
+    `);
+    probe.read(`(() => {
+      const original = document.createElement;
+      document.createElement = () => ({ className: '', innerHTML: '', setAttribute() {}, addEventListener() {} });
+      try { renderModalPorts(); } finally { document.createElement = original; }
+    })()`);
+
+    const rendered = probe.read('nsModal.portList.children.map((c) => c.className + " " + c.innerHTML).join("\\n")');
+    assert.match(rendered, /COM41/);
+    assert.match(rendered, /COM42/);
+    assert.match(rendered, /ns-port-item ns-port-role-debug/);
+    assert.match(rendered, /ns-port-badge-debug[^]*DEBUG/);
+    assert.doesNotMatch(rendered, /ns-port-role-at|ns-port-badge-at/);
+    assert.deepEqual(probe.failures, []);
+  } finally {
+    probe.cleanup();
+  }
+});
+
 test('a hot-plug rescans the port list only when the usb signature moves', async () => {
   const probe = bootRenderer();
   try {
@@ -183,6 +281,44 @@ test('the topology lifts hub ports onto the hub, merges a port into its device, 
 
     probe.read('state.usbTreeShowEmptyPorts = true; renderUsbTree()');
     assert.match(probe.read('els.usbTreeList.innerHTML'), /data-usb-node="usb3-port1"[^>]*is-dim|is-dim[^>]*data-usb-node="usb3-port1"/);
+    assert.deepEqual(probe.failures, []);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('the topology uses usbtree.exe lane/path prefixes and keeps empty ports', () => {
+  const probe = boot();
+  try {
+    probe.sandbox.__hosts = [{
+      id: 'host', kind: 'host', label: 'Intel USB controller', children: [{
+        id: 'root', kind: 'hub', label: 'USB Root Hub (USB 3.0)', usb_path: 'usb1', speed: '480', children: [{
+          id: 'root-port1', kind: 'port', label: '端口 1', port_number: 1,
+          usb_path: '1-1', speed: '480', state: 'connected', children: [{
+            id: 'device1', kind: 'device', label: 'USB-Enhanced-SERIAL CH9102', usb_path: '1-1',
+            speed: '480', children: [],
+          }],
+        }, {
+          id: 'root-port2', kind: 'port', label: '端口 2', port_number: 2,
+          usb_path: '1-2', speed: '5000', state: 'empty', children: [],
+        }],
+      }],
+    }];
+    probe.read('els.usbTreeLegend = { innerHTML: "", classList: { toggle() {} } }');
+    probe.read('state.usbTreeView = "topology"; state.usbTreeFilterText = ""; state.usbTreeShowEmptyPorts = true');
+    probe.read('state.usbTree = { hosts: __hosts }; state.usbTreeExpanded = new Set(["host", "root"])');
+    probe.read('renderUsbTree()');
+    const html = probe.read('els.usbTreeList.innerHTML');
+    assert.match(html, /usb-port-chip is-path[^>]*>HS-\[1-1\][^]*USB-Enhanced-SERIAL CH9102/);
+    assert.match(html, /usb-port-chip is-path[^>]*>SS-\[1-2\]/);
+    assert.doesNotMatch(html, /data-usb-node="root-port1"/, 'the occupied port merges into its device row');
+    assert.match(html, /data-usb-node="root-port2"/, 'the empty physical port remains visible');
+
+    const text = probe.call('usbTreeAsText');
+    assert.match(text, /\\---Intel USB controller/);
+    assert.match(text, /\\---USB Root Hub \(USB 3\.0\)/);
+    assert.match(text, /\|---HS-\[1-1\]: USB-Enhanced-SERIAL CH9102/);
+    assert.match(text, /\\---SS-\[1-2\]/);
     assert.deepEqual(probe.failures, []);
   } finally {
     probe.cleanup();

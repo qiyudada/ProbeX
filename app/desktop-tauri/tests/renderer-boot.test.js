@@ -31,6 +31,29 @@ test('renderer boots without reference errors on the synchronous boot path', asy
   }
 });
 
+test('terminal header actions are icon-only buttons named by tooltip and aria-label', () => {
+  const html = fs.readFileSync(path.join(appRoot, 'index.html'), 'utf8');
+  const toolbar = html.match(/<div class="header-toolbar"[\s\S]*?<\/header>/)?.[0] || '';
+  assert.ok(toolbar, 'the terminal header toolbar is present');
+  for (const id of [
+    'at-status-pill', 'terminal-timestamp-toggle', 'terminal-log-shield-toggle',
+    'decode-toggle', 'header-more-btn', 'header-ai-panel-btn',
+  ]) {
+    const button = toolbar.match(new RegExp(`<button[^>]*id="${id}"[^>]*>`))?.[0] || '';
+    assert.ok(button, `${id} is a button in the compact toolbar`);
+    assert.doesNotMatch(button, /\bhas-label\b/, `${id} must not reserve text width`);
+    assert.match(button, /\btitle="[^"]+"/, `${id} needs a hover tooltip`);
+    assert.match(button, /\baria-label="[^"]+"/, `${id} needs an accessible name`);
+  }
+  for (const id of ['clear-line-selection-head', 'copy-terminal-log', 'export-terminal-log']) {
+    const button = html.match(new RegExp(`<button[^>]*id="${id}"[^>]*>([\\s\\S]*?)</button>`));
+    assert.ok(button, `${id} is present in the terminal header`);
+    assert.doesNotMatch(button[1], /[>]\s*(?:Clear|Copy|Export)\s*</, `${id} must be icon-only`);
+    assert.match(button[0], /\btitle="[^"]+"/);
+    assert.match(button[0], /\baria-label="[^"]+"/);
+  }
+});
+
 test('highlight rules survive saves before the lazy editor opens and after profile replacement', async () => {
   const list = { innerHTML: '', querySelectorAll: () => [] };
   const probe = bootRenderer({ elements: { 'highlight-rules-list': () => list } });
@@ -158,7 +181,7 @@ const BOUND_CONTROLS = [
   'decode-toggle', 'toggle-console', 'open-command-palette',
   // log monitor / tracker
   'log-monitor-toggle', 'log-monitor-export', 'log-monitor-add-btn',
-  'log-monitor-clear', 'log-monitor-load-observe', 'log-monitor-context-window',
+  'log-monitor-clear', 'log-monitor-context-window',
   // auto reply: the switch, adding a rule, and the two buttons that undo a rule
   // list. The feature types into the device, so a dead switch is the one that
   // matters most -- it would look off while the rules stayed armed.
@@ -169,7 +192,7 @@ const BOUND_CONTROLS = [
   // sidebar that cannot switch and a search box that cannot filter.
   'settings-nav', 'settings-content', 'settings-search-input',
   'setting-theme-choices',
-  'setting-scrollback', 'setting-terminal-font-size',
+  'setting-scrollback', 'setting-recording-max-mb', 'setting-terminal-font-size',
   'terminal-font-minus', 'terminal-font-plus',
   'setting-track-window', 'setting-track-report-dir',
   'config-export-btn', 'config-import-btn',
@@ -345,7 +368,7 @@ test('assistant headings control initially hidden sections without hiding approv
 test('scrollback slider previews capacity and commits it to every terminal', async () => {
   const handlers = {};
   const slider = {
-    value: '10000',
+    value: '30000',
     attributes: {},
     setAttribute(name, value) { this.attributes[name] = value; },
     addEventListener(name, handler) { handlers[name] = handler; },
@@ -370,10 +393,11 @@ test('scrollback slider previews capacity and commits it to every terminal', asy
     let saves = 0;
     probe.sandbox.saveProfile = async () => { saves += 1; };
     probe.call('applyAppSettings', {});
-    assert.equal(slider.value, '10000');
-    assert.equal(lines.textContent, '10,000 lines');
-    assert.equal(memory.textContent, '70');
-    assert.equal(probe.read('xterm.options.scrollback'), 10000);
+    assert.equal(slider.value, '30000');
+    assert.equal(lines.textContent, '30,000 lines');
+    assert.equal(memory.textContent, '210');
+    assert.equal(probe.read('xterm.options.scrollback'), 33000,
+      'xterm receives the prompt threshold plus its reserved rows');
     assert.equal(saves, 0);
 
     slider.value = '16000';
@@ -381,27 +405,31 @@ test('scrollback slider previews capacity and commits it to every terminal', asy
     assert.equal(lines.textContent, '16,000 lines');
     assert.equal(memory.textContent, '112');
     assert.equal(slider.attributes['aria-valuetext'], '16,000 lines');
-    assert.equal(probe.read('xterm.options.scrollback'), 10000, 'drag only previews');
+    assert.equal(probe.read('xterm.options.scrollback'), 33000, 'drag only previews');
     assert.equal(saves, 0);
     handlers.change();
     assert.equal(probe.read('state.profile.settings.scrollback'), 16000);
-    assert.equal(probe.read('xterm.options.scrollback'), 16000);
-    assert.equal(probe.read("terminalMap.get('other').xterm.options.scrollback"), 16000);
+    assert.equal(probe.read('xterm.options.scrollback'), 17600);
+    assert.equal(probe.read("terminalMap.get('other').xterm.options.scrollback"), 17600);
     assert.equal(saves, 1);
 
     probe.call('applyAppSettings', { scrollback: 4321 });
     assert.equal(slider.value, '4321', 'saved non-step-aligned values are preserved');
     assert.equal(lines.textContent, '4,321 lines');
     assert.equal(memory.textContent, '30');
-    assert.equal(probe.read('xterm.options.scrollback'), 4321);
+    assert.equal(probe.read('xterm.options.scrollback'), 5321);
     assert.equal(saves, 1, 'loading a profile must not save it again');
 
-    for (const [value, expected] of [['1', 1000], ['999999', 200000], ['invalid', 10000]]) {
+    for (const [value, expected, capacity] of [
+      ['1', 1000, 2000],
+      ['999999', 200000, 220000],
+      ['invalid', 30000, 33000],
+    ]) {
       slider.value = value;
       handlers.change();
       assert.equal(slider.value, String(expected));
       assert.equal(probe.read('state.profile.settings.scrollback'), expected);
-      assert.equal(probe.read('xterm.options.scrollback'), expected);
+      assert.equal(probe.read('xterm.options.scrollback'), capacity);
     }
     assert.deepEqual(probe.failures, []);
   } finally {
@@ -414,13 +442,13 @@ test('scrollback markup provides an accessible slider and exact line output', ()
   const slider = html.match(/<input id="setting-scrollback"[^>]+>/)?.[0];
   assert.ok(slider);
   for (const attribute of [
-    'type="range"', 'value="10000"', 'min="1000"', 'max="200000"', 'step="1"',
+    'type="range"', 'value="30000"', 'min="1000"', 'max="200000"', 'step="1"',
     'aria-labelledby="setting-scrollback-label"',
     'aria-describedby="setting-scrollback-description"',
   ]) {
     assert.ok(slider.includes(attribute), `slider missing ${attribute}`);
   }
-  assert.match(html, /<output id="setting-scrollback-lines" for="setting-scrollback">10,000 lines<\/output>/);
+  assert.match(html, /<output id="setting-scrollback-lines" for="setting-scrollback">30,000 lines<\/output>/);
 });
 
 test('every mode panel can be shown by its is-active rule', () => {
@@ -529,6 +557,7 @@ function fakeTrackTerminal({ rows = 24, cols = 40, viewportY = 0, rowsTop = 125,
   const buffer = {
     viewportY,
     baseY: 0,
+    get length() { return bufferRows.length; },
     get cursorY() { return cursorY; },
     get cursorX() { return cursorX; },
     getLine: (index) => (bufferRows[index] ? { ...bufferRows[index] } : undefined),
@@ -740,7 +769,7 @@ test('a hit whose buffer is gone reports as stale instead of jumping', () => {
   }
 });
 
-test('renderTrackRail aligns markers to the rendered terminal rows including padding', () => {
+test('renderTrackRail aligns markers to terminal rows when the whole buffer fits', () => {
   const probe = bootTrackRail();
   try {
     probe.feed('before\r\nMARK here\r\nafter');
@@ -760,11 +789,12 @@ test('renderTrackRail aligns markers to the rendered terminal rows including pad
 
     probe.term.buffer.active.viewportY = 4;
     probe.call('renderTrackRail');
-    assert.equal(parseFloat(probe.rail.children[0].style.top), 25 + 20,
-      'scrolling moves the marker with its visible row');
+    assert.equal(parseFloat(probe.rail.children[0].style.top), 25 + 5 * 20,
+      'scrolling does not move a marker on the whole-buffer overview');
     probe.term.buffer.active.viewportY = 6;
     probe.call('renderTrackRail');
-    assert.equal(probe.rail.children.length, 0, 'offscreen hits are not painted at unrelated heights');
+    assert.equal(probe.rail.children.length, 1, 'an offscreen hit stays visible on the overview rail');
+    assert.equal(parseFloat(probe.rail.children[0].style.top), 25 + 5 * 20);
     assert.equal(probe.read('state.logMonitor.matches.length'), 1);
   } finally {
     probe.cleanup();
@@ -786,7 +816,7 @@ test('renderTrackRail stays available without hits and hides only via its switch
   }
 });
 
-test('rail shows retained hits only in the current viewport, keeps stopped hits, and jumps on click', () => {
+test('rail maps every retained hit across the full buffer and jumps to offscreen hits', () => {
   const probe = bootTrackRail();
   try {
     probe.feed(('MARK here\r\n').repeat(240));
@@ -795,13 +825,16 @@ test('rail shows retained hits only in the current viewport, keeps stopped hits,
     buffer.viewportY = 221;
     probe.read('state.logMonitor.enabled = false');
     probe.call('renderTrackRail');
-    const blocks = probe.rail.children.filter((child) => child.className === 'track-marker');
-    assert.equal(blocks.length, 23);
-    assert.equal(parseFloat(blocks[0].style.top), 25);
+    const blocks = probe.rail.children.filter((child) => child.className.startsWith('track-marker'));
+    assert.equal(blocks.length, 240, 'every retained hit is represented on the global rail');
+    assert.equal(probe.rail.children.filter((child) => child.className === 'track-viewport').length, 1,
+      'the rail shows the current viewport within the whole buffer');
+    assert.ok(parseFloat(blocks[0].style.top) < 100,
+      'the oldest hit stays near the top of the whole-buffer rail');
     let target = null;
     probe.sandbox.jumpToTrackMatch = (match) => { target = match; };
     blocks[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
-    assert.equal(target, probe.read('state.logMonitor.matches[217]'));
+    assert.equal(target, probe.read('state.logMonitor.matches[0]'), 'an offscreen marker still jumps');
     assert.equal(probe.read('state.logMonitor.activeEvent'), target);
 
     probe.call('setTerminalMarkersVisible', false);
@@ -810,10 +843,13 @@ test('rail shows retained hits only in the current viewport, keeps stopped hits,
     assert.equal(probe.read('state.logMonitor.matches.length'), 240);
     probe.call('setTerminalMarkersVisible', true);
     probe.call('renderTrackRail');
-    assert.equal(probe.rail.children.length, 23);
+    assert.equal(probe.rail.children.filter((child) => child.className.startsWith('track-marker')).length, 240);
+    const firstTop = probe.rail.children.find((child) => child.className.startsWith('track-marker')).style.top;
     buffer.viewportY = 0;
     probe.call('renderTrackRail');
-    assert.equal(probe.rail.children.length, 20, 'earlier hits reappear at their visible rows');
+    assert.equal(probe.rail.children.filter((child) => child.className.startsWith('track-marker')).length, 240);
+    assert.equal(probe.rail.children.find((child) => child.className.startsWith('track-marker')).style.top, firstTop,
+      'scrolling only moves the viewport band, never the global markers');
     probe.call('logMonitorClear');
     probe.call('renderTrackRail');
     assert.equal(probe.rail.children.length, 0);
@@ -1728,11 +1764,13 @@ test('manual marks share aligned row anchors with the gutter across scrolling an
     let block = probe.rail.children.find((child) => child.className === 'track-marker is-manual');
     assert.ok(block);
     assert.match(block.title, /L100.*Manual mark/);
-    assert.equal(parseFloat(block.style.top), 25 + 9 * 15);
+    assert.equal(parseFloat(block.style.top), 25 + (99 / 200) * 300,
+      'the manual mark uses the same whole-buffer scale as Log Monitor hits');
     probe.renderGutter(150);
     probe.call('renderTrackRail');
     block = probe.rail.children.find((child) => child.className === 'track-marker is-manual');
-    assert.equal(block, undefined, 'offscreen manual marks are not painted');
+    assert.ok(block, 'an offscreen manual mark remains available on the global rail');
+    assert.equal(parseFloat(block.style.top), 25 + (99 / 200) * 300);
     probe.renderGutter(90);
     assert.match(probe.gutter.innerHTML, /class="[^"]*is-marked[^"]*" data-line-no="100"/);
     scrollFakeBuffer(probe.term, 30);
@@ -1740,6 +1778,8 @@ test('manual marks share aligned row anchors with the gutter across scrolling an
     probe.call('renderTrackRail');
     block = probe.rail.children.find((child) => child.className === 'track-marker is-manual');
     assert.match(block.title, /L70.*Manual mark/);
+    assert.equal(parseFloat(block.style.top), 25 + (69 / 200) * 300,
+      'the marker follows its line without depending on the viewport');
     assert.match(probe.gutter.innerHTML, /class="[^"]*is-marked[^"]*" data-line-no="70"/);
     block.handlers.click({ preventDefault() {}, stopPropagation() {} });
     assert.equal(probe.term.scrolledTo, 59);
@@ -2784,6 +2824,85 @@ test('the terminal reports a serial connection success only after the port opens
     assert.match(written[0], /Opening COM300/);
     assert.doesNotMatch(written.join(''), /connected successfully/,
       'a failed open must not claim success');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('retrying a failed session selects its terminal and keeps connection text there', async () => {
+  const probe = bootRenderer();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.read(`
+      globalThis.activeWrites = [];
+      globalThis.targetWrites = [];
+      globalThis.selectedSessions = [];
+      state.sessionId = 'sess_229';
+      state.activeTerminalKey = 'sess_229';
+      state.activeTab = 'terminal';
+      state.sessionsCache = [
+        { sessionId: 'sess_229', type: 'serial', port: 'COM229', baudrate: 921600, state: 'connected' },
+        { sessionId: 'sess_299', type: 'serial', port: 'COM299', baudrate: 921600, state: 'failed' },
+      ];
+      terminalMap.clear();
+      terminalMap.set('sess_229', { xterm: { write(text) { activeWrites.push(text); } }, slot: { style: {} }, text: '' });
+      terminalMap.set('sess_299', { xterm: { write(text) { targetWrites.push(text); } }, slot: { style: {} }, text: '' });
+      xterm = terminalMap.get('sess_229').xterm;
+      selectSessionForView = (sessionId) => {
+        selectedSessions.push(sessionId);
+        state.sessionId = sessionId;
+        state.activeTerminalKey = sessionId;
+        xterm = terminalMap.get(sessionId).xterm;
+      };
+    `);
+    probe.sandbox.requestJson = async (url) => {
+      if (url === '/api/serial/connect') throw new Error('port not found');
+      return {};
+    };
+
+    await probe.call('connectPort', {
+      sessionId: 'sess_299', portOverride: 'COM299', baudrate: 921600,
+    });
+
+    assert.deepEqual(Array.from(probe.read('selectedSessions')), ['sess_299']);
+    assert.equal(probe.read('state.sessionId'), 'sess_299');
+    assert.match(probe.read('targetWrites').join(''), /Opening COM299 @ 921600/);
+    assert.match(probe.read('targetWrites').join(''), /connect failed: port not found/);
+    assert.deepEqual(Array.from(probe.read('activeWrites')), [],
+      'COM229 must not receive COM299 connection progress or failures');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('a background reconnect writes only to its own session terminal', async () => {
+  const probe = bootRenderer();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.read(`
+      globalThis.activeWrites = [];
+      globalThis.targetWrites = [];
+      state.sessionId = 'sess_229';
+      state.activeTerminalKey = 'sess_229';
+      state.sessionsCache = [
+        { sessionId: 'sess_229', type: 'serial', port: 'COM229', baudrate: 921600, state: 'connected' },
+        { sessionId: 'sess_299', type: 'serial', port: 'COM299', baudrate: 921600, state: 'failed' },
+      ];
+      terminalMap.clear();
+      terminalMap.set('sess_229', { xterm: { write(text) { activeWrites.push(text); } }, slot: { style: {} }, text: '' });
+      terminalMap.set('sess_299', { xterm: { write(text) { targetWrites.push(text); } }, slot: { style: {} }, text: '' });
+      xterm = terminalMap.get('sess_229').xterm;
+    `);
+    probe.sandbox.requestJson = async (url) => {
+      if (url === '/api/serial/connect') throw new Error('still absent');
+      return {};
+    };
+
+    await probe.call('connectPort', { portOverride: 'COM299', fromReconnect: true });
+
+    assert.equal(probe.read('state.sessionId'), 'sess_229');
+    assert.match(probe.read('targetWrites').join(''), /connect failed: still absent/);
+    assert.deepEqual(Array.from(probe.read('activeWrites')), []);
   } finally {
     probe.cleanup();
   }

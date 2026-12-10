@@ -5,7 +5,8 @@
 mod usb_support;
 
 mod usb_windows_backend {
-    use probex_device::usb::backends::windows_pnp::{self as wp, PnpItem};
+    use probex_device::ports::enrich_serial_port;
+    use probex_device::usb::backends::windows_pnp::{self as wp, HubPortFact, PnpItem};
     use probex_device::usb::compositions::CompositionTable;
     use probex_device::usb::model::{self as m, UsbTree};
     use probex_device::usb::tree::{port_usb_info, usb_device_summaries};
@@ -152,7 +153,7 @@ mod usb_windows_backend {
         let hosts = wp::build_hosts_with(&ec200a(), &CompositionTable::new());
         assert_eq!(hosts.len(), 1);
         let hub = &hosts[0];
-        assert_eq!(hub.label, "根集线器 USB Root Hub (USB 3.0)");
+        assert_eq!(hub.label, "USB Root Hub (USB 3.0)");
         assert_eq!(hub.tty, ["COM5", "COM6"]);
         assert!(!hub.is_serial());
         let composite = &hub.children[0];
@@ -165,7 +166,7 @@ mod usb_windows_backend {
         let ports: Vec<Option<i64>> = composite.children.iter().map(|c| c.port_number).collect();
         assert_eq!(ports, [Some(4); 3]);
         let at = &composite.children[1];
-        assert_eq!(at.label, "接口 2（Quectel USB AT Port）");
+        assert_eq!(at.label, "Quectel USB AT Port");
         assert_eq!(
             (at.roles[0].kind.as_str(), at.roles[0].confidence.as_str()),
             ("at", "medium")
@@ -192,14 +193,17 @@ mod usb_windows_backend {
     fn real_machine_shape_nests_into_a_tree() {
         let records = items(&json!([
             {"instance_id": "PCI\\VEN_8086&DEV_51ED\\3&11583659&0&A0", "host_controller": true,
-             "friendly": "Intel(R) USB 3.20 可扩展主机控制器"},
+             "friendly": "Intel(R) USB 3.20 可扩展主机控制器",
+             "device_desc": "符合 USB xHCI 的主机控制器"},
             {"instance_id": "USB\\ROOT_HUB30\\4&2F0B0A3&0&0", "friendly": "USB 根集线器(USB 3.0)",
              "service": "USBHUB3", "parent": "PCI\\VEN_8086&DEV_51ED\\3&11583659&0&a0"},
             {"instance_id": "USB\\VID_05E3&PID_0610\\5&E8DD70A&0&9", "bus_reported": "USB2.1 Hub",
-             "service": "USBHUB3", "compatible_ids": "USB\\USB20_HUB",
+             "manufacturer": "GenesysLogic", "service": "USBHUB3",
+             "compatible_ids": "USB\\USB20_HUB",
              "parent": "USB\\ROOT_HUB30\\4&2f0b0a3&0&0"},
             {"instance_id": "USB\\VID_1A86&PID_55D3\\6&EFA308C&0&2", "port_name": "COM230",
              "friendly": "USB-Enhanced-SERIAL CH343 (COM230)", "service": "CH343SER_A64",
+             "manufacturer": "wsh.cn",
              "compatible_ids": "USB\\Class_02&SubClass_02&Prot_01",
              "parent": "USB\\VID_05E3&PID_0610\\5&e8dd70a&0&9"},
             {"instance_id": "USB\\VID_2C7C&PID_0900\\8&85043896&0&1",
@@ -213,17 +217,36 @@ mod usb_windows_backend {
         assert_eq!(tree.hosts.len(), 1);
         let host = &tree.hosts[0];
         assert_eq!(host.kind, m::HOST);
+        assert_eq!(
+            host.label,
+            "Intel(R) USB 3.20 可扩展主机控制器 - 符合 USB xHCI 的主机控制器"
+        );
         assert!(host.roles.is_empty());
         let root = &host.children[0];
         assert_eq!(
             (root.kind.as_str(), root.label.as_str()),
-            (m::HUB, "根集线器 USB 根集线器(USB 3.0)")
+            (m::HUB, "USB 根集线器(USB 3.0)")
         );
         let hub = &root.children[0];
         assert_eq!(hub.kind, m::HUB);
+        assert_eq!(hub.label, "GenesysLogic USB2.1 Hub");
         assert!(hub.roles.is_empty());
         assert_eq!(hub.children.len(), 2);
         assert_eq!(hub.children[0].tty, ["COM230"]);
+        let adapter = &hub.children[0];
+        assert_eq!(adapter.roles[0].kind, "unknown");
+        assert_eq!(adapter.roles[0].label, "功能未知");
+        assert_eq!(adapter.roles[0].confidence, "low");
+        assert!(adapter.roles[0]
+            .format_basis()
+            .contains("协议不足以单独判定 AT 命令"));
+        let mut listed =
+            port_usb_info("COM230", &tree, std::path::Path::new("/sys")).expect("COM230 placement");
+        listed.insert("device".into(), json!("COM230"));
+        let normalized = enrich_serial_port(&Value::Object(listed));
+        assert_eq!(normalized["role"], "serial");
+        assert_eq!(normalized["roleLabel"], "UNKNOWN");
+        assert_eq!(normalized["roleConfidence"], "low");
         let composite = &hub.children[1];
         assert_eq!(composite.label, "USB Composite Device（RG620UA-EU）");
         assert_eq!(composite.product, "RG620UA-EU");
@@ -243,6 +266,89 @@ mod usb_windows_backend {
         assert_eq!(devices[1]["status"], "no-serial");
         assert!(devices[1]["hint"].as_str().unwrap().contains("网络接口"));
         assert!(!tree.warnings.iter().any(|w| w.contains("没有集线器")));
+    }
+
+    #[test]
+    fn composite_module_name_moves_from_functions_to_the_container() {
+        let records = items(&json!([
+            {"instance_id": "USB\\ROOT_HUB30\\4&2F0B0A3&0&0",
+             "friendly": "USB Root Hub (USB 3.0)", "service": "USBHUB3"},
+            {"instance_id": "USB\\VID_2C7C&PID_0900\\8&85043896&0&1",
+             "friendly": "USB Composite Device", "service": "usbccgp", "manufacturer": "Anysmart",
+             "parent": "USB\\ROOT_HUB30\\4&2f0b0a3&0&0"},
+            {"instance_id": "USB\\VID_2C7C&PID_0900&MI_00\\8&85043896&0&0", "port_name": "COM41",
+             "friendly": "Quectel USB DIAG Port（RG258UB-GL）", "service": "sprdvcom",
+             "compatible_ids": "USB\\Class_FF&SubClass_00&Prot_00",
+             "parent": "USB\\VID_2C7C&PID_0900\\8&85043896&0&1"},
+            {"instance_id": "USB\\VID_2C7C&PID_0900&MI_02\\8&85043896&0&2", "port_name": "COM40",
+             "friendly": "Quectel USB AT Port（RG258UB-GL）", "service": "sprdvcom",
+             "compatible_ids": "USB\\Class_FF&SubClass_00&Prot_00",
+             "parent": "USB\\VID_2C7C&PID_0900\\8&85043896&0&1"}
+        ]));
+        let tree = win_tree(&records);
+        let composite = &tree.hosts[0].children[0];
+        assert_eq!(
+            composite.label,
+            "Anysmart Quectel RG258UB-GL USB Composite Device"
+        );
+        assert_eq!(composite.product, "RG258UB-GL");
+        for child in &composite.children {
+            assert!(!child.label.contains("RG258UB-GL"), "{}", child.label);
+            assert!(!child.product.contains("RG258UB-GL"), "{}", child.product);
+        }
+
+        let devices = usb_device_summaries(&tree);
+        assert_eq!(devices[0]["label"], "RG258UB-GL");
+        for iface in devices[0]["interfaces"].as_array().unwrap() {
+            assert!(!iface["name"].as_str().unwrap_or("").contains("RG258UB-GL"));
+        }
+    }
+
+    #[test]
+    fn hub_ports_get_compact_paths_and_empty_rows() {
+        let records = items(&json!([
+            {"instance_id": "USB\\ROOT_HUB30\\4&2F0B0A3&0&0",
+             "friendly": "USB Root Hub (USB 3.0)", "service": "USBHUB3", "bus_number": "0"},
+            {"instance_id": "USB\\VID_1A86&PID_55D4\\SERIAL", "port_name": "COM229",
+             "friendly": "USB-Enhanced-SERIAL CH9102", "service": "CH343SER_A64",
+             "bus_number": "0", "location": "Port_#0001.Hub_#0001",
+             "location_paths": "PCIROOT(0)#PCI(0100)#USBROOT(0)#USB(1)",
+             "parent": "USB\\ROOT_HUB30\\4&2f0b0a3&0&0"}
+        ]));
+        let mut tree = win_tree(&records);
+        let root_id = tree.hosts[0].id.clone();
+        wp::apply_hub_port_facts(
+            &mut tree,
+            &[
+                HubPortFact {
+                    hub_id: root_id.clone(),
+                    number: 1,
+                    connected: true,
+                    speed: "480".into(),
+                },
+                HubPortFact {
+                    hub_id: root_id,
+                    number: 2,
+                    connected: false,
+                    speed: "5000".into(),
+                },
+            ],
+        );
+
+        let root = &tree.hosts[0];
+        assert_eq!(root.usb_path, "usb1");
+        assert_eq!(root.children.len(), 2);
+        assert_eq!(root.children[0].kind, m::PORT);
+        assert_eq!(root.children[0].usb_path, "1-1");
+        assert_eq!(root.children[0].speed, "480");
+        assert_eq!(
+            root.children[0].children[0].label,
+            "USB-Enhanced-SERIAL CH9102"
+        );
+        assert_eq!(root.children[1].usb_path, "1-2");
+        assert_eq!(root.children[1].state, "empty");
+        assert_eq!(root.children[1].speed, "5000");
+        assert!(root.children[1].children.is_empty());
     }
 
     #[test]

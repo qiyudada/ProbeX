@@ -16,7 +16,33 @@ const DEFAULT_TRACK_WINDOW_SIZE = 10;
 // Terminal history budget, mirroring `probex.webviewScrollback`.
 const MIN_SCROLLBACK = 1000;
 const MAX_SCROLLBACK = 200000;
-const DEFAULT_SCROLLBACK = 10000;
+const DEFAULT_SCROLLBACK = 30000;
+// xterm trims the oldest row as soon as its own scrollback cap is reached. A
+// reset asks the user to export, so leave enough room above the configured
+// limit for the device to keep printing while that dialog is open. Ten percent
+// scales with the setting; the floor keeps a small buffer usable and the cap
+// keeps the largest settings from reserving a disproportionate amount of RAM.
+const TERMINAL_BUFFER_RESERVE_RATIO = 0.1;
+const MIN_TERMINAL_BUFFER_RESERVE = 1000;
+const MAX_TERMINAL_BUFFER_RESERVE = 20000;
+// The countdown is deliberately long enough to open the save dialog, but short
+// enough that an unattended noisy port cannot consume memory indefinitely.
+const TERMINAL_BUFFER_OVERFLOW_TIMEOUT_MS = 60000;
+const MIN_RECORDING_MAX_MB = 16;
+const MAX_RECORDING_MAX_MB = 4096;
+const DEFAULT_RECORDING_MAX_MB = 512;
+const BYTES_PER_MB = 1024 * 1024;
+// Full-screen programs use xterm's alternate buffer. Linux debug consoles often
+// keep printing timestamped kernel lines into that same UART, which would paint
+// over vi. Hold those complete log lines only while the alternate buffer is in
+// use, then replay them after the program exits. The raw capture is independent
+// and is never altered by this display-only shield.
+const SHIELDED_LOG_MAX_CHARS = 64 * 1024;
+const SHIELDED_LOG_MAX_LINES = 500;
+const SHIELD_PARTIAL_TIMEOUT_MS = 300;
+const KERNEL_CONSOLE_LINE_PATTERN = /^(?:\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\]\s+)?(?:<[0-9]{1,3}>)?\s*\[\s*[0-9]+(?:\.[0-9]+)?\]\s+/;
+const SYSLOG_CONSOLE_LINE_PATTERN = /^(?:<[0-9]{1,3}>)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+[ 0-9]{2}\s+[0-9]{2}:[0-9]{2}:[0-9]{2}\s+\S+\s+(?:kern|user|daemon|syslog|auth|authpriv|mail|cron|local[0-7])[^:]*:/;
+const ALT_SCREEN_MODE_PATTERN = /\x1b\[\?(?:47|1047|1049)([hl])/g;
 // Approximate budget at typical terminal widths, not a hard memory limit.
 const SCROLLBACK_MB_PER_LINE = 0.007;
 
@@ -79,6 +105,24 @@ const DETAIL_CONSOLE_TABS = ['problems', 'markers', 'filter', 'scan', 'monitor']
 // So the table below answers both questions at once -- "what does this combo
 // do?" and "may xterm send it?" -- and the two answers cannot drift apart.
 const APP_PLATFORM = window.probexDesktop?.platform || 'linux';
+
+// The renderer shares Node's platform vocabulary with the Rust core. Keep the
+// internal spelling at the boundary and show users an OS name they recognise.
+function desktopPlatformName(platform = APP_PLATFORM) {
+  switch (String(platform || '').toLowerCase()) {
+    case 'win32':
+    case 'windows':
+      return 'Windows';
+    case 'darwin':
+    case 'macos':
+      return 'macOS';
+    case 'linux':
+      return 'Linux';
+    default:
+      return platform || 'Desktop';
+  }
+}
+
 // On Linux every unshifted Ctrl+<letter> belongs to the device, so an app
 // shortcut that would otherwise be bare has to carry Shift while the terminal
 // has focus. Windows keeps the bare Ctrl spellings.
@@ -560,6 +604,18 @@ const appMenu = {
   returnFocus: null,
 };
 
+// The app-wide right-click menu is drawn in the page rather than delegated to
+// WebView2. Its state lives beside the menu-bar state because both are bound in
+// the synchronous boot pass, before the later renderer declarations execute.
+const appContextMenu = {
+  open: false,
+  items: [],
+  target: null,
+  editTarget: null,
+  textSelection: null,
+  returnFocus: null,
+};
+
 // Serial file transfer state. Declared up here with the other boot-time
 // constants: `bindUi()` runs synchronously from boot() and touches
 // `sendFileHooksBound`, so anything it reads must be initialised before the
@@ -850,6 +906,10 @@ const state = {
   // the in-view All tools button opens the card list when another tool is
   // needed. Empty means no tool has been chosen yet, so the rail shows the list.
   lastTool: readLastToolTab(),
+  // The in-view All tools button belongs to the Tools sidebar entry, not to a
+  // tool tab in general: opening iPerf3 from Home or the app menu must not leave
+  // a button that pretends the user came through the picker.
+  toolsetBackVisible: false,
   // Which sidebar block owns the column, or '' for the menu of headers. In
   // memory only: boot is always the menu, so there is nothing to restore and
   // nothing to persist (see setBlockExpanded).
@@ -905,6 +965,7 @@ const state = {
   agentTunnelSsh: '',
   atPanelVisible: false,
   terminalTimestamps: false,
+  terminalLogShield: true,
   paletteOpen: false,
   paletteIndex: 0,
   xtermReady: false,
@@ -996,9 +1057,23 @@ const state = {
   },
   sidebarCollapsed: false,
   activeTerminalKey: '',
+  // One buffer-pressure dialog at a time. Other sessions that cross their limit
+  // while it is open are queued, so every port gets the same export/clear
+  // choice instead of being trimmed silently behind the dialog.
+  terminalBufferOverflow: {
+    sessionId: '',
+    deadline: 0,
+    timer: null,
+    tickTimer: null,
+    exporting: false,
+    queue: [],
+  },
   highlightRules: [],
   // Folded by default: an unfolded rule list dominates the settings page.
   highlightRulesCollapsed: true,
+  // User-chosen order of the Quick Command category sections. The value is
+  // persisted with the profile; missing categories are appended in defaults.
+  quickCommandGroupOrder: ['at', 'linux', 'custom'],
   // User-chosen order of the session drawer's rows, as stable row keys
   // ("live:serial:/dev/ttyUSB0", "recent:<dedup key>"). Rows not listed keep
   // their natural order after the listed ones.
@@ -1142,6 +1217,15 @@ const els = {
   findPrevBtn: document.getElementById('find-prev'),
   findNextBtn: document.getElementById('find-next'),
   findCloseBtn: document.getElementById('find-close'),
+  terminalBufferOverflowModal: document.getElementById('terminal-buffer-overflow-modal'),
+  terminalBufferOverflowPort: document.getElementById('terminal-buffer-overflow-port'),
+  terminalBufferOverflowLines: document.getElementById('terminal-buffer-overflow-lines'),
+  terminalBufferOverflowLimit: document.getElementById('terminal-buffer-overflow-limit'),
+  terminalBufferOverflowReserve: document.getElementById('terminal-buffer-overflow-reserve'),
+  terminalBufferOverflowMessage: document.getElementById('terminal-buffer-overflow-message'),
+  terminalBufferOverflowCountdown: document.getElementById('terminal-buffer-overflow-countdown'),
+  terminalBufferOverflowExportBtn: document.getElementById('terminal-buffer-overflow-export'),
+  terminalBufferOverflowClearBtn: document.getElementById('terminal-buffer-overflow-clear'),
   lineContextMenu: document.getElementById('line-context-menu'),
   clearLineSelectionHeadBtn: document.getElementById('clear-line-selection-head'),
   aiPanel: document.getElementById('ai-assistant-panel'),
@@ -1188,6 +1272,7 @@ const els = {
   settingsEmptyNote: document.getElementById('settings-empty-note'),
   appMenuBar: document.getElementById('app-menu-bar'),
   appMenuPopup: document.getElementById('app-menu-popup'),
+  appContextMenu: document.getElementById('app-context-menu'),
   shortcutsModal: document.getElementById('shortcuts-modal'),
   shortcutsModalClose: document.getElementById('shortcuts-modal-close'),
   shortcutsList: document.getElementById('shortcuts-list'),
@@ -1205,9 +1290,7 @@ const els = {
   qcManageBtn: document.getElementById('qc-manage-btn'),
   qcAddNewBtn: document.getElementById('qc-add-new-btn'),
   recentPortsRow: document.getElementById('recent-ports-row'),
-  closeSessionBtn: document.getElementById('close-session'),
   sessionCtrlCards: document.getElementById('session-ctrl-cards'),
-  globalActions: document.getElementById('global-actions'),
   scriptLines: document.getElementById('script-lines'),
   scriptDelay: document.getElementById('script-delay'),
   importScriptBtn: document.getElementById('import-script-file'),
@@ -1235,6 +1318,7 @@ const els = {
   settingScrollback: document.getElementById('setting-scrollback'),
   settingScrollbackLines: document.getElementById('setting-scrollback-lines'),
   settingScrollbackMemory: document.getElementById('setting-scrollback-memory'),
+  settingRecordingMaxMb: document.getElementById('setting-recording-max-mb'),
   settingTerminalFontSize: document.getElementById('setting-terminal-font-size'),
   settingTerminalMarkersVisible: document.getElementById('setting-terminal-markers-visible'),
   settingAutoReplyEnabled: document.getElementById('setting-auto-reply-enabled'),
@@ -1319,6 +1403,8 @@ const els = {
   // Header toolbar
   atStatusPill: document.getElementById('at-status-pill'),
   terminalTimestampToggle: document.getElementById('terminal-timestamp-toggle'),
+  terminalLogShieldToggle: document.getElementById('terminal-log-shield-toggle'),
+  terminalLogShieldCount: document.getElementById('terminal-log-shield-count'),
   modeGroup: document.getElementById('mode-group'),
   headerMoreBtn: document.getElementById('header-more-btn'),
   headerOverflowMenu: document.getElementById('header-overflow-menu'),
@@ -1562,8 +1648,6 @@ const els = {
   logMonitorStatus: document.getElementById('log-monitor-status'),
   logMonitorLastMatch: document.getElementById('log-monitor-last-match'),
   logMonitorClear: document.getElementById('log-monitor-clear'),
-  logMonitorLoadObserve: document.getElementById('log-monitor-load-observe'),
-  observeFileInput: document.getElementById('observe-file-input'),
   // Auto Reply
   autoReplyEnabled: document.getElementById('auto-reply-enabled'),
   autoReplyPatternInput: document.getElementById('auto-reply-pattern-input'),
@@ -1595,6 +1679,7 @@ let xterm = null;
 let xtermFit = null;
 let xtermResizeObserver = null;
 let xtermViewportEl = null;
+let terminalSessionTabsResizeObserver = null;
 let lineNumberRefreshFrame = 0;
 let consoleRenderFrame = 0;
 let terminalDataFlushTimer = 0;
@@ -1706,6 +1791,7 @@ async function boot() {
   // applyAppSettings -- the listeners applyAnalysisDockChrome depends on.
   initAnalysisDock();
   initWindowResizeHandler();
+  initTerminalSessionTabsResize();
   initNewSessionModal();
   updateFxConnectionStatus();
   syncAtPanelButton();
@@ -1770,6 +1856,10 @@ function refreshSettingsElementRefs() {
   els.settingReconnectDelay = document.getElementById('setting-reconnect-delay');
   els.settingExplorerDragStageMb = document.getElementById('setting-explorer-drag-stage-mb');
   els.settingReconnectAttempts = document.getElementById('setting-reconnect-attempts');
+  els.settingScrollback = document.getElementById('setting-scrollback');
+  els.settingScrollbackLines = document.getElementById('setting-scrollback-lines');
+  els.settingScrollbackMemory = document.getElementById('setting-scrollback-memory');
+  els.settingRecordingMaxMb = document.getElementById('setting-recording-max-mb');
   els.highlightRulesCard = document.getElementById('highlight-rules-card');
   els.highlightRulesHead = document.getElementById('highlight-rules-head');
   els.highlightRulesCount = document.getElementById('highlight-rules-count');
@@ -2316,6 +2406,7 @@ function focusAppMenuEdge(last) {
 
 function openAppMenu(name, { focusFirst = false } = {}) {
   if (!APP_MENU_NAMES.includes(name) || !els.appMenuPopup) { return; }
+  hideAppContextMenu({ restoreFocus: false });
   // A trigger click or keyboard focus has already recorded the real target;
   // this fallback covers programmatic opens (shortcuts and tests).
   if (!appMenu.returnFocus) { appMenu.returnFocus = document.activeElement; }
@@ -2425,7 +2516,7 @@ function syncAboutModal() {
   const bridge = window.probexDesktop || {};
   const versions = bridge.versions || {};
   const platform = bridge.platform || APP_PLATFORM;
-  const platformName = platform === 'win32' ? 'Windows' : platform === 'darwin' ? 'macOS' : 'Linux';
+  const platformName = desktopPlatformName(platform);
   if (els.aboutVersion) { els.aboutVersion.textContent = bridge.appVersion || '—'; }
   if (els.aboutPlatform) { els.aboutPlatform.textContent = platformName; }
   if (els.aboutElectron) { els.aboutElectron.textContent = versions.core || versions.electron || '—'; }
@@ -2586,6 +2677,333 @@ function bindAppMenu() {
   dismiss(els.aboutModal, closeAboutModal);
 }
 
+// ── App-wide context menu ─────────────────────────────────────────────
+//
+// WebView2 supplies its own browser menu unless the page claims contextmenu.
+// That menu exposes Back / Reload / Inspect and follows the host OS's styling,
+// which is why it looked unrelated to probeX. The menu below is ordinary DOM,
+// positioned at the pointer and drawn with the same SVG sprite as the rest of
+// the shell. Specialist surfaces (terminal gutter, session rows, file tree and
+// quick commands) still stop propagation and keep their purpose-built menus.
+
+function appContextTextSelection(target) {
+  if (!target) { return null; }
+  const tag = String(target.tagName || '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    const start = Number.isFinite(target.selectionStart) ? target.selectionStart : 0;
+    const end = Number.isFinite(target.selectionEnd) ? target.selectionEnd : start;
+    return { start, end, hasSelection: end > start };
+  }
+  if (target.isContentEditable) {
+    const selection = window.getSelection?.();
+    const hasSelection = Boolean(selection && !selection.isCollapsed && selection.rangeCount);
+    return { start: 0, end: 0, hasSelection };
+  }
+  return null;
+}
+
+function appContextTargetIsTerminal(target) {
+  if (!target || typeof target !== 'object') { return false; }
+  if (els.xtermHost?.contains?.(target)) { return true; }
+  return Boolean(target.closest?.('.xterm'));
+}
+
+function buildAppContextMenuModel(target) {
+  const editTarget = editableElementFrom(target);
+  const textSelection = appContextTextSelection(editTarget);
+  const terminalTarget = appContextTargetIsTerminal(target);
+  const terminalSelection = terminalTarget && activeTerminalHasSelection();
+  const hasSession = Boolean(state.sessionId);
+  const hasTerminal = terminalTarget || hasSession;
+  const editShortcut = editTarget ? (key) => appMenuCombo(key) : terminalShortcutLabel;
+  const items = [];
+  const push = (item) => items.push(item);
+
+  if (editTarget || terminalTarget) {
+    if (editTarget) {
+      push({
+        id: 'cut',
+        label: 'Cut',
+        icon: 'backspace',
+        shortcut: editShortcut('X'),
+        disabled: !textSelection?.hasSelection,
+        run: () => runAppContextEdit('cut'),
+      });
+    }
+    push({
+      id: 'copy',
+      label: editTarget ? 'Copy' : 'Copy selection',
+      icon: 'copy',
+      shortcut: editShortcut('C'),
+      disabled: editTarget ? !textSelection?.hasSelection : !terminalSelection,
+      run: () => runAppContextEdit('copy'),
+    });
+    push({
+      id: 'paste',
+      label: 'Paste',
+      icon: 'import',
+      shortcut: editShortcut('V'),
+      disabled: !editTarget && !hasTerminal,
+      run: () => runAppContextEdit('paste'),
+    });
+    push({
+      id: 'select-all',
+      label: 'Select All',
+      icon: 'grid',
+      shortcut: editShortcut('A'),
+      disabled: !editTarget && !hasTerminal,
+      run: () => runAppContextEdit('select-all'),
+    });
+    push({ separator: true });
+  }
+
+  if (hasTerminal) {
+    push({
+      id: 'find-terminal',
+      label: 'Find in terminal…',
+      icon: 'search',
+      shortcut: terminalShortcutLabel('F'),
+      run: openFindBar,
+    });
+    push({
+      id: 'clear-terminal',
+      label: 'Clear terminal',
+      icon: 'backspace',
+      shortcut: terminalShortcutLabel('L'),
+      run: clearTerminals,
+    });
+    push({ separator: true });
+  }
+
+  push({
+    id: 'new-session',
+    label: 'New Session…',
+    icon: 'plus',
+    run: () => void openNewSessionModal(),
+  });
+  push({
+    id: 'command-palette',
+    label: 'Command Palette…',
+    icon: 'terminal',
+    shortcut: terminalShortcutLabel('P'),
+    run: openCommandPalette,
+  });
+  push({
+    id: 'settings',
+    label: 'Settings',
+    icon: 'settings',
+    shortcut: terminalShortcutLabel('3'),
+    run: openSettingsModal,
+  });
+
+  return {
+    header: editTarget ? 'Text editing' : terminalTarget ? 'Terminal' : 'probeX',
+    editTarget,
+    textSelection,
+    terminalTarget,
+    items,
+  };
+}
+
+function appContextMenuMarkup(items) {
+  return items.map((item, index) => {
+    if (item.separator) {
+      return '<div class="app-context-menu-separator" role="separator"></div>';
+    }
+    const key = item.shortcut
+      ? `<span class="app-context-menu-key">${escapeHtml(item.shortcut)}</span>`
+      : '';
+    return `<button type="button" class="app-context-menu-item" role="menuitem"`
+      + ` data-app-context-index="${index}"${item.disabled ? ' disabled aria-disabled="true"' : ''}>`
+      + `<span class="app-context-menu-icon">${iconMarkup(item.icon)}</span>`
+      + `<span class="app-context-menu-label">${escapeHtml(item.label)}</span>${key}</button>`;
+  }).join('');
+}
+
+function appContextMenuButtons() {
+  if (!els.appContextMenu?.querySelectorAll) { return []; }
+  return Array.from(els.appContextMenu.querySelectorAll('[data-app-context-index]:not(:disabled)'));
+}
+
+function focusAppContextMenuEdge(last = false) {
+  const buttons = appContextMenuButtons();
+  if (!buttons.length) { return; }
+  buttons[last ? buttons.length - 1 : 0].focus();
+}
+
+function moveAppContextMenuFocus(delta) {
+  const buttons = appContextMenuButtons();
+  if (!buttons.length) { return; }
+  const current = buttons.indexOf(document.activeElement);
+  const next = current < 0
+    ? (delta > 0 ? 0 : buttons.length - 1)
+    : (current + delta + buttons.length) % buttons.length;
+  buttons[next].focus();
+}
+
+function restoreAppContextTextSelection(target, selection) {
+  if (!target || !selection) { return; }
+  const tag = String(target.tagName || '').toUpperCase();
+  if ((tag === 'INPUT' || tag === 'TEXTAREA') && typeof target.setSelectionRange === 'function') {
+    target.setSelectionRange(selection.start, selection.end);
+  }
+}
+
+function runAppContextEdit(action) {
+  const target = appContextMenu.editTarget;
+  if (!target) {
+    return runTerminalClipboardAction(action);
+  }
+  target.focus?.({ preventScroll: true });
+  restoreAppContextTextSelection(target, appContextMenu.textSelection);
+  if (action === 'paste') {
+    void pasteClipboardIntoEditable(target);
+    return true;
+  }
+  if (action === 'select-all') {
+    if (typeof target.select === 'function') {
+      target.select();
+      return true;
+    }
+    return document.execCommand('selectAll');
+  }
+  return document.execCommand(action);
+}
+
+function showAppContextMenu(x, y, target) {
+  const menu = els.appContextMenu;
+  if (!menu) { return; }
+  // A second right-click replaces the first menu. Keep the focus that existed
+  // before either menu opened rather than recording the now-hidden menu item.
+  const returnFocus = appContextMenu.open ? appContextMenu.returnFocus : document.activeElement;
+  hideAppContextMenu({ restoreFocus: false });
+  closeAppMenu();
+  hideQcContextMenu();
+  hideFileContextMenu();
+  hideLineContextMenu();
+  hideSessionContextMenu();
+
+  const model = buildAppContextMenuModel(target);
+  appContextMenu.open = true;
+  appContextMenu.items = model.items;
+  appContextMenu.target = target || null;
+  appContextMenu.editTarget = model.editTarget;
+  appContextMenu.textSelection = model.textSelection;
+  appContextMenu.returnFocus = returnFocus;
+
+  menu.innerHTML = `<div class="app-context-menu-head">`
+    + `<img src="./assets/app-icon.png" alt="" aria-hidden="true" draggable="false" class="app-context-menu-mark">`
+    + `<span class="app-context-menu-title">${escapeHtml(model.header)}</span>`
+    + '</div>' + appContextMenuMarkup(model.items);
+  menu.classList.remove('hidden');
+
+  const width = menu.offsetWidth || 224;
+  const height = menu.offsetHeight || 280;
+  const left = Math.max(6, Math.min(x, window.innerWidth - width - 8));
+  const top = Math.max(6, Math.min(y, window.innerHeight - height - 8));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+
+  const first = appContextMenuButtons()[0];
+  first?.focus?.({ preventScroll: true });
+}
+
+function hideAppContextMenu({ restoreFocus = false, focusTarget = null } = {}) {
+  if (!appContextMenu.open && els.appContextMenu?.classList.contains('hidden')) {
+    return;
+  }
+  const target = focusTarget || appContextMenu.returnFocus;
+  appContextMenu.open = false;
+  appContextMenu.items = [];
+  appContextMenu.target = null;
+  appContextMenu.editTarget = null;
+  appContextMenu.textSelection = null;
+  appContextMenu.returnFocus = null;
+  els.appContextMenu?.classList.add('hidden');
+  if (restoreFocus && target && target.isConnected !== false && typeof target.focus === 'function') {
+    target.focus();
+  }
+}
+
+function activateAppContextMenuItem(index) {
+  const item = appContextMenu.items[index];
+  if (!item || item.separator || item.disabled) { return; }
+  const returnFocus = appContextMenu.returnFocus;
+  hideAppContextMenu({ restoreFocus: true, focusTarget: returnFocus });
+  if (typeof item.run === 'function') {
+    const result = item.run();
+    if (result && typeof result.catch === 'function') {
+      result.catch(() => { /* the command reports its own failure */ });
+    }
+  }
+}
+
+function handleAppContextMenuKeydown(event) {
+  if (!appContextMenu.open) { return; }
+  const key = event.key;
+  if (!['Escape', 'ArrowDown', 'ArrowUp', 'Home', 'End', 'Enter', ' ', 'Tab'].includes(key)) {
+    return;
+  }
+  event.stopPropagation();
+  if (key === 'Escape') {
+    event.preventDefault();
+    hideAppContextMenu({ restoreFocus: true });
+    return;
+  }
+  if (key === 'Tab') {
+    event.preventDefault();
+    hideAppContextMenu({ restoreFocus: true });
+    return;
+  }
+  if (key === 'ArrowDown' || key === 'ArrowUp') {
+    event.preventDefault();
+    moveAppContextMenuFocus(key === 'ArrowDown' ? 1 : -1);
+    return;
+  }
+  if (key === 'Home' || key === 'End') {
+    event.preventDefault();
+    focusAppContextMenuEdge(key === 'End');
+    return;
+  }
+  const active = document.activeElement;
+  if (active && els.appContextMenu?.contains?.(active) && typeof active.click === 'function') {
+    event.preventDefault();
+    active.click();
+  }
+}
+
+function bindAppContextMenu() {
+  const menu = els.appContextMenu;
+  if (!menu) { return; }
+
+  // Capture closes an older app menu before a specialist menu can stop the
+  // event on its own target. The bubble listener below opens ours only when no
+  // specialist claimed the right-click with preventDefault/stopPropagation.
+  document.addEventListener('contextmenu', (event) => {
+    if (!menu.contains(event.target)) hideAppContextMenu({ restoreFocus: true });
+  }, true);
+  document.addEventListener('contextmenu', (event) => {
+    if (event.defaultPrevented || menu.contains(event.target)) { return; }
+    event.preventDefault();
+    showAppContextMenu(event.clientX || 0, event.clientY || 0, event.target);
+  });
+
+  menu.addEventListener('click', (event) => {
+    const item = event.target?.closest?.('[data-app-context-index]');
+    if (!item) { return; }
+    activateAppContextMenuItem(Number(item.dataset.appContextIndex));
+  });
+  document.addEventListener('keydown', handleAppContextMenuKeydown, true);
+  document.addEventListener('mousedown', (event) => {
+    if (appContextMenu.open && !menu.contains(event.target)) hideAppContextMenu({ restoreFocus: true });
+  });
+  document.addEventListener('scroll', (event) => {
+    if (appContextMenu.open && !menu.contains(event.target)) hideAppContextMenu({ restoreFocus: false });
+  }, true);
+  window.addEventListener('blur', () => hideAppContextMenu({ restoreFocus: false }));
+  window.addEventListener('resize', () => hideAppContextMenu({ restoreFocus: false }));
+}
+
 function bindAssistantDisclosures() {
   document.querySelectorAll('[data-aa-disclosure]').forEach((section) => {
     const toggle = section.querySelector('.aa-disclosure-toggle');
@@ -2622,6 +3040,7 @@ function bindAssistantDisclosures() {
 function bindUi() {
   bindWindowControls();
   bindAppMenu();
+  bindAppContextMenu();
   document.getElementById('refresh-ports')?.addEventListener('click', refreshPorts);
   // Session control card actions delegated via els.sessionCtrlCards
   bindSessionCtrlCardDelegation();
@@ -2630,7 +3049,6 @@ function bindUi() {
   els.qcManageBtn?.addEventListener('click', openQcManageModal);
   els.qcAddNewBtn?.addEventListener('click', () => openQcEditor(null));
   els.qcSearch?.addEventListener('input', () => renderQuickCommands());
-  els.closeSessionBtn?.addEventListener('click', closeSession);
   els.sendScriptBtn?.addEventListener('click', sendScript);
   els.importScriptBtn?.addEventListener('click', () => els.scriptFileInput?.click());
   els.scriptFileInput?.addEventListener('change', importScriptFromFile);
@@ -2652,6 +3070,12 @@ function bindUi() {
     updateScrollbackControl(value);
     state.profile.settings.scrollback = value;
     applyScrollbackToTerminals(value);
+    void saveProfile();
+  });
+  els.settingRecordingMaxMb?.addEventListener('change', () => {
+    const value = clampRecordingMaxMb(els.settingRecordingMaxMb.value);
+    els.settingRecordingMaxMb.value = String(value);
+    state.profile.settings.recordingMaxMb = value;
     void saveProfile();
   });
   els.settingTerminalFontSize?.addEventListener('change', () => {
@@ -2709,6 +3133,8 @@ function bindUi() {
   });
   els.exportTerminalLogBtn?.addEventListener('click', () => void exportTerminalLog());
   els.copyTerminalLogBtn?.addEventListener('click', () => void copyTerminalLog());
+  els.terminalBufferOverflowExportBtn?.addEventListener('click', () => void exportTerminalBufferOverflow());
+  els.terminalBufferOverflowClearBtn?.addEventListener('click', clearTerminalBufferOverflowNow);
   els.openPaletteBtn?.addEventListener('click', openCommandPalette);
   els.toggleConsoleBtn?.addEventListener('click', toggleConsolePanel);
   els.settingAtPanelVisible?.addEventListener('change', () => {
@@ -2896,17 +3322,9 @@ function bindUi() {
   els.logMonitorToggle?.addEventListener('click', logMonitorToggle);
   els.logMonitorExport?.addEventListener('click', () => void logMonitorExport());
   els.logMonitorClear?.addEventListener('click', logMonitorClear);
-  els.logMonitorLoadObserve?.addEventListener('click', () => void logMonitorLoadObserve());
   els.logMonitorContextWindow?.addEventListener('change', () => {
     state.logMonitor.contextWindow = logMonitorGetContextWindow();
     scheduleTrackRailRender();
-  });
-  els.observeFileInput?.addEventListener('change', (e) => {
-    const file = e.target?.files?.[0];
-    if (file) {
-      logMonitorHandleObserveFile(file);
-      els.observeFileInput.value = '';
-    }
   });
 
   // Auto Reply
@@ -3328,12 +3746,16 @@ function showToolset() {
   updateSummary('Tools', 'Ready', 'iPerf3, SMS PDU, File Transfer, USB Device Tree');
 }
 
-function toolRailSummary(tab) {
-  if (tab === 'iperf') return ['iPerf3', 'Ready', 'Run bandwidth tests and generate reports'];
-  if (tab === 'sms-pdu') return ['SMS PDU', 'Ready', 'Encode / decode SMS PDU per 3GPP TS 23.040'];
-  if (tab === 'file-xfer') return ['File Transfer', 'Ready', 'FTP / SFTP file operations'];
-  if (tab === 'usb-tree') return ['USB Tree', 'Ready', 'Topology, interfaces and the evidence behind each role'];
-  return ['Tools', 'Ready', 'iPerf3, SMS PDU, File Transfer, USB Device Tree'];
+function setToolsetBackVisible(visible) {
+  state.toolsetBackVisible = Boolean(visible);
+  if (els.workspace) {
+    els.workspace.dataset.toolsetBack = state.toolsetBackVisible ? 'true' : 'false';
+  }
+}
+
+function openToolFromRail(tab, cameFromToolset) {
+  setActiveTab(tab);
+  if (cameFromToolset) setToolsetBackVisible(true);
 }
 
 function bindSessionDrawerButtons() {
@@ -3361,6 +3783,9 @@ function bindHeaderToolbar() {
   });
   els.terminalTimestampToggle?.addEventListener('click', () => {
     setTerminalTimestamps(!state.terminalTimestamps);
+  });
+  els.terminalLogShieldToggle?.addEventListener('click', () => {
+    setTerminalLogShield(!state.terminalLogShield);
   });
 
   // Overflow menu toggle
@@ -3420,16 +3845,17 @@ async function runRailAction(action) {
   // button's panel, so the terminal toggle has to judge what was on screen when
   // the user clicked, not what the preamble leaves behind.
   // Either drawer counts: both stand in for the terminal's block menu.
+  const toolsetWasOpen = isToolsDrawerOpen();
   const drawerWasOpen = Boolean(els.sessionDrawer
-    && !els.sessionDrawer.classList.contains('hidden')) || isToolsDrawerOpen();
+    && !els.sessionDrawer.classList.contains('hidden')) || toolsetWasOpen;
 
   if (action !== 'sessions') {
     // Hide session drawer when switching to another rail action
     setSessionDrawerVisible(false);
   }
-  // Choosing a tool (or any other rail destination) gives the sidebar back to
-  // its normal panel. The toolset is reopened deliberately with All tools.
-  if (action !== 'tools') {
+  // Tool cards switch only the workspace; the toolset stays beside them. Other
+  // destinations give the sidebar back to their own panel.
+  if (action !== 'tools' && !TOOL_RAIL_ACTIONS.has(action)) {
     setToolsDrawerVisible(false);
   }
 
@@ -3480,12 +3906,9 @@ async function runRailAction(action) {
       return;
     }
     const lastTool = normalizeToolTab(state.lastTool);
-    if (!lastTool) {
-      showToolset();
-      return;
-    }
-    setActiveTab(lastTool);
-    updateSummary(...toolRailSummary(lastTool));
+    if (lastTool) setActiveTab(lastTool);
+    showToolset();
+    setToolsetBackVisible(true);
     return;
   }
   if (action === 'analysis') {
@@ -3499,7 +3922,7 @@ async function runRailAction(action) {
     return;
   }
   if (action === 'iperf') {
-    setActiveTab('iperf');
+    openToolFromRail('iperf', toolsetWasOpen);
     updateSummary('iPerf3', 'Ready', 'Run bandwidth tests and generate reports');
     return;
   }
@@ -3515,19 +3938,19 @@ async function runRailAction(action) {
     return;
   }
   if (action === 'sms-pdu') {
-    setActiveTab('sms-pdu');
+    openToolFromRail('sms-pdu', toolsetWasOpen);
     highlightRailAction('sms-pdu');
     updateSummary('SMS PDU', 'Ready', 'Encode / decode SMS PDU per 3GPP TS 23.040');
     return;
   }
   if (action === 'file-xfer') {
-    setActiveTab('file-xfer');
+    openToolFromRail('file-xfer', toolsetWasOpen);
     highlightRailAction('file-xfer');
     updateSummary('File Transfer', 'Ready', 'FTP / SFTP file operations');
     return;
   }
   if (action === 'usb-tree') {
-    setActiveTab('usb-tree');
+    openToolFromRail('usb-tree', toolsetWasOpen);
     highlightRailAction('usb-tree');
     updateSummary('USB Tree', 'Ready', 'Topology, interfaces and the evidence behind each role');
     return;
@@ -4287,6 +4710,7 @@ function fitAllTerminals() {
   for (const [, entry] of terminalMap) {
     fitAndSnapTerminal(entry.xterm, entry.xtermFit);
   }
+  updateTerminalSessionBadge();
   scheduleLiveLineNumberRefresh();
 }
 
@@ -4305,7 +4729,7 @@ function fitAllTerminals() {
 function createTerminalInstance(opts) {
   const {
     host, slotAttr, hidden = false, scrollback, cols, rows,
-    highlight = false, onData = null,
+    highlight = false, onData = null, bufferKey = '',
   } = opts || {};
   if (!host) return null;
 
@@ -4323,7 +4747,7 @@ function createTerminalInstance(opts) {
     allowProposedApi: true,
     cursorBlink: true,
     convertEol: true,
-    scrollback,
+    scrollback: terminalBufferCapacity(scrollback),
     fontFamily: 'JetBrains Mono, Cascadia Code, Consolas, monospace',
     fontSize: clampTerminalFontSize(state.profile?.settings?.fontSize),
     // DOM rows clip at the cell boundary; leave room for low glyphs such as _.
@@ -4358,6 +4782,7 @@ function createTerminalInstance(opts) {
   term.onWriteParsed(() => {
     scheduleLiveLineNumberRefresh();
     if (term === activeTerminalForJump()) { scheduleAnalysisRefresh(); }
+    maybePromptTerminalBufferOverflow(term, bufferKey);
   });
 
   term.open(slot);
@@ -4423,6 +4848,18 @@ function initWindowResizeHandler() {
       renderIperfChart(state.iperf.chartSeries, state.iperf.chartOptions || {});
     }
   });
+}
+
+// The header's session strip can run out of room without the window changing:
+// opening or dragging the Assistant panel, widening the sidebar, or toggling a
+// dock all resize the workspace. Re-evaluate the strip from the workspace box so
+// it folds as soon as the pills would be clipped.
+function initTerminalSessionTabsResize() {
+  if (typeof ResizeObserver !== 'function' || !els.workspace) return;
+  terminalSessionTabsResizeObserver = new ResizeObserver(function() {
+    updateTerminalSessionBadge();
+  });
+  terminalSessionTabsResizeObserver.observe(els.workspace);
 }
 
 function bindBoundedWheel(element) {
@@ -4534,6 +4971,7 @@ function initXterm() {
   });
   state.activeTerminalKey = '';
   state.xtermReady = true;
+  syncTerminalLogShieldButton();
 }
 
 function createSessionTerminal(sessionId, port) {
@@ -4545,6 +4983,7 @@ function createSessionTerminal(sessionId, port) {
     slotAttr: sessionId,
     hidden: true,
     scrollback: clampScrollback(state.profile?.settings?.scrollback),
+    bufferKey: sessionId,
     // Remote shells manage their own SGR state; highlighting them would fight it.
     highlight: sessionType !== 'ssh' && sessionType !== 'telnet',
     // Bound to this specific session, not to whatever is active.
@@ -4636,6 +5075,7 @@ function activateSessionTerminal(sessionId) {
 
   scheduleAnalysisRefresh();
   scheduleLiveLineNumberRefresh();
+  syncTerminalLogShieldButton();
   if (xterm && typeof xterm.focus === 'function') xterm.focus();
 }
 
@@ -4643,6 +5083,7 @@ function syncAtPanelButton() {
   if (els.atStatusPill) {
     els.atStatusPill.classList.toggle('is-active', state.atPanelVisible);
     els.atStatusPill.title = state.atPanelVisible ? 'AT Panel On' : 'AT Panel Off';
+    els.atStatusPill.setAttribute('aria-label', els.atStatusPill.title);
     els.atStatusPill.setAttribute('aria-pressed', String(state.atPanelVisible));
   }
   if (els.atComposerDock) {
@@ -4683,6 +5124,238 @@ function autoSyncAtPanelForPort(port) {
   const changed = state.atPanelVisible !== visible;
   setAtPanelVisible(visible);
   return changed;
+}
+
+function terminalAlternateScreenReported(term) {
+  return String(term?.buffer?.active?.type || '').toLowerCase() === 'alternate';
+}
+
+// xterm's buffer type tells us where the emulator is now, but a chunk that
+// enters or leaves the alternate buffer is parsed asynchronously. Tracking the
+// DEC private modes in the byte stream lets the display route decide before the
+// next chunk arrives, and keeps the state correct across split reads.
+function nextTerminalAlternateScreenState(current, text) {
+  let alternate = current === true;
+  ALT_SCREEN_MODE_PATTERN.lastIndex = 0;
+  let match;
+  while ((match = ALT_SCREEN_MODE_PATTERN.exec(String(text || ''))) !== null) {
+    alternate = match[1] === 'h';
+  }
+  return alternate;
+}
+
+function terminalShieldState(entry) {
+  if (!entry.shieldState) {
+    entry.shieldState = {
+      alternate: null,
+      pending: '',
+      hidden: [],
+      hiddenChars: 0,
+      hiddenLines: 0,
+      dropped: false,
+      inKernelLine: false,
+      suppressLeadingLf: false,
+      timer: null,
+    };
+  }
+  return entry.shieldState;
+}
+
+function clearTerminalShieldTimer(shield) {
+  if (shield?.timer !== null && shield?.timer !== undefined) {
+    clearTimeout(shield.timer);
+    shield.timer = null;
+  }
+}
+
+function terminalPlainTextForKernelMatch(text) {
+  return String(text || '').replace(ANSI_ANY_PATTERN, '').replace(/^\ufeff/, '');
+}
+
+function isKernelConsoleLogLine(text) {
+  const plain = terminalPlainTextForKernelMatch(text);
+  return KERNEL_CONSOLE_LINE_PATTERN.test(plain) || SYSLOG_CONSOLE_LINE_PATTERN.test(plain);
+}
+
+function couldBecomeKernelConsoleLog(text) {
+  const plain = terminalPlainTextForKernelMatch(text);
+  if (!plain || plain.length > 80 || /[\r\n]/.test(plain)) { return false; }
+  // Only hold a short unfinished line that can still grow into Linux printk's
+  // `[ 123.456]`. Holding arbitrary vi text would add latency to every redraw.
+  const compact = plain.trimEnd();
+  return /^(?:<[0-9]{0,3}>?)?\s*\[?\s*[0-9]{0,4}(?:\.[0-9]{0,6})?\s*\]?$/.test(compact)
+    && /\[|<|\./.test(compact);
+}
+
+function stashShieldedTerminalLog(entry, text) {
+  if (!text) { return; }
+  const shield = terminalShieldState(entry);
+  shield.hidden.push(String(text));
+  shield.hiddenChars += String(text).length;
+  while (shield.hiddenChars > SHIELDED_LOG_MAX_CHARS && shield.hidden.length > 1) {
+    const removed = shield.hidden.shift();
+    shield.hiddenChars -= removed.length;
+    shield.dropped = true;
+  }
+  while (shield.hidden.length > SHIELDED_LOG_MAX_LINES) {
+    const removed = shield.hidden.shift();
+    shield.hiddenChars -= removed.length;
+    shield.dropped = true;
+  }
+}
+
+function scheduleShieldedPendingFlush(sessionId, entry) {
+  const shield = terminalShieldState(entry);
+  clearTerminalShieldTimer(shield);
+  if (!shield.pending) { return; }
+  shield.timer = setTimeout(() => {
+    shield.timer = null;
+    const pending = shield.pending;
+    shield.pending = '';
+    if (!pending || !entry.xterm) { return; }
+    queueTerminalWrite(entry.xterm, pending, { monitor: false, raw: true });
+  }, SHIELD_PARTIAL_TIMEOUT_MS);
+}
+
+/**
+ * Removes complete kernel/syslog lines from the alternate-screen display and
+ * keeps them for replay once the full-screen program exits. The bytes still
+ * reached the session capture and automation before this point.
+ */
+function shieldTerminalOutputForSession(sessionId, term, text) {
+  const entry = terminalMap.get(sessionId);
+  if (!entry) { return { displayText: text, releaseAfterWrite: false, shielded: false }; }
+  const shield = terminalShieldState(entry);
+  if (shield.alternate === null) {
+    shield.alternate = terminalAlternateScreenReported(term);
+  }
+
+  const before = shield.alternate === true;
+  const after = nextTerminalAlternateScreenState(before, text);
+  shield.alternate = after;
+  if (!state.terminalLogShield || !before || !after) {
+    clearTerminalShieldTimer(shield);
+    let displayText = text;
+    if (shield.pending) {
+      displayText = shield.pending + displayText;
+      shield.pending = '';
+    }
+    return { displayText, releaseAfterWrite: before && !after, shielded: false };
+  }
+
+  let source = shield.pending + String(text || '');
+  shield.pending = '';
+  if (shield.suppressLeadingLf && source.startsWith('\n')) {
+    source = source.slice(1);
+  }
+  shield.suppressLeadingLf = false;
+
+  let displayText = '';
+  let shielded = false;
+  let offset = 0;
+  while (offset < source.length) {
+    let end = offset;
+    while (end < source.length && source[end] !== '\r' && source[end] !== '\n') { end += 1; }
+    const line = source.slice(offset, end);
+    let ending = '';
+    if (end < source.length) {
+      ending = source[end] === '\r' && source[end + 1] === '\n' ? '\r\n' : source[end];
+      offset = end + ending.length;
+    } else {
+      offset = end;
+    }
+
+    const continuesHidden = shield.inKernelLine;
+    const matched = isKernelConsoleLogLine(line);
+    if (continuesHidden || matched) {
+      shielded = true;
+      if (!continuesHidden) { shield.hiddenLines += 1; }
+      stashShieldedTerminalLog(entry, line + ending);
+      shield.inKernelLine = ending === '';
+      shield.suppressLeadingLf = ending === '\r';
+    } else if (!ending && couldBecomeKernelConsoleLog(line)) {
+      shield.pending = line;
+      scheduleShieldedPendingFlush(sessionId, entry);
+    } else {
+      displayText += line + ending;
+      shield.inKernelLine = false;
+      shield.suppressLeadingLf = false;
+    }
+    if (!ending) { break; }
+  }
+  if (shield.hiddenLines > 0) { syncTerminalLogShieldButton(); }
+  return { displayText, releaseAfterWrite: false, shielded };
+}
+
+function releaseShieldedTerminalLogs(sessionId, term, { disabled = false } = {}) {
+  const entry = terminalMap.get(sessionId);
+  if (!entry || !term) { return; }
+  const shield = terminalShieldState(entry);
+  clearTerminalShieldTimer(shield);
+  const hidden = shield.hidden.join('');
+  const count = shield.hiddenLines;
+  const dropped = shield.dropped;
+  shield.hidden = [];
+  shield.hiddenChars = 0;
+  shield.hiddenLines = 0;
+  shield.dropped = false;
+  shield.inKernelLine = false;
+  shield.suppressLeadingLf = false;
+  if (!hidden) {
+    syncTerminalLogShieldButton();
+    return;
+  }
+  const action = disabled
+    ? 'Log Shield disabled'
+    : 'Full-screen app closed';
+  const tail = dropped ? ' Showing the most recent lines; the raw capture still has all bytes.' : '';
+  const notice = `${action}: replayed ${count} held kernel log line${count === 1 ? '' : 's'}.${tail}\r\n`;
+  const translated = window.probexI18n?.t?.(notice.trim()) ?? notice.trim();
+  queueTerminalWrite(term, appTerminalNotice(`[probeX] ${translated}\r\n`), { monitor: false, raw: true });
+  queueTerminalWrite(term, hidden, { monitor: true });
+  if (sessionId === state.activeTerminalKey) { appendTerminal(hidden, false); }
+  else { entry.text = appendBoundedText(entry.text || '', hidden, false, MAX_TERMINAL_TEXT_CHARS); }
+  syncTerminalLogShieldButton();
+}
+
+function syncTerminalLogShieldButton() {
+  const button = els.terminalLogShieldToggle;
+  if (!button) { return; }
+  const entry = terminalMap.get(state.activeTerminalKey);
+  const hidden = Number(entry?.shieldState?.hiddenLines || 0);
+  const translate = window.probexI18n?.t?.bind(window.probexI18n) ?? ((value) => value);
+  button.classList.toggle('is-active', state.terminalLogShield);
+  button.setAttribute('aria-pressed', String(state.terminalLogShield));
+  if (els.terminalLogShieldCount) {
+    els.terminalLogShieldCount.textContent = hidden > 999 ? '999+' : (hidden > 0 ? String(hidden) : '');
+    els.terminalLogShieldCount.classList.toggle('hidden', hidden <= 0);
+  }
+  const title = state.terminalLogShield
+    ? (hidden > 0
+      ? `Holding ${hidden} kernel log line${hidden === 1 ? '' : 's'} while the full-screen app is open`
+      : 'Hold kernel logs while a full-screen terminal app is open')
+    : 'Kernel log shield off';
+  const translatedTitle = translate(title);
+  button.title = translatedTitle;
+  button.setAttribute('aria-label', translatedTitle);
+}
+
+function setTerminalLogShield(enabled) {
+  state.terminalLogShield = enabled === true;
+  if (!state.terminalLogShield) {
+    const activeId = state.activeTerminalKey;
+    const activeEntry = terminalMap.get(activeId);
+    if (activeEntry?.xterm && activeEntry?.shieldState?.pending) {
+      const pending = activeEntry.shieldState.pending;
+      activeEntry.shieldState.pending = '';
+      clearTerminalShieldTimer(activeEntry.shieldState);
+      queueTerminalWrite(activeEntry.xterm, pending, { monitor: false, raw: true });
+    }
+    if (activeEntry?.xterm && activeEntry?.shieldState?.hiddenLines > 0) {
+      releaseShieldedTerminalLogs(activeId, activeEntry.xterm, { disabled: true });
+    }
+  }
+  syncTerminalLogShieldButton();
 }
 
 function isAutoOpenAtPanelEnabled() {
@@ -4954,10 +5627,19 @@ async function connectPort(options = {}) {
     appendTerminal(`[app] refused serial connect for remote endpoint: ${port}`);
     return;
   }
+  // Retry is also a navigation action: show the session being retried before
+  // its connection attempt starts. Otherwise its progress and failure text look
+  // like they happened in whichever other terminal happened to be active.
+  if (options.sessionId && options.fromReconnect !== true) {
+    selectSessionForView(options.sessionId);
+  }
+  const noticeSessionId = options.sessionId || state.sessionsCache?.find((session) =>
+    session.port === port && terminalMap.has(session.sessionId)
+  )?.sessionId || '';
   if (serialConnectInFlight) {
     if (options.fromReconnect !== true) {
-      appendTerminal(`[app] still opening ${port}; wait for that connection to finish.`);
-      writeToTerminals(`\r\n\x1b[33m[connect] still opening ${port}…\x1b[0m\r\n`);
+      appendTerminalForSession(`[app] still opening ${port}; wait for that connection to finish.`, noticeSessionId);
+      writeToTerminalForSession(noticeSessionId, `\r\n\x1b[33m[connect] still opening ${port}…\x1b[0m\r\n`);
     }
     return;
   }
@@ -4986,11 +5668,12 @@ async function connectPort(options = {}) {
     // port can take a moment to open, and leaving the modal close on the old
     // view made a normal open and a blocked open look identical.
     setActiveTab('terminal');
-    appendTerminal(`[app] opening ${port} @ ${config.baudrate}…`);
-    writeToTerminals(`\r\n\x1b[36m[connect] Opening ${port} @ ${config.baudrate}…\x1b[0m\r\n`);
+    appendTerminalForSession(`[app] opening ${port} @ ${config.baudrate}…`, noticeSessionId);
+    writeToTerminalForSession(noticeSessionId, `\r\n\x1b[36m[connect] Opening ${port} @ ${config.baudrate}…\x1b[0m\r\n`);
   }
 
   try {
+    const previousSessionId = state.sessionId;
     const payload = await requestJson('/api/serial/connect', {
       method: 'POST',
       body: config,
@@ -5014,7 +5697,14 @@ async function connectPort(options = {}) {
     state.sessionsCache.push(payload);
     updateFooterStatus();
     createSessionTerminal(payload.sessionId, port);
-    activateSessionTerminal(payload.sessionId);
+    if (options.fromReconnect === true && previousSessionId && previousSessionId !== payload.sessionId
+        && state.sessionsCache.some((session) => session.sessionId === previousSessionId)) {
+      // A background reconnect must not steal the terminal someone is reading.
+      state.sessionId = previousSessionId;
+      activateSessionTerminal(previousSessionId);
+    } else {
+      activateSessionTerminal(payload.sessionId);
+    }
     // A session handed the main panel has to put that panel on screen:
     // connecting from the USB tree (whose device rows open the New Session
     // modal) otherwise looked like a no-op. An unattended reconnect is
@@ -5023,8 +5713,9 @@ async function connectPort(options = {}) {
     if (options.fromReconnect !== true && state.activeTab !== 'terminal') {
       setActiveTab('terminal');
     }
-    appendTerminal(`[app] ${port} @ ${payload.baudrate} connected`);
-    writeToTerminals(`\r\n${appTerminalNotice(`[connect] ${port} @ ${payload.baudrate} connected successfully`, { connected: true })}\r\n`);
+    const connectedSessionId = options.fromReconnect === true ? payload.sessionId : state.sessionId;
+    appendTerminalForSession(`[app] ${port} @ ${payload.baudrate} connected`, connectedSessionId);
+    writeToTerminalForSession(connectedSessionId, `\r\n${appTerminalNotice(`[connect] ${port} @ ${payload.baudrate} connected successfully`, { connected: true })}\r\n`);
     autoSyncAtPanelForPort(port);
     rememberRecentPort(port);
     await saveProfile();
@@ -5033,8 +5724,8 @@ async function connectPort(options = {}) {
     if (generation !== serialConnectGeneration) return;
     updateFooterStatus();
     const message = `connect failed: ${error.message}`;
-    appendTerminal(`[app] ${message}`);
-    writeToTerminals(`\r\n\x1b[31m[${message}]\x1b[0m\r\n`);
+    appendTerminalForSession(`[app] ${message}`, noticeSessionId);
+    writeToTerminalForSession(noticeSessionId, `\r\n\x1b[31m[${message}]\x1b[0m\r\n`);
     if (options.fromReconnect === true) {
       scheduleReconnect(message);
     }
@@ -5065,7 +5756,7 @@ async function disconnectSession(sessionId) {
     const session = getActiveSessionInfo(sessionId);
     const protocol = session && (session.type === 'ssh' || session.type === 'telnet') ? session.type : 'serial';
     await requestJson(`/api/${protocol}/${encodeURIComponent(sessionId)}/disconnect`, { method: 'POST', body: {} });
-    appendTerminal(`[app] disconnected ${sessionId}`);
+    appendTerminalForSession(`[app] disconnected ${sessionId}`, sessionId);
     destroySessionTerminal(sessionId);
     if (wasActive) {
       state.sessionId = '';
@@ -5078,7 +5769,7 @@ async function disconnectSession(sessionId) {
     }
   } catch (error) {
     updateFooterStatus();
-    appendTerminal(`[app] disconnect failed: ${error.message}`);
+    appendTerminalForSession(`[app] disconnect failed: ${error.message}`, sessionId);
   }
 }
 
@@ -6061,6 +6752,33 @@ function clampScrollback(value) {
   return Math.min(MAX_SCROLLBACK, Math.max(MIN_SCROLLBACK, Math.floor(number)));
 }
 
+// The user-facing setting is the prompt threshold. xterm receives the larger
+// capacity so it does not trim rows while the export dialog is waiting.
+function terminalBufferReserve(value) {
+  const limit = clampScrollback(value);
+  const proportional = Math.ceil(limit * TERMINAL_BUFFER_RESERVE_RATIO);
+  return Math.max(
+    MIN_TERMINAL_BUFFER_RESERVE,
+    Math.min(MAX_TERMINAL_BUFFER_RESERVE, proportional),
+  );
+}
+
+function terminalBufferCapacity(value) {
+  const limit = clampScrollback(value);
+  return limit + terminalBufferReserve(limit);
+}
+
+function terminalBufferLimitReached(lineCount, value) {
+  const lines = Number(lineCount);
+  return Number.isFinite(lines) && lines > clampScrollback(value);
+}
+
+function clampRecordingMaxMb(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) { return DEFAULT_RECORDING_MAX_MB; }
+  return Math.min(MAX_RECORDING_MAX_MB, Math.max(MIN_RECORDING_MAX_MB, Math.floor(number)));
+}
+
 function updateScrollbackControl(value) {
   const scrollback = clampScrollback(value);
   if (els.settingScrollback) {
@@ -6079,10 +6797,166 @@ function updateScrollbackControl(value) {
 // updated in place instead of waiting for a reconnect.
 function applyScrollbackToTerminals(value) {
   const scrollback = clampScrollback(value);
-  if (xterm) { xterm.options.scrollback = scrollback; }
+  const capacity = terminalBufferCapacity(scrollback);
+  if (xterm) { xterm.options.scrollback = capacity; }
   terminalMap.forEach((entry) => {
-    if (entry?.xterm) { entry.xterm.options.scrollback = scrollback; }
+    if (entry?.xterm) { entry.xterm.options.scrollback = capacity; }
   });
+  maybePromptTerminalBufferOverflow(xterm, state.activeTerminalKey);
+}
+
+function terminalForBufferKey(sessionId) {
+  if (sessionId === state.activeTerminalKey && xterm) { return xterm; }
+  return terminalMap.get(sessionId)?.xterm || null;
+}
+
+function terminalBufferOverflowLabel(sessionId) {
+  const entry = terminalMap.get(sessionId);
+  const session = (state.sessionsCache || []).find((item) => item.sessionId === sessionId);
+  const alias = session ? sessionAliasFor(session) : '';
+  return alias || entry?.port || session?.port || sessionId || 'serial';
+}
+
+// Reads the retained rows rather than the bounded application text. This is the
+// content the dialog is protecting: xterm's scrollback can be much larger than
+// MAX_TERMINAL_TEXT_CHARS, and exporting the smaller mirror would lose lines.
+function terminalBufferPlainText(term) {
+  const buffer = term?.buffer?.active;
+  if (!buffer || typeof buffer.getLine !== 'function') { return ''; }
+  const cursorRow = Math.max(0, Number(buffer.baseY || 0)) + Math.max(0, Number(buffer.cursorY || 0));
+  const end = Math.min(Math.max(0, Number(buffer.length || 0) - 1), cursorRow);
+  const lines = [];
+  for (let row = 0; row <= end; row += 1) {
+    const line = buffer.getLine(row);
+    lines.push(line && typeof line.translateToString === 'function' ? line.translateToString(true) : '');
+  }
+  while (lines.length && !lines[lines.length - 1].trim()) { lines.pop(); }
+  return lines.join('\n');
+}
+
+function clearTerminalBufferOverflowTimers() {
+  const overflow = state.terminalBufferOverflow;
+  if (overflow.timer !== null) { clearTimeout(overflow.timer); }
+  if (overflow.tickTimer !== null) { clearInterval(overflow.tickTimer); }
+  overflow.timer = null;
+  overflow.tickTimer = null;
+}
+
+function terminalBufferOverflowView() {
+  const overflow = state.terminalBufferOverflow;
+  const sessionId = overflow.sessionId;
+  const term = sessionId ? terminalForBufferKey(sessionId) : null;
+  const lineCount = terminalLineCount(term);
+  const limit = clampScrollback(state.profile?.settings?.scrollback);
+  const reserve = terminalBufferReserve(limit);
+  const seconds = Math.max(0, Math.ceil((overflow.deadline - Date.now()) / 1000));
+  const translated = (text) => window.probexI18n?.t?.(text) ?? text;
+  const detail = translated('The terminal for {port} has reached its {limit}-line limit. {reserve} reserved lines keep receiving output while you decide. Export the log now, or the buffer will clear and line numbers restart at 1 after the countdown.')
+    .replace('{port}', terminalBufferOverflowLabel(sessionId))
+    .replace('{limit}', limit.toLocaleString('en-US'))
+    .replace('{reserve}', reserve.toLocaleString('en-US'));
+
+  if (els.terminalBufferOverflowPort) { els.terminalBufferOverflowPort.textContent = terminalBufferOverflowLabel(sessionId); }
+  if (els.terminalBufferOverflowLines) { els.terminalBufferOverflowLines.textContent = lineCount.toLocaleString('en-US'); }
+  if (els.terminalBufferOverflowLimit) { els.terminalBufferOverflowLimit.textContent = limit.toLocaleString('en-US'); }
+  if (els.terminalBufferOverflowReserve) { els.terminalBufferOverflowReserve.textContent = reserve.toLocaleString('en-US'); }
+  if (els.terminalBufferOverflowMessage) { els.terminalBufferOverflowMessage.textContent = detail; }
+  if (els.terminalBufferOverflowCountdown) {
+    els.terminalBufferOverflowCountdown.textContent = overflow.exporting
+      ? translated('Waiting for the export dialog…')
+      : `${translated('Auto-clear in')} ${seconds}s`;
+  }
+  if (els.terminalBufferOverflowExportBtn) { els.terminalBufferOverflowExportBtn.disabled = overflow.exporting; }
+  if (els.terminalBufferOverflowClearBtn) { els.terminalBufferOverflowClearBtn.disabled = overflow.exporting; }
+}
+
+function armTerminalBufferOverflowTimer(sessionId) {
+  const overflow = state.terminalBufferOverflow;
+  clearTerminalBufferOverflowTimers();
+  overflow.deadline = Date.now() + TERMINAL_BUFFER_OVERFLOW_TIMEOUT_MS;
+  overflow.timer = setTimeout(() => {
+    if (state.terminalBufferOverflow.sessionId !== sessionId) { return; }
+    finishTerminalBufferOverflow({ clear: true, reason: 'timeout' });
+  }, TERMINAL_BUFFER_OVERFLOW_TIMEOUT_MS);
+  overflow.tickTimer = setInterval(terminalBufferOverflowView, 1000);
+}
+
+function showTerminalBufferOverflow(sessionId) {
+  if (!sessionId || !terminalForBufferKey(sessionId)) { return; }
+  const overflow = state.terminalBufferOverflow;
+  clearTerminalBufferOverflowTimers();
+  overflow.sessionId = sessionId;
+  overflow.exporting = false;
+  els.terminalBufferOverflowModal?.classList.remove('hidden');
+  armTerminalBufferOverflowTimer(sessionId);
+  terminalBufferOverflowView();
+  els.terminalBufferOverflowExportBtn?.focus?.();
+}
+
+function maybePromptTerminalBufferOverflow(term, sessionId) {
+  if (!sessionId || !term?.buffer?.active) { return; }
+  const limit = clampScrollback(state.profile?.settings?.scrollback);
+  if (!terminalBufferLimitReached(term.buffer.active.length, limit)) { return; }
+  const overflow = state.terminalBufferOverflow;
+  if (overflow.sessionId === sessionId) {
+    terminalBufferOverflowView();
+    return;
+  }
+  if (overflow.sessionId) {
+    if (!overflow.queue.includes(sessionId)) { overflow.queue.push(sessionId); }
+    return;
+  }
+  showTerminalBufferOverflow(sessionId);
+}
+
+function showNextTerminalBufferOverflow() {
+  const overflow = state.terminalBufferOverflow;
+  while (!overflow.sessionId && overflow.queue.length) {
+    const next = overflow.queue.shift();
+    const term = terminalForBufferKey(next);
+    if (!term) { continue; }
+    if (terminalBufferLimitReached(terminalLineCount(term), state.profile?.settings?.scrollback)) {
+      showTerminalBufferOverflow(next);
+    }
+  }
+}
+
+function finishTerminalBufferOverflow({ clear = true, reason = 'manual' } = {}) {
+  const overflow = state.terminalBufferOverflow;
+  const sessionId = overflow.sessionId;
+  if (!sessionId) { return; }
+  clearTerminalBufferOverflowTimers();
+  overflow.sessionId = '';
+  overflow.deadline = 0;
+  overflow.exporting = false;
+  els.terminalBufferOverflowModal?.classList.add('hidden');
+  if (clear) { clearTerminalForSession(sessionId, { reason }); }
+  showNextTerminalBufferOverflow();
+}
+
+async function exportTerminalBufferOverflow() {
+  const overflow = state.terminalBufferOverflow;
+  const sessionId = overflow.sessionId;
+  if (!sessionId || overflow.exporting) { return; }
+  // Opening the save dialog is the user handling the prompt. Stop the clock
+  // while the OS owns the interaction; canceling it starts a fresh countdown.
+  clearTerminalBufferOverflowTimers();
+  overflow.deadline = 0;
+  overflow.exporting = true;
+  terminalBufferOverflowView();
+  const saved = await exportTerminalBufferForSession(sessionId);
+  if (state.terminalBufferOverflow.sessionId !== sessionId) { return; }
+  overflow.exporting = false;
+  if (saved) {
+    finishTerminalBufferOverflow({ clear: true, reason: 'exported' });
+  } else {
+    armTerminalBufferOverflowTimer(sessionId);
+    terminalBufferOverflowView();
+  }
+}
+
+function clearTerminalBufferOverflowNow() {
+  finishTerminalBufferOverflow({ clear: true, reason: 'user' });
 }
 
 // ── Terminal text zoom ────────────────────────────────────────────────
@@ -6880,7 +7754,9 @@ function logMonitorWantsFeed() {
 // the wrapper's carried tail first and skips re-highlighting. Hint text has no
 // newline, so the normal path would hold it in `carryOver` and splice it into
 // the next device line.
-function queueTerminalWrite(term, text, { monitor = true, raw = false, monitorText = text, timestamps = null } = {}) {
+function queueTerminalWrite(term, text, {
+  monitor = true, raw = false, monitorText = text, timestamps = null, onDone = null,
+} = {}) {
   if (!term) { return; }
   const value = String(text == null ? '' : text);
   if (!value) { return; }
@@ -6889,7 +7765,7 @@ function queueTerminalWrite(term, text, { monitor = true, raw = false, monitorTe
     queue = { entries: [], writing: false, closed: false };
     logMonitorWriteQueues.set(term, queue);
   }
-  queue.entries.push({ text: value, monitor, raw, monitorText, timestamps });
+  queue.entries.push({ text: value, monitor, raw, monitorText, timestamps, onDone });
   const drain = () => {
     if (queue.closed || queue.writing) { return; }
     const entry = queue.entries.shift();
@@ -6902,6 +7778,9 @@ function queueTerminalWrite(term, text, { monitor = true, raw = false, monitorTe
           && generation === (state.logMonitor.generation || 0)) { logMonitorFeedRaw(entry.monitorText, chunk, entry.timestamps); }
       queue.writing = false;
       scheduleLiveLineNumberRefresh();
+      if (typeof entry.onDone === 'function') {
+        try { entry.onDone(); } catch (_) { /* display callbacks must not stall the queue */ }
+      }
       drain();
     };
     if (entry.raw && typeof term.probexRawWrite === 'function') {
@@ -6915,8 +7794,8 @@ function queueTerminalWrite(term, text, { monitor = true, raw = false, monitorTe
   drain();
 }
 
-function writeMonitoredTerminal(term, text, monitorText = text, timestamps = null) {
-  queueTerminalWrite(term, text, { monitorText, timestamps });
+function writeMonitoredTerminal(term, text, monitorText = text, timestamps = null, onDone = null) {
+  queueTerminalWrite(term, text, { monitorText, timestamps, onDone });
 }
 
 function logMonitorPlainText(text) {
@@ -7213,9 +8092,16 @@ function logMonitorScheduleRender() {
 
 // ── Track rail ────────────────────────────────────────────────────────
 //
-// Markers use the terminal's rendered row geometry, not a whole-buffer scale.
+// The rail is an overview of the whole retained buffer. While the buffer fits
+// on screen, markers stay aligned to their rows. Once it grows past one
+// viewport, every row is mapped proportionally so a hit remains visible and
+// clickable even after it scrolls out of view.
 
 let trackRailRenderPending = false;
+let trackRailRenderSignature = '';
+let trackRailRenderedTerm = null;
+let trackRailRenderedBuffer = null;
+let trackRailViewportEl = null;
 
 function scheduleTrackRailRender() {
   if (trackRailRenderPending) { return; }
@@ -7230,10 +8116,14 @@ function renderTrackRail() {
   const railEl = els.trackRail;
   if (!railEl) { return; }
   updateFooterMarkers();
-  railEl.textContent = '';
   const hide = () => {
     railEl.classList.add('hidden');
     railEl.setAttribute('aria-hidden', 'true');
+    railEl.textContent = '';
+    trackRailRenderSignature = '';
+    trackRailRenderedTerm = null;
+    trackRailRenderedBuffer = null;
+    trackRailViewportEl = null;
   };
   const matches = state.logMonitor.matches;
   if (!state.logMonitor.markersVisible) {
@@ -7262,59 +8152,135 @@ function renderTrackRail() {
   const rowsRect = term.element?.querySelector('.xterm-rows')?.getBoundingClientRect();
   if (!rowsRect || rowsRect.height <= 0) { hide(); return; }
   const viewportY = Math.max(0, Number(buffer.viewportY || 0));
-  const rowHeight = rowsRect.height / Math.max(1, term.rows);
+  const rows = Math.max(1, Number(term.rows || 1));
+  const retainedRows = terminalLineCount(term);
+  const trackRows = Math.max(1, rows, retainedRows);
   const topOffset = rowsRect.top - railRect.top;
+  const trackHeight = Math.max(1, rowsRect.height);
+  const minimumMarkerHeight = 4;
 
-  const appendMarker = (row, title, color, className, jump) => {
-    if (row < viewportY || row >= viewportY + term.rows) { return null; }
+  const markerSpecs = [];
+  const appendMarker = (row, endRow, title, color, className, jump, key, layout = {}) => {
+    // The row remains in the retained buffer even when it is outside the
+    // viewport. Only rows the buffer has actually discarded are omitted.
+    if (row < 0 || row >= trackRows) { return null; }
+    const span = Math.max(1, Math.min(trackRows, endRow + 1) - row);
+    const height = Math.min(trackHeight, Math.max(minimumMarkerHeight, (span / trackRows) * trackHeight));
+    const y = Math.min(trackHeight - height, Math.max(0, (row / trackRows) * trackHeight));
+    markerSpecs.push({
+      row, endRow, title, color, className, jump, key,
+      groupCount: Math.max(1, Number(layout.groupCount || 1)),
+      groupIndex: Math.max(0, Number(layout.groupIndex || 0)),
+      top: topOffset + y,
+      height,
+    });
+    return markerSpecs[markerSpecs.length - 1];
+  };
+
+  const appendButton = (spec) => {
     const block = document.createElement('button');
     block.type = 'button';
-    block.className = className;
-    block.style.top = `${topOffset + (row - viewportY) * rowHeight}px`;
-    block.style.height = `${rowHeight}px`;
-    block.style.backgroundColor = color;
-    block.title = title;
-    block.setAttribute('aria-label', title);
+    block.className = spec.className;
+    block.style.top = `${spec.top}px`;
+    block.style.height = `${spec.height}px`;
+    block.style.backgroundColor = spec.color;
+    block.title = spec.title;
+    block.setAttribute('aria-label', spec.title);
     block.addEventListener('click', (event) => {
       event.preventDefault();
       event.stopPropagation();
-      jump();
+      spec.jump();
       scheduleTrackRailRender();
     });
     railEl.appendChild(block);
     return block;
   };
 
-  for (const match of matches) {
+  matches.forEach((match, matchIndex) => {
     const resolved = logMonitorResolvePosition(match.position);
     // Only hits living in the terminal being drawn can be placed on its rail;
     // rows from another buffer would land on unrelated text.
-    if (resolved.term && resolved.term !== term) { continue; }
+    if (resolved.term && resolved.term !== term) { return; }
     const row = resolved.row;
-    if (row < 0 || row >= viewportY + term.rows) { continue; }
+    if (row < 0 || row >= trackRows) { return; }
     let endRow = row;
-    while (buffer.getLine(endRow + 1)?.isWrapped) { endRow += 1; }
-    if (endRow < viewportY) { continue; }
+    while (endRow + 1 < trackRows && buffer.getLine(endRow + 1)?.isWrapped) { endRow += 1; }
     const groups = logMonitorGroupsForMatch(match);
-    for (let visibleRow = Math.max(row, viewportY); visibleRow <= Math.min(endRow, viewportY + term.rows - 1); visibleRow += 1) {
-      groups.forEach((group, index) => {
-        const block = appendMarker(visibleRow, `L${row + 1} · ${group.name || group.text}\n${logMonitorPlainText(match.line)}`,
-          group.color || ProbexTracker.GROUP_COLORS[0],
-          'track-marker' + (match === state.logMonitor.activeEvent ? ' active' : ''), () => {
-            state.logMonitor.activeEvent = match;
-            jumpToTrackMatch(match);
-          });
-        if (block && groups.length > 1) {
-          block.style.width = `${100 / groups.length}%`;
-          block.style.right = `${index * 100 / groups.length}%`;
-        }
-      });
+    groups.forEach((group, index) => {
+      appendMarker(row, endRow,
+        `L${row + 1} · ${group.name || group.text}\n${logMonitorPlainText(match.line)}`,
+        group.color || ProbexTracker.GROUP_COLORS[0],
+        'track-marker' + (match === state.logMonitor.activeEvent ? ' active' : ''),
+        () => {
+          state.logMonitor.activeEvent = match;
+          jumpToTrackMatch(match);
+        },
+        `match:${matchIndex}:${group.id || group.text}:${index}`,
+        { groupCount: groups.length, groupIndex: index });
+    });
+  });
+  for (const { mark, row } of activeLineMarkEntries()) {
+    appendMarker(row, row, `L${row + 1} · Manual mark\n${mark.snippet}`, '#ffb020',
+      'track-marker is-manual', () => jumpToLineMark(mark), `manual:${mark.id}`);
+  }
+  markerSpecs.sort((a, b) => a.row - b.row || a.endRow - b.endRow || a.key.localeCompare(b.key));
+
+  const signature = [
+    rows,
+    trackRows,
+    topOffset.toFixed(3),
+    trackHeight.toFixed(3),
+    railRect.width.toFixed(3),
+    markerSpecs.map((spec) => [
+      spec.row, spec.endRow, spec.top.toFixed(3), spec.height.toFixed(3),
+      spec.className, spec.color, spec.title, spec.key,
+    ].join('\u001f')).join('\u001e'),
+  ].join('\u001d');
+  const unchanged = trackRailRenderedTerm === term && trackRailRenderedBuffer === buffer
+    && trackRailRenderSignature === signature && trackRailViewportEl;
+
+  const updateViewportMarker = () => {
+    if (!trackRailViewportEl) { return; }
+    const visibleRows = Math.min(rows, trackRows);
+    const maxViewportY = Math.max(0, trackRows - visibleRows);
+    const visibleY = Math.min(maxViewportY, Math.max(0, viewportY));
+    const viewportHeight = Math.min(trackHeight,
+      Math.max(minimumMarkerHeight, (visibleRows / trackRows) * trackHeight));
+    const viewportTop = topOffset + Math.min(trackHeight - viewportHeight,
+      (visibleY / trackRows) * trackHeight);
+    trackRailViewportEl.style.top = `${viewportTop}px`;
+    trackRailViewportEl.style.height = `${viewportHeight}px`;
+  };
+
+  if (unchanged) {
+    updateViewportMarker();
+    return;
+  }
+
+  railEl.textContent = '';
+  trackRailViewportEl = null;
+  // A viewport window makes the proportional layout legible: the markers show
+  // where hits are in the whole buffer, while this band shows where the user is
+  // currently reading.
+  if (markerSpecs.length && trackRows > rows) {
+    const viewport = document.createElement('div');
+    viewport.className = 'track-viewport';
+    viewport.setAttribute('aria-hidden', 'true');
+    railEl.appendChild(viewport);
+    trackRailViewportEl = viewport;
+    updateViewportMarker();
+  }
+  for (const spec of markerSpecs) {
+    const block = appendButton(spec);
+    if (spec.groupCount > 1) {
+      const width = 100 / spec.groupCount;
+      block.style.width = `${width}%`;
+      block.style.right = `${spec.groupIndex * width}%`;
     }
   }
-  for (const { mark, row } of activeLineMarkEntries()) {
-    appendMarker(row, `L${row + 1} · Manual mark\n${mark.snippet}`, '#ffb020',
-      'track-marker is-manual', () => jumpToLineMark(mark));
-  }
+  trackRailRenderSignature = signature;
+  trackRailRenderedTerm = term;
+  trackRailRenderedBuffer = buffer;
 }
 
 // ── Hit list ──────────────────────────────────────────────────────────
@@ -7599,52 +8565,6 @@ function buildTrackerReport() {
     lines.push('');
   }
   return lines.join('\n');
-}
-
-async function logMonitorLoadObserve() {
-  els.observeFileInput?.click();
-}
-
-async function logMonitorHandleObserveFile(file) {
-  if (!file) return;
-  try {
-    const text = await file.text();
-    appendTerminal('[monitor] Loading observe config…');
-    const payload = await requestJson('/api/observe/parse-config', {
-      method: 'POST',
-      body: { yamlText: text },
-    });
-
-    if (payload.watchItems && payload.watchItems.length) {
-      // Clear existing keywords and add from observe config
-      logMonitorReset();
-      state.logMonitor.keywords = [];
-      for (const item of payload.watchItems) {
-        const id = `kw_${++logMonitorKeywordIdCounter}`;
-        state.logMonitor.keywords.push({
-          id,
-          text: item.pattern,
-          isRegex: item.isRegex !== false,
-          caseSensitive: item.caseSensitive || false,
-          hits: 0,
-          lastMatch: null,
-        });
-      }
-      state.logMonitor.keywords = ProbexTracker.normalizeGroups(state.logMonitor.keywords)
-        .map((group) => ({ ...group, hits: 0, lastMatch: null }));
-      void saveProfile();
-      logMonitorRenderKeywords();
-      logMonitorRenderStats();
-      appendTerminal(`[monitor] Loaded ${payload.watchItems.length} watch patterns from observe config.`);
-      if (!state.logMonitor.enabled) {
-        logMonitorStart();
-      }
-    } else {
-      appendTerminal('[monitor] Observe config contains no watch items.');
-    }
-  } catch (error) {
-    appendTerminal(`[monitor] Failed to load observe config: ${error.message}`);
-  }
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -8408,6 +9328,10 @@ function applyAppSettings(settingsProfile) {
   const scrollback = clampScrollback(settingsProfile?.scrollback);
   updateScrollbackControl(scrollback);
   applyScrollbackToTerminals(scrollback);
+  const recordingMaxMb = clampRecordingMaxMb(settingsProfile?.recordingMaxMb);
+  if (els.settingRecordingMaxMb) {
+    els.settingRecordingMaxMb.value = String(recordingMaxMb);
+  }
   // Font size owns its own applier: it has to refit every terminal, which the
   // scrollback path deliberately does not. `persist: false` because this profile
   // came from the server and echoing it back would be a write per boot.
@@ -8434,6 +9358,7 @@ function applyAppSettings(settingsProfile) {
   setHighlightCardCollapsed(settingsProfile?.highlightRulesCollapsed !== false);
   state.sessionOrder = Array.isArray(settingsProfile?.sessionOrder)
     ? settingsProfile.sessionOrder.map(String).filter(Boolean) : [];
+  state.quickCommandGroupOrder = qcNormalizeGroupOrder(settingsProfile?.quickCommandGroupOrder);
   state.sessionAliases = sanitizeSessionAliases(settingsProfile?.sessionAliases);
   // Missing rules use defaults; an explicit empty list disables custom highlights.
   state.rawHighlightRules = (Array.isArray(settingsProfile?.highlightRules)
@@ -8488,6 +9413,9 @@ function readAppSettings() {
     atPanelVisible: Boolean(state.atPanelVisible),
     terminalTimestamps: state.terminalTimestamps,
     scrollback: clampScrollback(els.settingScrollback?.value ?? state.profile.settings?.scrollback),
+    recordingMaxMb: clampRecordingMaxMb(
+      els.settingRecordingMaxMb?.value ?? state.profile.settings?.recordingMaxMb
+    ),
     fontSize: clampTerminalFontSize(
       els.settingTerminalFontSize?.value ?? state.profile.settings?.fontSize
     ),
@@ -8518,6 +9446,7 @@ function readAppSettings() {
     highlightRulesCollapsed: Boolean(state.highlightRulesCollapsed),
     sessionOrder: Array.isArray(state.sessionOrder) ? state.sessionOrder.slice() : [],
     sessionAliases: sanitizeSessionAliases(state.sessionAliases),
+    quickCommandGroupOrder: qcNormalizeGroupOrder(state.quickCommandGroupOrder),
     // The editor is rendered lazily and can be empty or stale after an import.
     highlightRules: state.rawHighlightRules.filter(rule => rule.text.trim()).map(rule => ({ ...rule })),
     logMonitorKeywords: state.logMonitor.keywords.map(kw => ({
@@ -8952,6 +9881,7 @@ function initNewSessionModal() {
   nsModal.el = document.getElementById('new-session-modal');
   nsModal.title = document.getElementById('ns-title');
   nsModal.portList = document.getElementById('ns-port-list');
+  nsModal.portLegend = document.getElementById('ns-port-legend');
   nsModal.recentWrap = document.getElementById('ns-recent-wrap');
   nsModal.recentList = document.getElementById('ns-recent-list');
   nsModal.selectedInfo = document.getElementById('ns-selected-info');
@@ -9218,7 +10148,19 @@ async function loadModalPorts() {
 
 function modalPortsSignature(payload) {
   return (payload.ports || [])
-    .map((port) => [port.device, port.displayName, port.roleLabel].join('|'))
+    .map((port) => [
+      port.device,
+      port.displayName,
+      port.role,
+      port.roleLabel,
+      port.roleConfidence,
+      port.tree_group,
+      port.usb && port.usb.node_id,
+      port.usb && port.usb.usb_path,
+      port.usb && port.usb.interface_number,
+    ].join('|'))
+    .concat((payload.groups || []).map((group) => 'group:' + (group.name || '') + '|'
+      + (group.ports || []).map((port) => port.device || '').join(',')))
     .concat((payload.devicesWithoutPorts || []).map((entry) => 'usb:' + entry.id + '|' + (entry.hint || '')))
     .join(',');
 }
@@ -9232,63 +10174,220 @@ function modalPortsPresence(payload) {
     .join(',');
 }
 
+function modalPortIdentity(port) {
+  const device = String(port && port.device || '').trim();
+  const windows = device.match(/^\\\\\.\\(COM\d+)$/i);
+  if (windows) return windows[1].toUpperCase();
+  if (/^COM\d+$/i.test(device)) return device.toUpperCase();
+  return device;
+}
+
+function modalPortCleanGroupName(value) {
+  const name = String(value || '').trim();
+  if (!name || /^(?:uncategorized|serial ports|other serial ports)$/i.test(name)) return '';
+  return name;
+}
+
+function modalPortOwnerFallback(port) {
+  const treeGroup = modalPortCleanGroupName(port && port.tree_group);
+  if (treeGroup) return treeGroup;
+  const moduleName = modalPortCleanGroupName(
+    port && (port.friendly_name || port.product || port.manufacturer || port.displayName)
+  );
+  const usb = port && port.usb || {};
+  const path = String(usb.usb_path || port && port.location_path || '').trim();
+  if (moduleName && path && !moduleName.toLowerCase().includes(path.toLowerCase())) {
+    return moduleName + ' @ USB ' + path;
+  }
+  return moduleName || (path ? 'USB ' + path : '');
+}
+
+function modalPortRoleView(port) {
+  const role = String(port && port.role || 'serial').toLowerCase();
+  const roleLabel = String(
+    port && (port.roleLabel || port.role_label) || role.toUpperCase()
+  ).trim() || role.toUpperCase();
+  let iconKey = role;
+  if (role === 'modem' && /NMEA|GNSS|GPS/i.test(roleLabel)) iconKey = 'nmea';
+  else if (role === 'serial' && /UNKNOWN|未知/i.test(roleLabel)) iconKey = 'unknown';
+  else if (role === 'debug') iconKey = 'serial';
+  else if (role === 'data') iconKey = 'net';
+  else if (!['at', 'diag', 'modem', 'nmea', 'serial', 'net', 'adb', 'bt', 'audio', 'storage', 'hid', 'video', 'printer', 'unknown'].includes(role)) {
+    iconKey = usbRoleIconKey(role, true, false);
+  }
+  const confidence = String(port && (port.roleConfidence || port.role_confidence) || '').toLowerCase();
+  const basisValue = port && (port.roleBasis || port.role_basis);
+  const basis = Array.isArray(basisValue) ? basisValue.join('\n') : String(basisValue || '');
+  return {
+    role,
+    label: roleLabel,
+    iconKey,
+    weak: !!confidence && confidence !== 'high',
+    basis,
+    rank: { at: 0, diag: 1, nmea: 2, modem: 3, adb: 4, serial: 5, net: 6 }[iconKey] ?? 7,
+  };
+}
+
+function modalPortCompare(a, b) {
+  const roleDiff = modalPortRoleView(a).rank - modalPortRoleView(b).rank;
+  if (roleDiff) return roleDiff;
+  return String(a.device || '').localeCompare(String(b.device || ''), undefined, {
+    numeric: true,
+    sensitivity: 'base',
+  });
+}
+
+function modalPortRoleSummary(ports) {
+  const roles = new Map();
+  (ports || []).forEach((port) => {
+    const view = modalPortRoleView(port);
+    const key = view.iconKey + '\u0000' + view.label.toUpperCase();
+    const current = roles.get(key) || { ...view, count: 0 };
+    current.count += 1;
+    roles.set(key, current);
+  });
+  return Array.from(roles.values()).sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    return a.label.localeCompare(b.label, undefined, { sensitivity: 'base' });
+  });
+}
+
+function modalPortGroupIconKey(ports) {
+  return usbDeviceIconKey((ports || []).map((port) => modalPortRoleView(port).iconKey));
+}
+
+function modalPortGroupHardware(ports) {
+  const first = (ports || [])[0] || {};
+  const usb = first.usb || {};
+  const path = String(usb.usb_path || first.location_path || '').trim();
+  const vidPid = String(usb.vid_pid || '').trim()
+    || [first.vid, first.pid].filter(Boolean).join(':');
+  return [path ? 'USB ' + path : '', vidPid].filter(Boolean).join(' · ');
+}
+
+function buildModalPortGroups(ports, rawGroups) {
+  const unique = new Map();
+  (Array.isArray(ports) ? ports : []).forEach((port) => {
+    const identity = modalPortIdentity(port);
+    if (!identity || unique.has(identity)) return;
+    unique.set(identity, port);
+  });
+
+  const groups = [];
+  const byName = new Map();
+  const append = (rawName, candidates) => {
+    const name = String(rawName || '').trim() || 'Other Serial Ports';
+    const key = name.toLowerCase();
+    let group = byName.get(key);
+    if (!group) {
+      group = { name, ports: [], ids: new Set() };
+      byName.set(key, group);
+      groups.push(group);
+    }
+    (candidates || []).forEach((port) => {
+      const identity = modalPortIdentity(port);
+      if (!identity || !unique.has(identity)) return;
+      if (group.ids.has(identity)) {
+        unique.delete(identity);
+        return;
+      }
+      group.ids.add(identity);
+      group.ports.push(unique.get(identity));
+      unique.delete(identity);
+    });
+  };
+
+  (Array.isArray(rawGroups) ? rawGroups : []).forEach((rawGroup) => {
+    const candidates = Array.isArray(rawGroup && rawGroup.ports) ? rawGroup.ports : [];
+    const cleaned = modalPortCleanGroupName(rawGroup && rawGroup.name);
+    if (cleaned) {
+      append(cleaned, candidates);
+      return;
+    }
+    candidates.forEach((port) => {
+      append(modalPortOwnerFallback(port) || 'Other Serial Ports', [port]);
+    });
+  });
+
+  // The backend normally assigns every port to a group. This second pass keeps
+  // the picker correct across older payloads and one-port group updates: a port
+  // that missed its group rejoins its module by tree_group before it is ever
+  // shown as "other".
+  Array.from(unique.values()).forEach((port) => {
+    const owner = modalPortOwnerFallback(port);
+    append(owner || 'Other Serial Ports', [port]);
+  });
+
+  groups.forEach((group) => {
+    group.ports.sort(modalPortCompare);
+    delete group.ids;
+  });
+  return groups;
+}
+
+function renderModalPortLegend(ports) {
+  if (!nsModal.portLegend) return;
+  const roles = modalPortRoleSummary(ports);
+  nsModal.portLegend.innerHTML = roles.map((role) => (
+    '<span class="ns-port-legend-item">'
+      + usbIconHtml(role.iconKey, role.label)
+      + '<span>' + escapeHtml(role.label) + '</span>'
+      + '</span>'
+  )).join('');
+  nsModal.portLegend.classList.toggle('hidden', roles.length === 0);
+}
+
 function renderModalPorts() {
   if (!nsModal.portList) return;
+  const allPorts = Array.isArray(nsModal.ports) ? nsModal.ports : [];
   const portless = Array.isArray(nsModal.devicesWithoutPorts) ? nsModal.devicesWithoutPorts : [];
-  if (!nsModal.ports.length) {
+  renderModalPortLegend(allPorts);
+  if (!allPorts.length) {
     nsModal.portList.innerHTML = '<div class="ns-no-ports">No serial ports detected.</div>';
     appendModalPortlessDevices(portless);
     return;
   }
+
   nsModal.portList.innerHTML = '';
-  const renderedDevices = new Set();
-  const groups = Array.isArray(nsModal.groups) && nsModal.groups.length
-    ? nsModal.groups
-    : [{ name: 'Serial Ports', ports: nsModal.ports }];
-
-  groups.concat([{ name: 'Other Serial Ports', ports: nsModal.ports }]).forEach((group) => {
-    const groupPorts = Array.isArray(group.ports) ? group.ports : [];
-    const availablePorts = groupPorts.filter((port) => {
-      const device = String(port.device || '');
-      if (!device || renderedDevices.has(device)) return false;
-      renderedDevices.add(device);
-      return true;
-    });
-    if (!availablePorts.length) return;
-
+  const groups = buildModalPortGroups(allPorts, nsModal.groups);
+  groups.forEach((group) => {
+    if (!group.ports.length) return;
     const groupEl = document.createElement('div');
     groupEl.className = 'ns-port-group';
-    groupEl.innerHTML = '<div class="ns-port-group-title">' + escapeHtml(group.name || 'Serial Ports') + '</div>';
+    const roles = modalPortRoleSummary(group.ports);
+    const roleText = roles.map((role) => role.label + ' ×' + role.count).join(' · ');
+    const hardware = modalPortGroupHardware(group.ports);
+    const meta = [roleText, hardware].filter(Boolean).join(' · ');
+    groupEl.innerHTML = '<div class="ns-port-group-head">'
+      + usbIconHtml(modalPortGroupIconKey(group.ports), group.name)
+      + '<span class="ns-port-group-title" title="' + escapeHtml(group.name) + '">' + escapeHtml(group.name) + '</span>'
+      + '<span class="ns-port-group-count" title="' + group.ports.length + ' ports">' + group.ports.length + '</span>'
+      + '</div>'
+      + (meta ? '<div class="ns-port-group-meta">' + escapeHtml(meta) + '</div>' : '');
     nsModal.portList.appendChild(groupEl);
 
-    availablePorts.forEach((port) => {
-    const device = port.device || '';
-    const desc = port.displayName || port.friendly_name || port.description || '';
-    const details = port.details || buildPortDetails(port);
-    const role = String(port.role || 'serial').toLowerCase();
-    const roleLabel = port.roleLabel || role.toUpperCase();
-    // A role the backend could not establish carries its confidence and the
-    // evidence it did find, so the badge can look weak and explain itself on
-    // hover instead of reading like a label read off the device. A port the
-    // backend never classified has neither field, and is left alone.
-    const roleWeak = !!port.roleConfidence && port.roleConfidence !== 'high';
-    const roleBasis = (port.roleBasis || []).join('\n');
+    group.ports.forEach((port) => {
+      const device = port.device || '';
+      const desc = port.displayName || port.friendly_name || port.description || '';
+      const details = port.details || buildPortDetails(port);
+      const view = modalPortRoleView(port);
+      const badges = [];
+      badges.push('<span class="ns-port-badge ns-port-badge-' + escapeHtml(view.role) + (view.weak ? ' is-weak' : '') + '"'
+        + (view.basis ? ' title="' + escapeHtml(view.basis) + '"' : '') + '>'
+        + escapeHtml(view.label) + '</span>');
+      if (details) badges.push('<span class="ns-port-badge ns-port-badge-hw">' + escapeHtml(details) + '</span>');
 
-    const item = document.createElement('div');
-    item.className = 'ns-port-item ns-port-role-' + escapeHtml(role) + (nsModal.selectedPort === device ? ' is-selected' : '');
-    const badges = [];
-    badges.push('<span class="ns-port-badge ns-port-badge-' + escapeHtml(role) + (roleWeak ? ' is-weak' : '') + '"'
-      + (roleBasis ? ' title="' + escapeHtml(roleBasis) + '"' : '') + '>'
-      + escapeHtml(roleLabel) + '</span>');
-    if (details) badges.push('<span class="ns-port-badge ns-port-badge-hw">' + escapeHtml(details) + '</span>');
-    item.innerHTML = `<span class="ns-port-dot"></span>
-      <span class="ns-port-info">
-        <span class="ns-port-device">${escapeHtml(device)}</span>
-        <span class="ns-port-desc">${escapeHtml(desc)}${badges.length ? ' ' + badges.join(' ') : ''}</span>
-      </span>`;
-    item.addEventListener('click', () => selectModalPort(device));
-    nsModal.portList.appendChild(item);
-  });
+      const item = document.createElement('div');
+      item.className = 'ns-port-item ns-port-role-' + escapeHtml(view.role)
+        + (nsModal.selectedPort === device ? ' is-selected' : '');
+      item.innerHTML = `${usbIconHtml(view.iconKey, view.label)}
+        <span class="ns-port-info">
+          <span class="ns-port-device">${escapeHtml(device)}</span>
+          <span class="ns-port-desc"><span class="ns-port-desc-text" title="${escapeHtml(desc)}">${escapeHtml(desc)}</span>${badges.length ? ' ' + badges.join(' ') : ''}</span>
+        </span>`;
+      item.addEventListener('click', () => selectModalPort(device));
+      nsModal.portList.appendChild(item);
+    });
   });
   appendModalPortlessDevices(portless);
 }
@@ -9300,7 +10399,11 @@ function appendModalPortlessDevices(devices) {
   if (!nsModal.portList || !devices.length) return;
   const groupEl = document.createElement('div');
   groupEl.className = 'ns-port-group ns-port-group-portless';
-  groupEl.innerHTML = '<div class="ns-port-group-title">已连接但没有串口的设备</div>';
+  groupEl.innerHTML = '<div class="ns-port-group-head">'
+    + usbIconHtml('module', '已连接但没有串口')
+    + '<span class="ns-port-group-title">已连接但没有串口的设备</span>'
+    + '<span class="ns-port-group-count">' + devices.length + '</span>'
+    + '</div>';
   nsModal.portList.appendChild(groupEl);
   devices.forEach((entry) => {
     const item = document.createElement('div');
@@ -9310,7 +10413,7 @@ function appendModalPortlessDevices(devices) {
       .concat((entry.net || []).map((name) => 'net ' + name))
       .filter(Boolean)
       .join(' · ');
-    item.innerHTML = `<span class="ns-port-dot"></span>
+    item.innerHTML = `${usbIconHtml(usbSummaryIconKey(entry), entry.label || entry.id)}
       <span class="ns-port-info">
         <span class="ns-port-device">${escapeHtml(entry.label || entry.id)}</span>
         <span class="ns-port-desc"><span class="ns-port-badge ns-port-badge-none">NO SERIAL</span> ${escapeHtml(meta)}</span>
@@ -9889,13 +10992,36 @@ async function exportTerminalLog() {
 
   const serialName = resolveSerialNameForExport();
   const defaultName = `${sanitizeFileToken(serialName)}-${timeStampForFileCompact()}.log`;
+  const rangeSuffix = buildRangeFileSuffix('output', context.ranges || []);
+  const browserName = `${sanitizeFileToken(serialName)}${rangeSuffix}-${timeStampForFile()}.log`;
+  return saveTerminalLogContent(exportedContent, { serialName, defaultName, browserName });
+}
+
+async function exportTerminalBufferForSession(sessionId) {
+  const term = terminalForBufferKey(sessionId);
+  const text = terminalBufferPlainText(term);
+  if (!text) { return true; }
+  const serialName = resolveSerialNameForSession(sessionId);
+  const defaultName = `${sanitizeFileToken(serialName)}-${timeStampForFileCompact()}.log`;
+  const exportedContent = buildConsoleExportContent(text, {
+    tab: 'output',
+    ranges: [],
+    serialName,
+    sessionId,
+  });
+  return saveTerminalLogContent(exportedContent, { serialName, defaultName });
+}
+
+async function saveTerminalLogContent(exportedContent, { serialName, defaultName, browserName } = {}) {
+  const name = sanitizeFileToken(serialName || 'serial');
+  const fallbackName = defaultName || `${name}-${timeStampForFileCompact()}.log`;
 
   // Try native save dialog first (Electron), fall back to browser download
   let savePath;
   if (window.probexDesktop?.showSaveDialog) {
     const result = await window.probexDesktop.showSaveDialog({
       title: 'Export Terminal Log',
-      defaultPath: defaultName,
+      defaultPath: fallbackName,
       filters: [
         { name: 'Log Files', extensions: ['log'] },
         { name: 'Text Files', extensions: ['txt'] },
@@ -9903,16 +11029,15 @@ async function exportTerminalLog() {
       ],
     });
     if (result.canceled || !result.filePath) {
-      return; // user cancelled the dialog
+      return false; // user cancelled the dialog
     }
     savePath = result.filePath;
   } else {
     // Browser fallback (e.g. loaded outside Electron)
-    const rangeSuffix = buildRangeFileSuffix('output', context.ranges || []);
-    const fileName = `${sanitizeFileToken(serialName)}${rangeSuffix}-${timeStampForFile()}.log`;
+    const fileName = browserName || `${name}-${timeStampForFile()}.log`;
     downloadTextFile(exportedContent, fileName, 'text/plain;charset=utf-8');
     appendTerminal('[app] log exported via browser download.');
-    return;
+    return true;
   }
 
   try {
@@ -9921,20 +11046,18 @@ async function exportTerminalLog() {
       body: {
         content: exportedContent,
         outputPath: savePath,
-        serialPort: serialName,
+        serialPort: serialName || name,
       },
     });
-    if (Array.isArray(context.ranges) && context.ranges.length > 0) {
-      appendTerminal(`[app] exported terminal log (${context.ranges.length} range(s)) -> ${saved.outputPath}`);
-    } else {
-      appendTerminal(`[app] exported terminal log -> ${saved.outputPath}`);
-    }
+    appendTerminal(`[app] exported terminal log -> ${saved.outputPath}`);
+    return true;
   } catch (error) {
     appendTerminal(`[app] export terminal log failed: ${error.message}`);
     // Fallback to browser download
-    const fallbackName = savePath ? String(savePath).split(/[/\\]/).pop() || defaultName : defaultName;
-    downloadTextFile(exportedContent, String(fallbackName || defaultName), 'text/plain;charset=utf-8');
+    const downloadName = savePath ? String(savePath).split(/[/\\]/).pop() || fallbackName : fallbackName;
+    downloadTextFile(exportedContent, String(downloadName || fallbackName), 'text/plain;charset=utf-8');
     appendTerminal('[app] fallback: log exported via browser download.');
+    return true;
   }
 }
 
@@ -10171,12 +11294,18 @@ function timeStampForFileCompact() {
 }
 
 function resolveSerialNameForExport() {
-  if (state.sessionId && Array.isArray(state.sessionsCache)) {
-    const session = state.sessionsCache.find((item) => item.sessionId === state.sessionId);
+  return resolveSerialNameForSession(state.sessionId);
+}
+
+function resolveSerialNameForSession(sessionId) {
+  if (sessionId && Array.isArray(state.sessionsCache)) {
+    const session = state.sessionsCache.find((item) => item.sessionId === sessionId);
     if (session?.port) {
       return String(session.port);
     }
   }
+  const entry = terminalMap.get(sessionId);
+  if (entry?.port) { return String(entry.port); }
   return 'serial';
 }
 
@@ -10196,6 +11325,8 @@ const QC_CATEGORIES = {
   linux: { label: 'Linux Commands', icon: 'console', builtin: true },
   custom: { label: 'Custom', icon: 'pencil', builtin: false },
 };
+
+const QC_DEFAULT_GROUP_ORDER = ['at', 'linux', 'custom'];
 
 const QC_BUILTIN_COMMANDS = [
   // AT commands
@@ -10282,6 +11413,48 @@ function qcGroupByCategory(cmds) {
   return groups;
 }
 
+function qcNormalizeGroupOrder(value) {
+  const valid = new Set(Object.keys(QC_CATEGORIES));
+  const order = [];
+  for (const item of Array.isArray(value) ? value : []) {
+    const category = String(item || '').trim().toLowerCase();
+    if (valid.has(category) && !order.includes(category)) order.push(category);
+  }
+  for (const category of QC_DEFAULT_GROUP_ORDER) {
+    if (!order.includes(category)) order.push(category);
+  }
+  return order;
+}
+
+function qcSameGroupOrder(a, b) {
+  return a.length === b.length && a.every((category, index) => category === b[index]);
+}
+
+/** Move `source` next to `target` in a complete category order. The pure helper
+    keeps the pointer hit testing separate from the persisted order. */
+function qcMoveGroupInOrder(order, source, target, after = false) {
+  const current = qcNormalizeGroupOrder(order);
+  if (source === target || !current.includes(source) || !current.includes(target)) return current;
+  const next = current.filter((category) => category !== source);
+  const targetIndex = next.indexOf(target);
+  next.splice(targetIndex + (after ? 1 : 0), 0, source);
+  return next;
+}
+
+function qcGroupSections(list) {
+  return Array.from(list.querySelectorAll(':scope > .qc-category[data-qc-cat]'));
+}
+
+/** Reinsert existing sections in state order. The sections stay in the DOM, so
+    collapsed groups and their event handlers survive a reorder. */
+function qcApplyGroupSectionOrder(list) {
+  const byCategory = new Map(qcGroupSections(list).map((section) => [section.dataset.qcCat, section]));
+  for (const category of qcNormalizeGroupOrder(state.quickCommandGroupOrder)) {
+    const section = byCategory.get(category);
+    if (section) list.appendChild(section);
+  }
+}
+
 function qcSortedGroup(cmds) {
   return cmds.sort((a, b) => {
     // Favorites first
@@ -10311,6 +11484,127 @@ function qcMigrateProfile() {
     state.profile.quickCommands = migrated;
     saveProfile().catch(() => {});
   }
+}
+
+let qcGroupDrag = null;
+// A pointerup can still be followed by a click on the header. Remember that the
+// gesture was a drag so it does not also toggle the category.
+let qcSuppressGroupToggle = false;
+
+function qcToggleCategory(head) {
+  const section = head.closest('.qc-category');
+  if (!section) return;
+  const collapsed = section.classList.toggle('collapsed');
+  head.setAttribute('aria-expanded', String(!collapsed));
+}
+
+function qcMoveGroupBy(section, delta) {
+  const list = section?.parentElement;
+  if (!list) return;
+  const sections = qcGroupSections(list);
+  const target = sections[sections.indexOf(section) + delta];
+  if (!target) return;
+  const sourceCategory = section.dataset.qcCat;
+  const targetCategory = target.dataset.qcCat;
+  const next = qcMoveGroupInOrder(
+    state.quickCommandGroupOrder,
+    sourceCategory,
+    targetCategory,
+    delta > 0,
+  );
+  if (qcSameGroupOrder(qcNormalizeGroupOrder(state.quickCommandGroupOrder), next)) return;
+  state.quickCommandGroupOrder = next;
+  qcApplyGroupSectionOrder(list);
+  section.querySelector('.qc-cat-head')?.focus();
+  void saveProfile();
+}
+
+function qcClearGroupDragMarks(list) {
+  qcGroupSections(list).forEach((section) => {
+    section.classList.remove('is-dragging', 'qc-drag-before', 'qc-drag-after');
+  });
+  list.classList.remove('is-reordering');
+}
+
+function qcEndGroupDrag(commit) {
+  const drag = qcGroupDrag;
+  if (!drag) return;
+  qcGroupDrag = null;
+  qcClearGroupDragMarks(drag.list);
+  if (drag.moved) qcSuppressGroupToggle = true;
+  if (!commit || !drag.moved || !drag.target || drag.noop) return;
+  state.quickCommandGroupOrder = qcMoveGroupInOrder(
+    state.quickCommandGroupOrder,
+    drag.section.dataset.qcCat,
+    drag.target.dataset.qcCat,
+    drag.after,
+  );
+  qcApplyGroupSectionOrder(drag.list);
+  void saveProfile();
+}
+
+function qcStartGroupDrag(event, head) {
+  if (event.button !== 0) return;
+  if (!event.target.closest?.('.qc-cat-drag')) {
+    qcSuppressGroupToggle = false;
+    return;
+  }
+  const section = head.closest('.qc-category');
+  const list = section?.parentElement;
+  if (!section || list !== els.quickCommandList) return;
+  event.preventDefault();
+  qcSuppressGroupToggle = false;
+  try { head.setPointerCapture(event.pointerId); } catch { /* pointer capture is optional */ }
+  qcGroupDrag = {
+    list,
+    section,
+    startY: event.clientY,
+    moved: false,
+    target: null,
+    after: false,
+    noop: true,
+  };
+}
+
+function qcUpdateGroupDrag(event, head) {
+  const drag = qcGroupDrag;
+  if (!drag || drag.section !== head.closest('.qc-category')) return;
+  if (!drag.moved) {
+    if (Math.abs(event.clientY - drag.startY) < 4) return;
+    drag.moved = true;
+    drag.section.classList.add('is-dragging');
+    drag.list.classList.add('is-reordering');
+  }
+  event.preventDefault();
+  const sections = qcGroupSections(drag.list);
+  sections.forEach((section) => section.classList.remove('qc-drag-before', 'qc-drag-after'));
+  let target = null;
+  let after = false;
+  for (const section of sections) {
+    const rect = section.getBoundingClientRect();
+    if (event.clientY < rect.top + rect.height / 2) {
+      target = section;
+      break;
+    }
+  }
+  if (!target) {
+    target = sections[sections.length - 1] || null;
+    after = true;
+  }
+  drag.target = target;
+  drag.after = after;
+  if (!target) {
+    drag.noop = true;
+    return;
+  }
+  const next = qcMoveGroupInOrder(
+    state.quickCommandGroupOrder,
+    drag.section.dataset.qcCat,
+    target.dataset.qcCat,
+    after,
+  );
+  drag.noop = qcSameGroupOrder(qcNormalizeGroupOrder(state.quickCommandGroupOrder), next);
+  if (!drag.noop) target.classList.add(after ? 'qc-drag-after' : 'qc-drag-before');
 }
 
 function renderQuickCommands() {
@@ -10350,14 +11644,16 @@ function renderQuickCommands() {
   }
 
   // Category sections
-  const catOrder = filterText ? Object.keys(groups).filter((k) => groups[k].length) : ['at', 'linux', 'custom'];
+  const catOrder = qcNormalizeGroupOrder(state.quickCommandGroupOrder).filter((cat) => groups[cat]?.length);
   for (const cat of catOrder) {
     const cmds = groups[cat];
     if (!cmds || !cmds.length) continue;
     const sorted = qcSortedGroup(cmds);
     const info = QC_CATEGORIES[cat] || QC_CATEGORIES.custom;
     html += `<div class="qc-category" data-qc-cat="${cat}">`;
-    html += `<div class="qc-cat-head" data-qc-toggle="${cat}"><span class="qc-cat-arrow">${iconMarkup('chevron-down')}</span>${iconMarkup(info.icon)} ${info.label} <span class="qc-cat-count">(${sorted.length})</span></div>`;
+    html += `<div class="qc-cat-head" data-qc-toggle="${cat}" role="button" tabindex="0" aria-expanded="true" title="Drag to reorder">`;
+    html += `<span class="qc-cat-drag" aria-hidden="true">${iconMarkup('grip-vertical')}</span>`;
+    html += `<span class="qc-cat-arrow">${iconMarkup('chevron-down')}</span>${iconMarkup(info.icon)} ${info.label} <span class="qc-cat-count">(${sorted.length})</span></div>`;
     html += '<div class="qc-cat-body">';
     for (const cmd of sorted) {
       html += qcItemHtml(cmd);
@@ -10376,10 +11672,31 @@ function renderQuickCommands() {
 
   // Bind events
   els.quickCommandList.querySelectorAll('.qc-cat-head').forEach((head) => {
-    head.addEventListener('click', () => {
-      const cat = head.dataset.qcToggle;
-      const section = head.closest('.qc-category');
-      if (section) section.classList.toggle('collapsed');
+    const section = head.closest('.qc-category');
+    head.addEventListener('click', (event) => {
+      if (event.target.closest?.('.qc-cat-drag')) return;
+      if (qcSuppressGroupToggle) {
+        qcSuppressGroupToggle = false;
+        return;
+      }
+      qcToggleCategory(head);
+    });
+    head.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        qcToggleCategory(head);
+      } else if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+        event.preventDefault();
+        qcMoveGroupBy(section, event.key === 'ArrowUp' ? -1 : 1);
+      }
+    });
+    head.addEventListener('pointerdown', (event) => qcStartGroupDrag(event, head));
+    head.addEventListener('pointermove', (event) => qcUpdateGroupDrag(event, head));
+    head.addEventListener('pointerup', () => {
+      if (qcGroupDrag?.section === section) qcEndGroupDrag(true);
+    });
+    head.addEventListener('pointercancel', () => {
+      if (qcGroupDrag?.section === section) qcEndGroupDrag(false);
     });
   });
 
@@ -10881,11 +12198,15 @@ async function handleSocketMessage(payload) {
   }
   if (payload.type === 'recording.state') {
     rememberRecordingResult(payload);
+    if (payload.state === 'stopped' && payload.stoppedBy === 'size_limit') {
+      appendTerminalForSession(`[app] Capture stopped at its ${formatRecordingBytes(payload.maxBytes)} size limit: ${payload.path}`, payload.sessionId);
+    }
     void loadRecordings();
     return;
   }
   if (payload.type === 'recording.error') {
-    appendTerminal(`[app] Capture error: ${payload.message || 'unknown'}`);
+    const recording = (state.recordings || []).find((item) => item.recordingId === payload.recordingId);
+    appendTerminalForSession(`[app] Capture error: ${payload.message || 'unknown'}`, payload.sessionId || recording?.sessionId || '');
     return;
   }
   if (payload.type === 'session.state') {
@@ -10971,7 +12292,7 @@ async function handleSocketMessage(payload) {
   if (payload.type === 'session.stderr' && payload.message) {
     // A bridge that fails to open a port reports here, asynchronously, long
     // after the connect call returned 200.
-    appendTerminal(`[stderr] ${payload.message.trim()}`);
+    appendTerminalForSession(`[stderr] ${payload.message.trim()}`, payload.sessionId);
   }
   if (payload.type === 'highlightRules' && Array.isArray(payload.rules)) {
     loadHighlightRules(payload.rules);
@@ -11122,7 +12443,8 @@ function flushTerminalDataQueue() {
     const text = batch.chunks.map((chunk) => chunk.text).join('');
     const isSerial = String(getActiveSessionInfo(sessionId)?.type || '').toLowerCase() === 'serial';
     if (batch.trimmed) serialTimestampStates.delete(sessionId);
-    const isActive = !sessionId || sessionId === state.activeTerminalKey;
+    const entry = terminalMap.get(sessionId);
+    const isActive = !sessionId || (sessionId === state.activeTerminalKey && Boolean(entry));
     const initialPrefix = isSerial ? serialTimestampStates.get(sessionId)?.linePrefix || '' : '';
     const timestamps = isSerial && isActive && (initialPrefix || batch.chunks.some((chunk) => chunk.enabled)) ? {
       initialPrefix,
@@ -11140,11 +12462,32 @@ function flushTerminalDataQueue() {
       }).join('')
       : text;
     if (isActive) {
-      appendTerminal(displayText, false);
+      // Resolve by this chunk's session id. The module-level `xterm` is only a
+      // convenience alias for the selected terminal; multiple serial streams can
+      // arrive at once, so it must not be the routing key for their bytes.
+      const activeTerm = sessionId ? entry.xterm : xterm;
+      if (!activeTerm) { continue; }
+      const shielded = shieldTerminalOutputForSession(sessionId, activeTerm, displayText);
+      const visibleText = shielded.displayText;
+      if (visibleText) { appendTerminal(visibleText, false); }
       // The chunk is opened BEFORE the write so its marker pins the row the
       // write starts on; the tracker is fed once xterm has applied it, at which
       // point the buffer says where each line landed.
-      writeMonitoredTerminal(xterm, displayText, text, timestamps);
+      if (visibleText) {
+        const onDone = () => {
+          if (shielded.releaseAfterWrite) { releaseShieldedTerminalLogs(sessionId, activeTerm); }
+        };
+        if (shielded.shielded) {
+          // Feed the held lines to the tracker when they are replayed into the
+          // normal buffer. Indexing them now would attach their hits to the
+          // full-screen program's rows, which they never occupied.
+          queueTerminalWrite(activeTerm, visibleText, { monitor: false, onDone });
+        } else {
+          writeMonitoredTerminal(activeTerm, visibleText, text, timestamps, onDone);
+        }
+      } else if (shielded.releaseAfterWrite) {
+        releaseShieldedTerminalLogs(sessionId, activeTerm);
+      }
       // Auto Reply needs no buffer positions, so it reads the raw chunk here
       // rather than from the applied-write callback below — that callback never
       // runs when the terminal is not ready yet, and a prompt must still be
@@ -11156,10 +12499,17 @@ function flushTerminalDataQueue() {
       scheduleFindRefresh();
       continue;
     }
-    const entry = terminalMap.get(sessionId);
     if (entry) {
-      entry.xterm?.write(displayText);
-      entry.text = appendBoundedText(entry.text || '', displayText, false, MAX_TERMINAL_TEXT_CHARS);
+      const shielded = shieldTerminalOutputForSession(sessionId, entry.xterm, displayText);
+      const visibleText = shielded.displayText;
+      if (visibleText) {
+        entry.xterm?.write(visibleText, () => {
+          if (shielded.releaseAfterWrite) { releaseShieldedTerminalLogs(sessionId, entry.xterm); }
+        });
+        entry.text = appendBoundedText(entry.text || '', visibleText, false, MAX_TERMINAL_TEXT_CHARS);
+      } else if (shielded.releaseAfterWrite) {
+        releaseShieldedTerminalLogs(sessionId, entry.xterm);
+      }
     }
   }
 }
@@ -11189,9 +12539,8 @@ function setActiveTab(tab) {
     item.classList.toggle('is-active', item.dataset.panel === nextTab);
     item.style.removeProperty('display');
   });
-  if (els.workspace) {
-    els.workspace.dataset.activeTab = nextTab;
-  }
+  setToolsetBackVisible(false);
+  if (els.workspace) els.workspace.dataset.activeTab = nextTab;
   // Show mode group only on terminal tab
   if (els.modeGroup) {
     els.modeGroup.style.display = nextTab === 'terminal' ? '' : 'none';
@@ -11345,6 +12694,9 @@ function selectSessionForView(sessionId) {
   state.sessionId = sessionId;
   activateSessionTerminal(sessionId);
   refreshActiveSessionItemClass();
+  // Pills and Session Controls cards are two views of one selection. Repaint
+  // the cards from state so a concurrent refresh cannot leave a stale highlight.
+  renderSessionControls(state.sessionsCache);
   updateFooterStatus();
 
   // Activating a session only swaps which terminal the main panel holds; it does
@@ -11363,11 +12715,12 @@ function selectSessionForView(sessionId) {
 }
 
 function refreshActiveSessionItemClass() {
-  if (!els.sessionList) return;
-  els.sessionList.querySelectorAll('[data-session-id]').forEach((el) => {
-    const sid = el.getAttribute('data-session-id') || '';
-    el.classList.toggle('is-active', sid === state.sessionId);
-  });
+  if (els.sessionList) {
+    els.sessionList.querySelectorAll('[data-session-id]').forEach((el) => {
+      const sid = el.getAttribute('data-session-id') || '';
+      el.classList.toggle('is-active', sid === state.sessionId);
+    });
+  }
   // Also refresh drawer list if visible
   if (els.drawerSessionList) {
     els.drawerSessionList.querySelectorAll('[data-session-id]').forEach((el) => {
@@ -11398,6 +12751,7 @@ function retrySession(sessionId) {
     return;
   }
   void connectPort({
+    sessionId,
     portOverride: session.port,
     baudrate: session.baudrate,
     bytesize: session.bytesize,
@@ -12243,6 +13597,13 @@ async function deleteSession(sessionId, sessions) {
 function destroySessionTerminal(sessionId) {
   terminalDataQueue.delete(sessionId);
   serialTimestampStates.delete(sessionId);
+  const shieldState = terminalMap.get(sessionId)?.shieldState;
+  clearTerminalShieldTimer(shieldState);
+  const overflow = state.terminalBufferOverflow;
+  overflow.queue = overflow.queue.filter((id) => id !== sessionId);
+  if (overflow.sessionId === sessionId) {
+    finishTerminalBufferOverflow({ clear: false, reason: 'terminal closed' });
+  }
   const entry = terminalMap.get(sessionId);
   if (!entry) return;
   try { entry.observer?.disconnect(); } catch { /* ignore */ }
@@ -12366,27 +13727,33 @@ function rememberRecordingResult(snapshot) {
 
 async function startRecording(sessionId) {
   if (!sessionId) {
-    appendTerminal('[app] No active session — connect a device first.');
+    appendTerminalForSession('[app] No active session — connect a device first.', sessionId);
     return;
   }
   try {
-    const snapshot = await requestJson('/api/recordings', { method: 'POST', body: { sessionId } });
-    appendTerminal(`[app] Capture started -> ${snapshot.path}`);
+    const maxMb = clampRecordingMaxMb(state.profile?.settings?.recordingMaxMb);
+    const maxBytes = maxMb * BYTES_PER_MB;
+    const snapshot = await requestJson('/api/recordings', {
+      method: 'POST',
+      body: { sessionId, maxBytes },
+    });
+    appendTerminalForSession(`[app] Capture started (limit ${formatRecordingBytes(maxBytes)}) -> ${snapshot.path}`, sessionId);
     await loadRecordings();
   } catch (error) {
-    appendTerminal(`[app] Capture failed: ${error.message}`);
+    appendTerminalForSession(`[app] Capture failed: ${error.message}`, sessionId);
   }
 }
 
 async function stopRecording(recordingId) {
   if (!recordingId) return;
+  const targetSessionId = (state.recordings || []).find((item) => item.recordingId === recordingId)?.sessionId || '';
   try {
     const snapshot = await requestJson(`/api/recordings/${encodeURIComponent(recordingId)}/stop`, { method: 'POST', body: {} });
     rememberRecordingResult(snapshot);
-    appendTerminal(`[app] Capture saved: ${formatRecordingCount(snapshot.lines)} lines, ${formatRecordingBytes(snapshot.bytes)} -> ${snapshot.path}`);
+    appendTerminalForSession(`[app] Capture saved: ${formatRecordingCount(snapshot.lines)} lines, ${formatRecordingBytes(snapshot.bytes)} -> ${snapshot.path}`, snapshot.sessionId || targetSessionId);
     updateSummary('Capture', `${formatRecordingBytes(snapshot.bytes)}`, snapshot.path);
   } catch (error) {
-    appendTerminal(`[app] Stop capture failed: ${error.message}`);
+    appendTerminalForSession(`[app] Stop capture failed: ${error.message}`, targetSessionId);
   }
   await loadRecordings();
   renderSessionControls(state.sessionsCache);
@@ -12402,9 +13769,9 @@ async function toggleActiveRecording() {
   }
 }
 
-function recordingForSession(session) {
+function recordingForSession(session, matchedIds) {
   if (!session) return null;
-  const list = state.recordings || [];
+  const list = (state.recordings || []).filter((r) => !matchedIds?.has(r.recordingId));
   const own = list.find((r) => r.sessionId === session.sessionId);
   if (own) return own;
   if (session.type === 'ssh' || session.type === 'telnet') return null;
@@ -12478,6 +13845,9 @@ function recordingPanelHtml(recording, { stopped = false } = {}) {
   const reconnectNote = reconnects
     ? `<span class="rec-file-note">${reconnects} reconnect${reconnects === 1 ? '' : 's'}</span>`
     : '';
+  const limitNote = Number(recording.maxBytes) > 0
+    ? `<span class="rec-file-note">limit ${formatRecordingBytes(recording.maxBytes)}</span>`
+    : '';
   return `
     <div class="rec-panel${stopped ? ' is-stopped' : ''}">
       <div class="rec-stats">
@@ -12485,13 +13855,14 @@ function recordingPanelHtml(recording, { stopped = false } = {}) {
         ${stat('bytes', 'Received')}
         ${stat('duration', 'Duration')}
       </div>
-      <div class="rec-file" title="${escapeHtml(recording.path || '')}"><span class="rec-file-name">${escapeHtml(recordingFileName(recording))}</span>${reconnectNote}</div>
+      <div class="rec-file" title="${escapeHtml(recording.path || '')}"><span class="rec-file-name">${escapeHtml(recordingFileName(recording))}</span>${reconnectNote}${limitNote}</div>
     </div>`;
 }
 
 function recordingBadgeHtml(recording, result) {
   if (recording?.state === 'recording') return '<span class="rec-badge is-recording">Recording</span>';
   if (recording?.state === 'waiting') return '<span class="rec-badge is-waiting" title="The port dropped; the capture resumes into the same file when it reconnects.">Waiting for device</span>';
+  if (result?.stoppedBy === 'size_limit') return '<span class="rec-badge is-waiting" title="The capture stopped automatically at the configured file-size limit.">Size Limit Reached</span>';
   if (result) return '<span class="rec-badge is-saved">Saved</span>';
   return '';
 }
@@ -12527,26 +13898,22 @@ function renderSessionControls(sessions) {
   if (!els.sessionCtrlCards) return;
   recordingState();
   const deduped = deduplicateSessions(sessions);
-
-  // Only the active session gets a full card; the Sessions drawer lists the rest.
-  var activeSession = state.sessionId
-    ? deduped.find(function (s) { return s.sessionId === state.sessionId; })
-    : null;
-  const activeRecording = recordingForSession(activeSession);
-  const others = state.recordings.filter((r) => r !== activeRecording);
+  const matchedRecordingIds = new Set();
+  const cards = deduped.map((session) => {
+    const recording = recordingForSession(session, matchedRecordingIds);
+    if (recording) matchedRecordingIds.add(recording.recordingId);
+    return { session, recording };
+  });
+  const others = state.recordings.filter((r) => !matchedRecordingIds.has(r.recordingId));
   const othersHtml = others.map(detachedRecordingCardHtml).join('');
 
-  if (!activeSession) {
-    const note = deduped.length
-      ? '<div class="empty-note">No session selected.<br>Click a session in the sidebar or Sessions drawer to view controls.</div>'
-      : '<div class="empty-note">No active sessions.<br>Connect a device to see controls.</div>';
+  if (!deduped.length) {
+    const note = '<div class="empty-note">No active sessions.<br>Connect a device to see controls.</div>';
     els.sessionCtrlCards.innerHTML = note + othersHtml;
     return;
   }
 
-  var sessionsToRender = [activeSession];
-
-  els.sessionCtrlCards.innerHTML = sessionsToRender.map((session) => {
+  els.sessionCtrlCards.innerHTML = cards.map(({ session, recording }) => {
     const stateLabel = String(session.state || '').toLowerCase();
     const isConnected = stateLabel === 'connected';
     const isFailed = stateLabel === 'failed' || stateLabel === 'closed' || stateLabel === 'disconnected';
@@ -12567,7 +13934,6 @@ function renderSessionControls(sessions) {
     
     // Determine action buttons based on state
     const sid = escapeHtml(session.sessionId);
-    const recording = activeRecording;
     const result = recording ? null : state.recordingResults[String(session.port || session.sessionId)];
     let captureHtml = '';
     if (recording) {
@@ -14786,9 +16152,16 @@ function usbTreeState() {
   state.usbTreeDetails = state.usbTreeDetails || new Map();
   state.usbTreeFilterText = state.usbTreeFilterText || '';
   state.usbTreeDefaultsApplied = state.usbTreeDefaultsApplied || false;
-  state.usbTreeView = state.usbTreeView || 'devices';
+  state.usbTreeView = state.usbTreeView || (
+    APP_PLATFORM === 'win32' || APP_PLATFORM === 'windows' ? 'topology' : 'devices'
+  );
   state.usbTreeShowOther = state.usbTreeShowOther || false;
-  state.usbTreeShowEmptyPorts = state.usbTreeShowEmptyPorts || false;
+  if (state.usbTreeShowEmptyPorts == null) {
+    // Windows PnP only reports populated devices; the backend fills the rest of
+    // each hub from its real port count. Keep those rows visible by default so
+    // the topology matches a USB tree viewer instead of hiding unused sockets.
+    state.usbTreeShowEmptyPorts = APP_PLATFORM === 'win32' || APP_PLATFORM === 'windows';
+  }
   return state;
 }
 
@@ -14823,7 +16196,7 @@ function usbIconMeta() {
 // netdev, because that much is a fact rather than a guess.
 function usbRoleIconKey(role, hasTty, hasNet) {
   const direct = {
-    at: 'at', diag: 'diag', modem: 'modem', nmea: 'nmea', adb: 'adb',
+    at: 'at', debug: 'serial', diag: 'diag', modem: 'modem', nmea: 'nmea', adb: 'adb',
     data: 'net', ethernet: 'net', bridge: 'serial', 'cdc-acm': 'serial',
     bluetooth: 'bt', audio: 'audio', storage: 'storage', hid: 'hid',
     video: 'video', printer: 'printer', hub: 'hub',
@@ -14876,10 +16249,37 @@ function usbSpeedText(speed) {
   return mbps >= 1000 ? (mbps / 1000) + ' Gbps' : mbps + ' Mbps';
 }
 
-function usbTtyChipsHtml(names) {
+function usbSpeedClass(speed) {
+  const mbps = Number(speed);
+  if (!Number.isFinite(mbps) || mbps <= 0) return '';
+  if (mbps <= 1.5) return 'LS';
+  if (mbps <= 12) return 'FS';
+  if (mbps < 5000) return 'HS';
+  return 'SS';
+}
+
+function usbCompactPath(value) {
+  const text = String(value || '').trim();
+  return /^(?:usb)?\d+(?:[-.]\d+)*$/i.test(text) ? text : '';
+}
+
+// usbtree.exe prefixes each physical row with the negotiated lane and its
+// bus-port path. A merged port/device row takes the path from the port and the
+// speed from the connected device; an empty port uses the hub IOCTL's speed.
+function usbTopologyPrefix(node, port) {
+  if (!node || node.kind === 'host' || node.kind === 'interface') return '';
+  if (node.kind === 'hub' && /^usb\d/i.test(String(node.usb_path || ''))) return '';
+  const path = usbCompactPath(port && port.usb_path || node && node.usb_path);
+  if (!path) return '';
+  const lane = usbSpeedClass(node.speed || port && port.speed);
+  return (lane && node.kind !== 'hub' ? lane + '-' : '') + '[' + path + ']';
+}
+
+function usbTtyChipsHtml(names, parenthesize) {
   return (names || []).map(function (name) {
     return '<button type="button" class="usb-dev-tty" data-usb-open="' + escapeHtml(name)
-      + '" title="Open a serial session on ' + escapeHtml(name) + '">' + escapeHtml(name) + '</button>';
+      + '" title="Open a serial session on ' + escapeHtml(name) + '">'
+      + escapeHtml(parenthesize ? '(' + name + ')' : name) + '</button>';
   }).join('');
 }
 
@@ -15379,6 +16779,7 @@ function usbRowHtml(entry) {
   const selected = node.id === state.usbTreeSelected;
   const iconKey = usbNodeIconKey(node);
   const emptyPort = node.kind === 'port' && !(node.children || []).length;
+  const rowLabel = emptyPort ? '' : (node.label || node.id);
 
   const roles = (node.roles || []).map(function (role) {
     const weak = role.confidence && role.confidence !== 'high';
@@ -15398,13 +16799,18 @@ function usbRowHtml(entry) {
   // right below, and repeating them there is noise.
   const showEndpoints = node.kind === 'interface' || !expanded || !children.length;
   const endpoints = showEndpoints
-    ? usbTtyChipsHtml(node.tty) + (node.kind === 'interface' || node.kind === 'device' ? usbNetChipsHtml(node.net) : '')
+    ? usbTtyChipsHtml(node.tty, node.kind === 'interface') + (node.kind === 'interface' || node.kind === 'device' ? usbNetChipsHtml(node.net) : '')
     : '';
 
-  const portChip = port
-    ? '<span class="usb-port-chip" title="' + escapeHtml([port.label, port.state].filter(Boolean).join(' · ')) + '">'
-      + 'P' + escapeHtml(port.port_number != null ? String(port.port_number) : '?') + '</span>'
-    : '';
+  const topologyPrefix = usbTopologyPrefix(node, port);
+  const pathNode = port || (node.kind === 'port' ? node : null);
+  const portChip = topologyPrefix
+    ? '<span class="usb-port-chip is-path" title="' + escapeHtml([pathNode && pathNode.label, pathNode && pathNode.state].filter(Boolean).join(' · ')) + '">'
+      + escapeHtml(topologyPrefix) + '</span>'
+    : pathNode
+      ? '<span class="usb-port-chip" title="' + escapeHtml([pathNode.label, pathNode.state].filter(Boolean).join(' · ')) + '">'
+        + 'P' + escapeHtml(pathNode.port_number != null ? String(pathNode.port_number) : '?') + '</span>'
+      : '';
 
   // The toggle marker is on the triangle, not on the row: the click handler
   // asks `closest('[data-usb-toggle]')`, so putting it on the row would make
@@ -15422,7 +16828,7 @@ function usbRowHtml(entry) {
     + toggleHtml
     + usbIconHtml(iconKey)
     + portChip
-    + '<span class="usb-node-label" title="' + escapeHtml(node.label || node.id) + '">' + escapeHtml(node.label || node.id) + '</span>'
+    + (rowLabel ? '<span class="usb-node-label" title="' + escapeHtml(rowLabel) + '">' + escapeHtml(rowLabel) + '</span>' : '')
     + endpoints
     + roles
     + '<span class="usb-node-summary">' + escapeHtml(emptyPort ? '空' : usbRowSummary(node)) + '</span>'
@@ -15670,27 +17076,25 @@ function usbTreeAsText() {
   const tree = state.usbTree;
   if (!tree) return '';
   const lines = [];
-  // The same shape the page draws, in `tree`'s own glyphs, so a paste into a
-  // ticket carries the hierarchy rather than a flat list of indented lines. The
-  // whole tree is dumped, not the drawn subset: a copy that silently dropped the
-  // collapsed branches would be the one artefact where the reader cannot see
-  // that something is missing. The host controllers take a connector like every
-  // other node, so that a vertical inside one host's subtree lands under the
-  // line of the host it belongs to -- the same reason the page draws one there.
-  (function walk(nodes, prefix) {
-    (nodes || []).forEach(function (node, index) {
-      const isLast = index === (nodes || []).length - 1;
-      const summary = usbNodeSummary(node);
-      const roles = (node.roles || []).map(function (role) {
-        return '[' + (role.label || role.kind) + '·' + usbConfidenceText(role.confidence) + ']';
-      }).join(' ');
-      lines.push(prefix + (isLast ? '└─ ' : '├─ ') + (node.label || node.id)
-        + (summary ? '  · ' + summary : '')
-        + (roles ? '  ' + roles : '')
-        + ((node.tty || []).length ? '  tty=' + node.tty.join(',') : ''));
-      walk(node.children, prefix + (isLast ? '   ' : '│  '));
+  // Match usbtree.exe's plain-text shape: ASCII rails, one physical port per
+  // row, a lane/path prefix such as HS-[1-9-3-2], and interface names beneath
+  // the composite device. This is the whole tree, independent of folds/filter.
+  (function walk(items, prefix) {
+    (items || []).forEach(function (item, index) {
+      const isLast = index === (items || []).length - 1;
+      const node = item.node;
+      const path = usbTopologyPrefix(node, item.port);
+      let label = node.kind === 'port' ? '' : (node.label || node.id);
+      const children = item.children || [];
+      if (node.kind === 'interface' || (!children.length && (node.kind === 'device' || node.kind === 'port'))) {
+        if ((node.tty || []).length) label += ' (' + node.tty.join(', ') + ')';
+      }
+      const role = ((node.roles || [])[0] || {}).label;
+      const body = path && label ? path + ': ' + label : (path || label);
+      lines.push(prefix + (isLast ? '\\---' : '|---') + body + (role ? ' - ' + role : ''));
+      walk(children, prefix + (isLast ? '    ' : '|   '));
     });
-  })(tree.hosts, '');
+  })(usbDisplayNodes(tree.hosts || [], true), '');
   const body = lines.join('\n');
   // The same caveats the page shows, so a pasted tree carries its own limits
   // with it -- the paste is usually where the reader loses the on-screen note.
@@ -15860,7 +17264,9 @@ function updateFooterStatus() {
     els.footerMode.textContent = state.sendMode.toUpperCase();
   }
   if (els.footerPlatform) {
-    els.footerPlatform.textContent = 'Linux';
+    const platformName = desktopPlatformName();
+    els.footerPlatform.textContent = platformName;
+    els.footerPlatform.title = `Desktop platform: ${platformName}`;
   }
   updateTerminalSessionBadge();
   syncExplorerWithActiveSession();
@@ -15878,6 +17284,7 @@ function updateExplorerCloseButton() {
 }
 
 const TERMINAL_SESSION_TAB_LIMIT = 3;
+const TERMINAL_SESSION_GROUP_GAP = 6;
 
 function terminalSessionDisplay(session, peers) {
   var sessionId = String(session?.sessionId || '');
@@ -15975,6 +17382,59 @@ function splitTerminalSessionTabs(sessions) {
   };
 }
 
+/** Whether a session strip fits once the rest of the terminal header is laid
+    out. Unknown measurements keep the existing expanded strip; the DOM fallback
+    is what tests without layout use, and it must not invent a collapsed state. */
+function terminalSessionTabsHaveRoom(sessionCount, requiredWidth, availableWidth) {
+  if (sessionCount <= 1
+      || !Number.isFinite(requiredWidth)
+      || !Number.isFinite(availableWidth)
+      || requiredWidth <= 0
+      || availableWidth <= 0) {
+    return true;
+  }
+  return requiredWidth <= availableWidth + 1;
+}
+
+/** Measures the expanded strip against the space before the fixed header
+    actions. The scan result may give up its width first, so the actions' left
+    edge is the real budget; the context's right edge catches an already-clipped
+    header when the actions themselves have run out of view. */
+function terminalSessionTabsCanStayExpanded(tabs, sessionCount) {
+  if (!tabs || sessionCount <= 1) return true;
+  var group = tabs.parentElement;
+  var context = group?.parentElement;
+  var actions = group?.querySelector?.('.terminal-head-actions');
+  var tabsRect = tabs.getBoundingClientRect?.();
+  var contextRect = context?.getBoundingClientRect?.();
+  var actionsRect = actions?.getBoundingClientRect?.();
+  var availableRight = null;
+  if (actionsRect && Number(actionsRect.width) > 0 && Number.isFinite(Number(actionsRect.left))) {
+    availableRight = Number(actionsRect.left);
+  }
+  if (contextRect && Number(contextRect.width) > 0 && Number.isFinite(Number(contextRect.right))) {
+    availableRight = availableRight == null
+      ? Number(contextRect.right)
+      : Math.min(availableRight, Number(contextRect.right));
+  }
+  if (availableRight == null) return true;
+  var left = Number(tabsRect?.left);
+  var availableWidth = availableRight - left - TERMINAL_SESSION_GROUP_GAP;
+  return terminalSessionTabsHaveRoom(sessionCount, Number(tabs.scrollWidth), availableWidth);
+}
+
+function renderCollapsedTerminalSessionTabs(sessions) {
+  var count = sessions.length;
+  var title = count + ' open terminal sessions';
+  var titleText = window.probexI18n?.t?.(title) ?? title;
+  var label = window.probexI18n?.t?.('All sessions') ?? 'All sessions';
+  return `<button class="terminal-session-more terminal-session-all" type="button" data-session-overflow data-session-overflow-all title="${escapeHtml(titleText)}" aria-label="${escapeHtml(titleText)}" aria-haspopup="menu">`
+    + `<span class="terminal-session-all-count">${count}</span>`
+    + `<span class="terminal-session-all-label">${escapeHtml(label)}</span>`
+    + iconMarkup('chevron-down')
+    + '</button>';
+}
+
 function renderTerminalSessionTab(session, peers) {
   var display = terminalSessionDisplay(session, peers);
   var isActive = display.sessionId === state.sessionId;
@@ -16024,7 +17484,8 @@ function bindTerminalSessionTabs() {
       event.preventDefault();
       event.stopPropagation();
       var all = terminalSessionTabSessions();
-      showTerminalSessionOverflow(overflow, splitTerminalSessionTabs(all).hidden, all);
+      var showAll = overflow.hasAttribute('data-session-overflow-all');
+      showTerminalSessionOverflow(overflow, showAll ? all : splitTerminalSessionTabs(all).hidden, all);
       return;
     }
 
@@ -16055,6 +17516,9 @@ function updateTerminalSessionBadge() {
     + (split.hidden.length
       ? `<button class="terminal-session-more" type="button" data-session-overflow title="${split.hidden.length} more open session${split.hidden.length === 1 ? '' : 's'}" aria-haspopup="menu">+${split.hidden.length}${iconMarkup('chevron-down')}</button>`
       : '');
+  if (!terminalSessionTabsCanStayExpanded(tabs, sessions.length)) {
+    tabs.innerHTML = renderCollapsedTerminalSessionTabs(sessions);
+  }
 }
 
 function setTerminal(value) {
@@ -16231,7 +17695,69 @@ function writeLiveTerminal(text, onApplied) {
  */
 function writeToTerminals(text) {
   const value = String(text || '');
-  if (xterm && typeof xterm.write === 'function') { xterm.write(value); }
+  const term = terminalMap.get(state.activeTerminalKey)?.xterm || xterm;
+  if (term && typeof term.write === 'function') { term.write(value); }
+  scheduleLiveLineNumberRefresh();
+}
+
+/** Writes app prose to one session without moving the visible selection. */
+function appendTerminalForSession(value, sessionId, addNewline = true) {
+  const target = String(sessionId || '');
+  if (!target || target === state.sessionId) {
+    appendTerminal(value, addNewline);
+    return;
+  }
+  const entry = terminalMap.get(target);
+  if (entry) {
+    entry.text = appendBoundedText(entry.text || '', value, addNewline, MAX_TERMINAL_TEXT_CHARS);
+    if (entry.xterm && typeof entry.xterm.write === 'function') {
+      entry.xterm.write(String(value || '') + (addNewline ? '\n' : ''));
+    }
+    scheduleLiveLineNumberRefresh();
+  }
+  if (addNewline) { recordAppEvent(value, target); }
+}
+
+/** Writes terminal control/banner text to the target session, never the active one. */
+function writeToTerminalForSession(sessionId, text) {
+  const target = String(sessionId || '');
+  if (!target || target === state.activeTerminalKey) {
+    writeToTerminals(text);
+    return;
+  }
+  const term = terminalForBufferKey(target);
+  if (term && typeof term.write === 'function') {
+    term.write(String(text || ''));
+    scheduleLiveLineNumberRefresh();
+  }
+}
+
+/**
+ * Clears one terminal. Every clear path routes through here.
+ */
+function clearTerminalForSession(sessionId, { reason = 'manual' } = {}) {
+  const term = terminalForBufferKey(sessionId);
+  if (!term || typeof term.write !== 'function') { return; }
+  const isActive = sessionId === state.activeTerminalKey;
+  const entry = terminalMap.get(sessionId);
+  if (entry) { entry.text = ''; }
+  if (isActive) {
+    clearTerminalBuffer();
+  }
+  const stream = serialTimestampStates.get(sessionId);
+  if (stream) {
+    stream.lineStart = true;
+    stream.linePrefix = '';
+  }
+  const reset = '\x1b[H\x1b[2J\x1b[3J';
+  const reasonLabel = reason === 'timeout'
+    ? '[buffer limit reached after 60s; automatically cleared]'
+    : reason === 'exported'
+      ? '[cleared after log export]'
+      : '[cleared]';
+  const marker = `\x1b[2m${reasonLabel}\x1b[0m\r\n`;
+  term.write(reset);
+  term.write(marker);
   scheduleLiveLineNumberRefresh();
 }
 
@@ -16239,17 +17765,10 @@ function writeToTerminals(text) {
  * Clears the active terminal. Every clear path routes through here.
  */
 function clearTerminals() {
-  clearTerminalBuffer();
-  const stream = serialTimestampStates.get(state.activeTerminalKey);
-  if (stream) {
-    stream.lineStart = true;
-    stream.linePrefix = '';
-  }
-  const reset = '\x1b[H\x1b[2J\x1b[3J';
-  const marker = '\x1b[2m[cleared]\x1b[0m\r\n';
-  if (xterm && typeof xterm.write === 'function') {
-    xterm.write(reset);
-    xterm.write(marker);
+  const sessionId = state.activeTerminalKey;
+  clearTerminalForSession(sessionId, { reason: 'manual' });
+  if (state.terminalBufferOverflow.sessionId === sessionId) {
+    finishTerminalBufferOverflow({ clear: false, reason: 'manual' });
   }
 }
 
@@ -17874,8 +19393,8 @@ function getLineTextByNumber(lineNo) {
 
 function buildConsoleExportContent(content, options = {}) {
   const tab = options.tab || 'output';
-  const port = resolveSerialNameForExport();
-  const baudrate = state.serialConfig.baudrate;
+  const port = options.serialName || resolveSerialNameForSession(options.sessionId || state.sessionId);
+  const baudrate = options.baudrate ?? state.serialConfig.baudrate;
   const headerLines = [
     '# probeX Desktop Log',
     `# Console: ${tab}`,
@@ -18368,7 +19887,7 @@ function renderScanTab() {
         html += `<div class="scan-event-name">${escapeHtml(ev.name)} <span class="scan-event-ln">@L${ev.lineNumber}</span></div>`;
         html += `<div class="scan-event-line"><code>${escapeHtml(ev.line.length > 120 ? ev.line.slice(0, 120) + '…' : ev.line)}</code></div>`;
         if (ev.hint) {
-          html += `<div class="scan-event-hint">💡 ${escapeHtml(ev.hint)}</div>`;
+          html += `<div class="scan-event-hint">${iconMarkup('message')}<span>${escapeHtml(ev.hint)}</span></div>`;
         }
         html += '</div>';
       }
@@ -22465,6 +23984,7 @@ function bindDecodePopup() {
   // Toggle button
   els.decodeToggleBtn.addEventListener('click', () => {
     state.decodeEnabled = !state.decodeEnabled;
+    els.decodeToggleBtn.setAttribute('aria-pressed', String(state.decodeEnabled));
     if (state.decodeEnabled) {
       els.decodeToggleBtn.classList.add('active');
       if (xterm && typeof xterm.focus === 'function') {

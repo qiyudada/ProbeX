@@ -236,3 +236,261 @@ test('queued timestamps use arrival time, leave SSH untouched, and feed raw data
   probe.call('flushTerminalDataQueue');
   assert.equal(writes[0].display, '[2026-12-07 19:25:01.123] enabled\r\ndisabled\r\n');
 });
+
+test('active serial data is written to the session terminal, never a stale global xterm', async (t) => {
+  const probe = await boot();
+  t.after(() => probe.cleanup());
+  probe.read(`
+    globalThis.writesA = [];
+    globalThis.writesB = [];
+    state.sessionId = 'serial-b';
+    state.activeTerminalKey = 'serial-b';
+    state.sessionsCache = [
+      { sessionId: 'serial-a', type: 'serial', port: 'COM229' },
+      { sessionId: 'serial-b', type: 'serial', port: 'COM299' },
+    ];
+    terminalMap.set('serial-a', { xterm: { write: (text) => writesA.push(text) }, text: '' });
+    terminalMap.set('serial-b', { xterm: { write: (text) => writesB.push(text) }, text: '' });
+    xterm = terminalMap.get('serial-a').xterm;
+  `);
+
+  probe.call('enqueueTerminalData', 'serial-b', 'COM299 payload\\r\\n');
+  probe.call('flushTerminalDataQueue');
+
+  assert.match(Array.from(probe.read('writesB')).join(''), /COM299 payload/);
+  assert.equal(Array.from(probe.read('writesA')).length, 0,
+    'a stale global xterm must not receive another session data');
+});
+
+test('terminal buffer overflow keeps a proportional reserve before prompting', async (t) => {
+  const probe = await boot();
+  t.after(() => probe.cleanup());
+
+  assert.equal(probe.call('terminalBufferReserve', 30000), 3000);
+  assert.equal(probe.call('terminalBufferCapacity', 30000), 33000);
+  assert.equal(probe.call('terminalBufferCapacity', 200000), 220000,
+    'the reserve is capped so the largest setting does not double the buffer');
+  assert.equal(probe.call('terminalBufferLimitReached', 30000, 30000), false);
+  assert.equal(probe.call('terminalBufferLimitReached', 30001, 30000), true);
+});
+
+test('the overflow timeout clears the offending session and resets its numbering', async (t) => {
+  const probe = await boot();
+  t.after(() => probe.cleanup());
+  const writes = [];
+  probe.sandbox.__overflowTerm = {
+    buffer: { active: { length: 30001, baseY: 0, cursorY: 0, getLine() { return null; } } },
+    write(text) { writes.push(text); },
+  };
+  probe.read(`
+    state.profile.settings.scrollback = 30000;
+    state.activeTerminalKey = 'serial-overflow';
+    state.sessionId = 'serial-overflow';
+    xterm = __overflowTerm;
+    terminalMap.set('serial-overflow', { xterm: __overflowTerm, text: 'old output', port: 'COM7' });
+  `);
+
+  probe.call('maybePromptTerminalBufferOverflow', probe.sandbox.__overflowTerm, 'serial-overflow');
+  const alert = probe.read('state.terminalBufferOverflow');
+  assert.equal(alert.sessionId, 'serial-overflow');
+  assert.ok(alert.deadline > Date.now());
+  assert.equal(probe.read('terminalMap.get("serial-overflow").text'), 'old output');
+  probe.call('finishTerminalBufferOverflow', { clear: true, reason: 'timeout' });
+  assert.equal(probe.read('state.terminalBufferOverflow.sessionId'), '');
+  assert.equal(probe.read('state.terminalBufferOverflow.deadline'), 0);
+  assert.equal(writes[0], '\x1b[H\x1b[2J\x1b[3J', 'the screen and scrollback are both erased');
+  assert.match(writes[1], /automatically cleared/, 'the reset marker explains why numbering restarted');
+  assert.equal(probe.read('terminalMap.get("serial-overflow").text'), '');
+  assert.equal(probe.read('state.terminalText'), '');
+});
+
+test('exporting from the overflow dialog writes the retained buffer before clearing it', async (t) => {
+  const probe = await boot();
+  t.after(() => probe.cleanup());
+  const writes = [];
+  const requests = [];
+  const rows = ['boot', 'ready', 'OK'];
+  probe.sandbox.__overflowTerm = {
+    buffer: {
+      active: {
+        // The setting clamps to 1,000; keep only three readable rows above the
+        // cursor while reporting a length just past that user-facing limit.
+        length: 1001,
+        baseY: 0,
+        cursorY: rows.length - 1,
+        getLine(row) { return row < rows.length ? { translateToString() { return rows[row]; } } : null; },
+      },
+    },
+    write(text) { writes.push(text); },
+  };
+  probe.sandbox.probexDesktop.showSaveDialog = async () => ({ filePath: '/tmp/probex-overflow.log' });
+  probe.sandbox.requestJson = async (_path, options) => {
+    requests.push(options.body);
+    return { outputPath: options.body.outputPath };
+  };
+  probe.read(`
+    state.profile.settings.scrollback = 1000;
+    state.activeTerminalKey = 'serial-overflow';
+    state.sessionId = 'serial-overflow';
+    xterm = __overflowTerm;
+    terminalMap.set('serial-overflow', { xterm: __overflowTerm, text: 'mirror', port: '/dev/ttyUSB0' });
+  `);
+
+  probe.call('maybePromptTerminalBufferOverflow', probe.sandbox.__overflowTerm, 'serial-overflow');
+  assert.equal(probe.read('state.terminalBufferOverflow.sessionId'), 'serial-overflow');
+  assert.equal(probe.call('terminalBufferPlainText', probe.sandbox.__overflowTerm), 'boot\nready\nOK');
+  await probe.call('exportTerminalBufferOverflow');
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].serialPort, '/dev/ttyUSB0');
+  assert.match(requests[0].content, /# Port: \/dev\/ttyUSB0/);
+  assert.match(requests[0].content, /boot\nready\nOK/);
+  assert.equal(writes[0], '\x1b[H\x1b[2J\x1b[3J', 'exporting is followed by the same buffer reset');
+  assert.equal(probe.read('state.terminalBufferOverflow.sessionId'), '');
+});
+
+test('alternate-screen log shield holds only kernel console lines and replays after exit', async (t) => {
+  const probe = await boot();
+  t.after(() => probe.cleanup());
+  probe.read(`
+    terminalMap.set('shielded-vi', { xterm: {}, text: '', shieldState: null });
+  `);
+  const altTerm = { buffer: { active: { type: 'alternate' } } };
+
+  const first = probe.call(
+    'shieldTerminalOutputForSession',
+    'shielded-vi',
+    altTerm,
+    'vi header\r\n[  12.345678] ath10k: firmware event\r\nwireless content\r\n',
+  );
+  assert.equal(first.displayText, 'vi header\r\nwireless content\r\n');
+  assert.equal(probe.read("terminalMap.get('shielded-vi').shieldState.hiddenLines"), 1);
+  assert.match(probe.read("terminalMap.get('shielded-vi').shieldState.hidden.join('')"), /ath10k/);
+
+  const splitStart = probe.call('shieldTerminalOutputForSession', 'shielded-vi', altTerm, 'vi row\r\n[  13.4');
+  assert.equal(splitStart.displayText, 'vi row\r\n');
+  const splitEnd = probe.call(
+    'shieldTerminalOutputForSession', 'shielded-vi', altTerm, '56] mac80211: beacon loss\r\n',
+  );
+  assert.equal(splitEnd.displayText, '');
+  assert.equal(probe.read("terminalMap.get('shielded-vi').shieldState.hiddenLines"), 2);
+
+  const splitCR = probe.call(
+    'shieldTerminalOutputForSession', 'shielded-vi', altTerm, 'vi row\r\n[  14.2] cfg80211: scan done\r',
+  );
+  assert.equal(splitCR.displayText, 'vi row\r\n');
+  const splitLF = probe.call('shieldTerminalOutputForSession', 'shielded-vi', altTerm, '\nvi next row\r\n');
+  assert.equal(splitLF.displayText, 'vi next row\r\n', 'the LF that completes a held CRLF belongs to the hidden log');
+  assert.equal(probe.read("terminalMap.get('shielded-vi').shieldState.hiddenLines"), 3);
+
+  const exit = probe.call('shieldTerminalOutputForSession', 'shielded-vi', altTerm, '\x1b[?1049l');
+  assert.equal(exit.displayText, '\x1b[?1049l');
+  assert.equal(exit.releaseAfterWrite, true);
+
+  const writes = [];
+  probe.sandbox.__shieldWrites = writes;
+  probe.read(`
+    terminalMap.get('shielded-vi').xterm = {
+      write(text, done) { __shieldWrites.push(text); if (done) done(); },
+    };
+    state.activeTerminalKey = 'shielded-vi';
+  `);
+  probe.call('releaseShieldedTerminalLogs', 'shielded-vi', probe.read("terminalMap.get('shielded-vi').xterm"));
+  assert.match(writes[0], /replayed 3 held kernel log lines/);
+  assert.match(writes[1], /ath10k/);
+  assert.match(writes[1], /cfg80211/);
+  assert.equal(probe.read("terminalMap.get('shielded-vi').shieldState.hiddenLines"), 0);
+});
+
+test('the alternate-screen log shield leaves normal terminal output untouched', async (t) => {
+  const probe = await boot();
+  t.after(() => probe.cleanup());
+  probe.read("terminalMap.set('normal-shell', { xterm: {}, text: '', shieldState: null });");
+  const result = probe.call(
+    'shieldTerminalOutputForSession',
+    'normal-shell',
+    { buffer: { active: { type: 'normal' } } },
+    '[  12.345678] kernel: still visible before vi\r\n',
+  );
+  assert.equal(result.displayText, '[  12.345678] kernel: still visible before vi\r\n');
+  assert.equal(probe.read("terminalMap.get('normal-shell').shieldState.hiddenLines"), 0);
+  assert.equal(probe.call('nextTerminalAlternateScreenState', false, '\x1b[?1049h'), true);
+  assert.equal(probe.call('nextTerminalAlternateScreenState', true, '\x1b[?1049l'), false);
+  assert.equal(probe.call('isKernelConsoleLogLine', 'Jan  1 12:00:00 OpenWrt kern.warn: radio reset'), true);
+});
+
+test('turning Log Shield off releases both a held line and an unfinished candidate', async (t) => {
+  const probe = await boot();
+  t.after(() => probe.cleanup());
+  const writes = [];
+  probe.sandbox.__shieldWrites = writes;
+  probe.read(`
+    terminalMap.set('shield-toggle', {
+      xterm: { write(text, done) { __shieldWrites.push(text); if (done) done(); } },
+      text: '',
+      shieldState: {
+        alternate: true,
+        pending: '[  16.7',
+        hidden: ['[  15.1] kernel: held while editing\\r\\n'],
+        hiddenChars: 32,
+        hiddenLines: 1,
+        dropped: false,
+        inKernelLine: false,
+        suppressLeadingLf: false,
+        timer: null,
+      },
+    });
+    state.activeTerminalKey = 'shield-toggle';
+    state.terminalLogShield = true;
+  `);
+  probe.call('setTerminalLogShield', false);
+
+  assert.equal(probe.read('state.terminalLogShield'), false);
+  assert.equal(writes[0], '[  16.7', 'an unfinished candidate is not lost');
+  assert.match(writes[1], /Log Shield disabled/);
+  assert.match(writes[2], /held while editing/);
+  assert.equal(probe.read("terminalMap.get('shield-toggle').shieldState.hiddenLines"), 0);
+});
+
+test('the compact Log Shield button shows its held count inside the same icon box', async (t) => {
+  const classes = new Set();
+  const attributes = {};
+  const button = {
+    addEventListener() {},
+    classList: {
+      toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); },
+    },
+    setAttribute(name, value) { attributes[name] = value; },
+    title: '',
+  };
+  const count = {
+    textContent: '',
+    classList: {
+      toggle(name, enabled) { if (enabled) classes.add(`count:${name}`); else classes.delete(`count:${name}`); },
+    },
+  };
+  const probe = bootRenderer({
+    elements: {
+      'terminal-log-shield-toggle': () => button,
+      'terminal-log-shield-count': () => count,
+    },
+  });
+  t.after(() => probe.cleanup());
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  probe.read(`
+    state.activeTerminalKey = 'shield-count';
+    state.terminalLogShield = true;
+    terminalMap.set('shield-count', {
+      xterm: {},
+      text: '',
+      shieldState: { hiddenLines: 23 },
+    });
+  `);
+  probe.call('syncTerminalLogShieldButton');
+
+  assert.equal(count.textContent, '23');
+  assert.equal(classes.has('count:hidden'), false);
+  assert.equal(classes.has('is-active'), true);
+  assert.equal(attributes['aria-pressed'], 'true');
+  assert.match(button.title, /Holding 23 kernel log lines/);
+});

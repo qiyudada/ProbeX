@@ -24,24 +24,41 @@ pub struct Recording {
     pub path: PathBuf,
     started_at: String,
     started: Instant,
+    max_bytes: u64,
     bytes: AtomicU64,
     lines: AtomicU64,
     reconnects: AtomicU64,
+    limit_reached: std::sync::atomic::AtomicBool,
     session_id: Mutex<Option<String>>,
-    ended: Mutex<Option<(String, u64)>>,
+    ended: Mutex<Option<(String, u64, String)>>,
     events: Mutex<Vec<Value>>,
     writer: CaptureHandle,
+    on_limit: Box<dyn Fn() + Send + Sync + 'static>,
+}
+
+pub struct RecordingOptions {
+    pub id: String,
+    pub kind: String,
+    pub port: String,
+    pub session_id: String,
+    pub path: PathBuf,
+    pub max_bytes: u64,
 }
 
 impl Recording {
     pub fn start(
-        id: String,
-        kind: String,
-        port: String,
-        session_id: String,
-        path: PathBuf,
+        options: RecordingOptions,
         on_error: impl Fn(String) + Send + 'static,
+        on_limit: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
+        let RecordingOptions {
+            id,
+            kind,
+            port,
+            session_id,
+            path,
+            max_bytes,
+        } = options;
         let backend = RawFileBackend::create(&path)?;
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let started_at = crate::ids::now_iso();
@@ -52,23 +69,55 @@ impl Recording {
             writer: CaptureHandle::start(dir, path.clone(), Box::new(backend), on_error),
             path,
             started: Instant::now(),
+            max_bytes,
             bytes: AtomicU64::new(0),
             lines: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
+            limit_reached: std::sync::atomic::AtomicBool::new(false),
             session_id: Mutex::new(Some(session_id.clone())),
             ended: Mutex::new(None),
             events: Mutex::new(vec![
                 json!({ "at": started_at, "event": "start", "sessionId": session_id }),
             ]),
             started_at,
+            on_limit: Box::new(on_limit),
         })
     }
 
     pub fn write(&self, bytes: &Bytes) {
-        self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let accepted = self.reserve_bytes(bytes.len());
+        if accepted == 0 {
+            return;
+        }
+        let bytes = bytes.slice(..accepted);
         let newlines = bytes.iter().filter(|b| **b == b'\n').count() as u64;
         self.lines.fetch_add(newlines, Ordering::Relaxed);
         self.writer.write(bytes.clone());
+        if self.bytes.load(Ordering::Relaxed) >= self.max_bytes
+            && !self.limit_reached.swap(true, Ordering::SeqCst)
+        {
+            self.finish("size_limit", false);
+            (self.on_limit)();
+        }
+    }
+
+    fn reserve_bytes(&self, requested: usize) -> usize {
+        let mut current = self.bytes.load(Ordering::Relaxed);
+        loop {
+            if current >= self.max_bytes {
+                return 0;
+            }
+            let accepted = (self.max_bytes - current).min(requested as u64);
+            match self.bytes.compare_exchange_weak(
+                current,
+                current + accepted,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return accepted as usize,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     pub fn session_id(&self) -> Option<String> {
@@ -102,16 +151,25 @@ impl Recording {
         }));
     }
 
-    /// Close the file and write `<name>.json` beside it. Idempotent.
-    pub fn stop(&self) -> Value {
+    fn finish(&self, stopped_by: &str, detach: bool) -> Value {
         {
             let mut ended = self.ended.lock().unwrap();
             if ended.is_none() {
-                self.detach("stopped");
+                if detach {
+                    self.detach("stopped");
+                }
+                if stopped_by == "size_limit" {
+                    self.events.lock().unwrap().push(json!({
+                        "at": crate::ids::now_iso(),
+                        "event": "size_limit",
+                        "maxBytes": self.max_bytes,
+                    }));
+                }
                 self.writer.finish();
                 *ended = Some((
                     crate::ids::now_iso(),
                     self.started.elapsed().as_millis() as u64,
+                    stopped_by.to_string(),
                 ));
                 let meta = self.snapshot_locked(ended.as_ref());
                 let mut meta = meta;
@@ -125,12 +183,17 @@ impl Recording {
         self.snapshot()
     }
 
+    /// Close the file and write `<name>.json` beside it. Idempotent.
+    pub fn stop(&self) -> Value {
+        self.finish("user", true)
+    }
+
     pub fn snapshot(&self) -> Value {
         let ended = self.ended.lock().unwrap();
         self.snapshot_locked(ended.as_ref())
     }
 
-    fn snapshot_locked(&self, ended: Option<&(String, u64)>) -> Value {
+    fn snapshot_locked(&self, ended: Option<&(String, u64, String)>) -> Value {
         let session_id = self.session_id();
         let state = match (ended, &session_id) {
             (Some(_), _) => "stopped",
@@ -147,6 +210,8 @@ impl Recording {
             "startedAt": self.started_at,
             "stoppedAt": ended.map(|e| e.0.clone()),
             "durationMs": ended.map(|e| e.1).unwrap_or_else(|| self.started.elapsed().as_millis() as u64),
+            "stoppedBy": ended.map(|e| e.2.clone()),
+            "maxBytes": self.max_bytes,
             "bytes": self.bytes.load(Ordering::Relaxed),
             "lines": self.lines.load(Ordering::Relaxed),
             "reconnects": self.reconnects.load(Ordering::Relaxed),
@@ -177,18 +242,23 @@ pub fn file_token(port: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn counts_and_survives_a_reattach() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rec").join("COM3.bin");
         let rec = Recording::start(
-            "rec_1".into(),
-            "serial".into(),
-            "COM3".into(),
-            "sess_a".into(),
-            path.clone(),
+            RecordingOptions {
+                id: "rec_1".into(),
+                kind: "serial".into(),
+                port: "COM3".into(),
+                session_id: "sess_a".into(),
+                path: path.clone(),
+                max_bytes: 1024,
+            },
             |_| {},
+            || {},
         )
         .unwrap();
         rec.write(&Bytes::from_static(b"boot\r\nline 2\n"));
@@ -208,6 +278,46 @@ mod tests {
             serde_json::from_slice(&std::fs::read(path.with_extension("json")).unwrap()).unwrap();
         assert_eq!(meta["events"].as_array().unwrap().len(), 4);
         assert_eq!(rec.stop()["bytes"], done["bytes"]);
+    }
+
+    #[test]
+    fn seals_the_file_at_the_configured_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rec").join("COM3.bin");
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reached_by_callback = reached.clone();
+        let rec = Recording::start(
+            RecordingOptions {
+                id: "rec_limit".into(),
+                kind: "serial".into(),
+                port: "COM3".into(),
+                session_id: "sess_a".into(),
+                path: path.clone(),
+                max_bytes: 8,
+            },
+            |_| {},
+            move || reached_by_callback.store(true, Ordering::SeqCst),
+        )
+        .unwrap();
+        rec.write(&Bytes::from_static(b"12345"));
+        rec.write(&Bytes::from_static(b"67890"));
+        rec.write(&Bytes::from_static(b"ignored"));
+
+        let snapshot = rec.snapshot();
+        assert_eq!(snapshot["bytes"], 8);
+        assert_eq!(snapshot["maxBytes"], 8);
+        assert_eq!(snapshot["state"], "stopped");
+        assert_eq!(snapshot["stoppedBy"], "size_limit");
+        assert!(reached.load(Ordering::SeqCst));
+        assert_eq!(std::fs::read(&path).unwrap(), b"12345678");
+        let meta: Value =
+            serde_json::from_slice(&std::fs::read(path.with_extension("json")).unwrap()).unwrap();
+        assert_eq!(meta["stoppedBy"], "size_limit");
+        assert!(meta["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["event"] == "size_limit"));
     }
 
     #[test]

@@ -47,14 +47,24 @@ disabled in Settings. The terminal's **Timestamp** button adds local receive tim
 serial lines. It is off by default and remembers your choice; SSH/Telnet output, transmitted
 data and raw captures are unchanged.
 
-**Start Capture** in the sidebar's **Session Controls** writes every byte the active
-session receives from then on to one `.bin` until **Stop Capture**, independent of the
-terminal buffer size and its line numbers, so unattended stress runs are kept whole. The
-card shows live line, byte and duration counts. If a serial port drops while recording
-(for example the module reboots), the capture waits and resumes into the same file when
-that port reconnects. Files are written to `captures/recordings/` in the output
-directory; stopping also writes a `.json` beside the `.bin` with start/stop times,
-totals and every disconnect/reconnect. **Open Log** opens that folder.
+When a debug UART also carries kernel logs, **Log Shield** is on by default. While a
+full-screen program such as `vi` or `less` owns the alternate screen, lines with Linux
+kernel timestamps or syslog markers are held out of the display so they cannot paint over
+the editor. The most recent held lines are replayed when the program exits. The shield affects display only;
+session captures and raw data remain complete. Ordinary shell output is left untouched,
+and clicking Log Shield turns the behavior off when live interference needs to be seen.
+
+**Session Controls** lists every open session with its own **Start Capture**. A capture
+writes each received byte directly to one `.bin` until **Stop Capture**; it does not read
+the terminal buffer, so clearing the terminal, trimming scrollback or renumbering lines
+cannot interrupt or truncate it. The card shows live line, byte and duration counts. If a
+serial port drops while recording (for example the module reboots), the capture waits and
+resumes into the same file when that port reconnects. **Settings → Capture Recording**
+sets the per-file ceiling (512 MB by default, 16 MB–4 GB); reaching it stops and seals the
+file automatically so unattended recordings cannot grow without bound. Files are written
+to `captures/recordings/` in the output directory; stopping also writes a `.json` beside
+the `.bin` with start/stop times, totals, the stop reason and every disconnect/reconnect.
+**Open Log** opens that folder.
 
 Settings and other text fields keep native copy, cut, paste and select-all shortcuts;
 these editing actions are not forwarded to the terminal.

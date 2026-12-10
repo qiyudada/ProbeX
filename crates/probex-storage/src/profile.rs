@@ -22,7 +22,7 @@ use crate::js::{
 
 pub const PROFILE_FILE: &str = "desktop-profile.json";
 pub const MIN_WEBVIEW_SCROLLBACK: i64 = 1000;
-pub const DEFAULT_WEBVIEW_SCROLLBACK: i64 = 10000;
+pub const DEFAULT_WEBVIEW_SCROLLBACK: i64 = 30000;
 pub const MAX_WEBVIEW_SCROLLBACK: i64 = 200000;
 pub const MIN_WEBVIEW_FONT_SIZE: i64 = 8;
 pub const MAX_WEBVIEW_FONT_SIZE: i64 = 32;
@@ -32,6 +32,9 @@ pub const MAX_TRACK_WINDOW_SIZE: i64 = 500;
 pub const DEFAULT_TRACK_WINDOW_SIZE: i64 = 10;
 pub const DEFAULT_EXPLORER_DRAG_STAGE_MB: i64 = 16;
 pub const MAX_EXPLORER_DRAG_STAGE_MB: i64 = 512;
+pub const MIN_RECORDING_MAX_MB: i64 = 16;
+pub const MAX_RECORDING_MAX_MB: i64 = 4096;
+pub const DEFAULT_RECORDING_MAX_MB: i64 = 512;
 pub const DEFAULT_ANALYSIS_DOCK_HEIGHT: i64 = 280;
 pub const MIN_ANALYSIS_DOCK_HEIGHT: i64 = 140;
 pub const MAX_ANALYSIS_DOCK_HEIGHT: i64 = 900;
@@ -131,6 +134,7 @@ pub fn default_profile() -> Value {
             "autoOpenAtPanel": true,
             "atPanelVisible": false,
             "terminalTimestamps": false,
+            "recordingMaxMb": DEFAULT_RECORDING_MAX_MB,
             "highlightRulesCollapsed": true,
             "scrollback": DEFAULT_WEBVIEW_SCROLLBACK,
             "fontSize": DEFAULT_WEBVIEW_FONT_SIZE,
@@ -213,6 +217,29 @@ fn truthy_items(value: Option<&Value>) -> Value {
         }
         _ => Value::Array(Vec::new()),
     }
+}
+
+/// Quick Command category order. Only the three known categories are kept;
+/// duplicates are ignored and categories absent from an older profile are
+/// appended in their default order so the renderer always gets a total order.
+fn sanitize_quick_command_group_order(value: Option<&Value>) -> Value {
+    const DEFAULT_ORDER: &[&str] = &["at", "linux", "custom"];
+    let mut order: Vec<String> = Vec::new();
+    if let Some(Value::Array(items)) = value {
+        for item in items {
+            let raw = to_js_string(Some(item));
+            let category = trim(&raw).to_lowercase();
+            if DEFAULT_ORDER.contains(&category.as_str()) && !order.contains(&category) {
+                order.push(category);
+            }
+        }
+    }
+    for category in DEFAULT_ORDER {
+        if !order.iter().any(|item| item == category) {
+            order.push((*category).to_string());
+        }
+    }
+    Value::Array(order.into_iter().map(Value::String).collect())
 }
 
 const SESSION_ALIAS_MAX_LENGTH: usize = 64;
@@ -327,6 +354,10 @@ pub fn sanitize_profile(value: &Value) -> Result<Value> {
         json!(is_true(s("terminalTimestamps")?)),
     );
     settings_out.insert(
+        "recordingMaxMb".into(),
+        json!(clamp_recording_max_mb(s("recordingMaxMb")?)),
+    );
+    settings_out.insert(
         "sidebarCollapsedBlocks".into(),
         truthy_items(s("sidebarCollapsedBlocks")?),
     );
@@ -335,6 +366,14 @@ pub fn sanitize_profile(value: &Value) -> Result<Value> {
         json!(!is_false(s("highlightRulesCollapsed")?)),
     );
     settings_out.insert("sessionOrder".into(), truthy_items(s("sessionOrder")?));
+    // Optional for compatibility with profiles written before group ordering
+    // existed; the renderer supplies the same default when the key is absent.
+    if let Some(order @ Value::Array(_)) = s("quickCommandGroupOrder")? {
+        settings_out.insert(
+            "quickCommandGroupOrder".into(),
+            sanitize_quick_command_group_order(Some(order)),
+        );
+    }
     // Absent unless the user named a session, so existing profiles round-trip
     // unchanged.
     let aliases = sanitize_session_aliases(s("sessionAliases")?);
@@ -534,6 +573,16 @@ pub fn clamp_explorer_drag_stage_mb(value: Option<&Value>) -> i64 {
         DEFAULT_EXPLORER_DRAG_STAGE_MB,
         0.0,
         MAX_EXPLORER_DRAG_STAGE_MB as f64,
+        f64::floor,
+    )
+}
+
+pub fn clamp_recording_max_mb(value: Option<&Value>) -> i64 {
+    clamp_with(
+        value,
+        DEFAULT_RECORDING_MAX_MB,
+        MIN_RECORDING_MAX_MB as f64,
+        MAX_RECORDING_MAX_MB as f64,
         f64::floor,
     )
 }
@@ -926,6 +975,7 @@ pub fn apply_config_bundle_with(
                 "highlightRulesCollapsed",
                 "sessionOrder",
                 "sessionAliases",
+                "quickCommandGroupOrder",
             ] {
                 js::assign(&mut merged, key, prev.get(key));
             }
@@ -1131,6 +1181,11 @@ mod tests {
                 DEFAULT_EXPLORER_DRAG_STAGE_MB,
                 "{unset}"
             );
+            assert_eq!(
+                c(clamp_recording_max_mb, unset),
+                DEFAULT_RECORDING_MAX_MB,
+                "{unset}"
+            );
         }
         assert_eq!(clamp_scrollback(None), DEFAULT_WEBVIEW_SCROLLBACK);
         assert_eq!(c(clamp_scrollback, "\"  \""), MIN_WEBVIEW_SCROLLBACK);
@@ -1149,6 +1204,9 @@ mod tests {
         assert_eq!(c(clamp_explorer_drag_stage_mb, "0"), 0);
         assert_eq!(c(clamp_explorer_drag_stage_mb, "-0.5"), 0);
         assert_eq!(c(clamp_explorer_drag_stage_mb, "512.7"), 512);
+        assert_eq!(c(clamp_recording_max_mb, "15.9"), MIN_RECORDING_MAX_MB);
+        assert_eq!(c(clamp_recording_max_mb, "768.9"), 768);
+        assert_eq!(c(clamp_recording_max_mb, "4097"), MAX_RECORDING_MAX_MB);
         assert_eq!(c(clamp_analysis_dock_height, "140.5"), 141);
         assert_eq!(c(clamp_analysis_dock_height, "139.5"), 140);
         assert_eq!(c(clamp_analysis_dock_height, "900.5"), 900);
@@ -1182,7 +1240,9 @@ mod tests {
     #[test]
     fn session_aliases_are_sanitized_and_survive_a_save() {
         let dir = crate::test_support::test_dir();
-        assert!(default_profile()["settings"].get("sessionAliases").is_none());
+        assert!(default_profile()["settings"]
+            .get("sessionAliases")
+            .is_none());
         let long = "x".repeat(80);
         let profile = sanitize_profile(&json!({"settings": {"sessionAliases": {
             " serial:/dev/ttyUSB0 ": "  Board A  ",

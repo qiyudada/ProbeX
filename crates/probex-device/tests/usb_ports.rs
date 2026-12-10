@@ -395,6 +395,44 @@ mod ports {
         );
     }
 
+    #[test]
+    fn generic_usb_serial_names_use_the_same_debug_role_as_the_tree() {
+        for name in [
+            "USB Serial",
+            "USB Serial Port",
+            "USB Serial Device",
+            "Quectel USB Single Serial",
+        ] {
+            let enriched = enrich_serial_port(&json!({
+                "device": "COM21",
+                "friendly_name": name,
+                "description": format!("{name} (COM21)"),
+            }));
+            assert_eq!(enriched["role"], "debug", "{name}");
+            assert_eq!(enriched["roleLabel"], "DEBUG", "{name}");
+        }
+
+        let tree_role = enrich_serial_port(&json!({
+            "device": "COM22",
+            "role": "debug",
+            "role_label": "调试串口",
+            "role_confidence": "medium",
+            "role_basis": ["Windows 设备友好名=\"USB Serial\""],
+        }));
+        assert_eq!(tree_role["role"], "debug");
+        assert_eq!(tree_role["roleLabel"], "DEBUG");
+        assert_eq!(tree_role["roleConfidence"], "medium");
+
+        for name in ["USB-SERIAL CH343", "USB Serial Controller"] {
+            let enriched = enrich_serial_port(&json!({
+                "device": "COM23",
+                "friendly_name": name,
+                "description": name,
+            }));
+            assert_ne!(enriched["role"], "debug", "{name}");
+        }
+    }
+
     // ── route-level caching ──────────────────────────────────────────────────
 
     mod caching {

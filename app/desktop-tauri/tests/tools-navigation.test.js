@@ -64,7 +64,7 @@ function harness({ storage = memoryStorage() } = {}) {
   return { probe, drawer, back, railButtons, storage };
 }
 
-test('Tools reopens the last tool and All tools opens the picker', async () => {
+test('Tools shows the picker beside the last tool', async () => {
   const { probe, drawer, back, railButtons, storage } = harness();
   try {
     await new Promise((resolve) => setTimeout(resolve, 60));
@@ -72,22 +72,36 @@ test('Tools reopens the last tool and All tools opens the picker', async () => {
     // With no remembered tool, the first visit still needs the picker.
     await probe.call('runRailAction', 'tools');
     assert.equal(probe.read('state.activeTab'), 'home');
+    assert.equal(probe.read('state.toolsetBackVisible'), true,
+      'the sidebar Tools entry enables the in-view return button');
     assert.equal(drawer.classes.has('hidden'), false, 'the first visit opens the tool picker');
 
-    // Choosing a tool closes the picker and remembers the workspace.
+    // Choosing a tool changes the workspace and leaves the picker available.
     await probe.call('runRailAction', 'iperf');
     assert.equal(probe.read('state.activeTab'), 'iperf');
-    assert.equal(drawer.classes.has('hidden'), true, 'choosing a tool gives the sidebar back');
+    assert.equal(probe.read('state.toolsetBackVisible'), true,
+      'a tool picked from the tools drawer keeps the in-view button available');
+    assert.equal(drawer.classes.has('hidden'), false, 'the tool picker stays beside the tool');
     assert.equal(probe.read('state.lastTool'), 'iperf');
     assert.equal(storage.getItem('probex.tools.last'), 'iperf');
 
-    // Leaving and clicking Tools returns to iPerf3 directly.
-    probe.call('setActiveTab', 'terminal');
+    // Leaving closes the picker. Clicking Tools brings both pieces back: the
+    // picker on the left and iPerf3 in the workspace.
+    await probe.call('runRailAction', 'terminal');
+    assert.equal(drawer.classes.has('hidden'), true, 'switching to Terminal closes the tool picker');
+    assert.equal(probe.read('state.toolsetBackVisible'), false,
+      'leaving the tool workspace resets the in-view button');
     await probe.call('runRailAction', 'tools');
     assert.equal(probe.read('state.activeTab'), 'iperf', 'Tools must restore the last tool');
-    assert.equal(drawer.classes.has('hidden'), true, 'the picker must not stand between the user and that tool');
+    assert.equal(probe.read('state.toolsetBackVisible'), true);
+    assert.equal(drawer.classes.has('hidden'), false, 'Tools must also keep the picker visible');
 
-    // The in-view button is the explicit route back to the picker.
+    // Clicking Tools again folds the picker while the workspace stays put.
+    await probe.call('runRailAction', 'tools');
+    assert.equal(drawer.classes.has('hidden'), true);
+    assert.equal(probe.read('state.activeTab'), 'iperf');
+
+    // The in-view button is another explicit route to the picker.
     assert.equal(typeof back.handlers.click, 'function', 'All tools was never bound');
     back.handlers.click();
     assert.equal(drawer.classes.has('hidden'), false, 'All tools opens the picker');
@@ -98,9 +112,29 @@ test('Tools reopens the last tool and All tools opens the picker', async () => {
     // Picking another card updates the remembered destination.
     await probe.call('runRailAction', 'sms-pdu');
     assert.equal(probe.read('state.activeTab'), 'sms-pdu');
-    assert.equal(drawer.classes.has('hidden'), true);
+    assert.equal(drawer.classes.has('hidden'), false);
     assert.equal(probe.read('state.lastTool'), 'sms-pdu');
     assert.equal(storage.getItem('probex.tools.last'), 'sms-pdu');
+    assert.deepEqual(probe.failures, [], `boot reported:\n${probe.failures.join('\n')}`);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('All tools stays hidden when a tool is opened outside the sidebar', async () => {
+  const { probe, drawer } = harness();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    await probe.call('setActiveTab', 'iperf');
+    assert.equal(probe.read('state.activeTab'), 'iperf');
+    assert.equal(probe.read('state.toolsetBackVisible'), false,
+      'a direct tool route must not show a way back to the picker');
+    assert.equal(drawer.classes.has('hidden'), true);
+
+    // Opening the sidebar remains the explicit action that enables the button.
+    await probe.call('runRailAction', 'tools');
+    assert.equal(probe.read('state.toolsetBackVisible'), true);
     assert.deepEqual(probe.failures, [], `boot reported:\n${probe.failures.join('\n')}`);
   } finally {
     probe.cleanup();
@@ -116,7 +150,7 @@ test('the remembered tool is restored on the next app start', async () => {
 
     await probe.call('runRailAction', 'tools');
     assert.equal(probe.read('state.activeTab'), 'sms-pdu');
-    assert.equal(drawer.classes.has('hidden'), true);
+    assert.equal(drawer.classes.has('hidden'), false);
     assert.deepEqual(probe.failures, [], `boot reported:\n${probe.failures.join('\n')}`);
   } finally {
     probe.cleanup();

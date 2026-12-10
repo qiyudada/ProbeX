@@ -30,6 +30,10 @@ pub use recording::Recording;
 pub use session::{FailureMatcher, RemoteTransport, Session, SessionInfo, Transport};
 pub use tasks::{AgentTasks, McpLauncher};
 
+pub const DEFAULT_RECORDING_MAX_BYTES: u64 = 512 * 1024 * 1024;
+pub const MIN_RECORDING_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_RECORDING_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 /// Directories the service works in.
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
@@ -383,9 +387,19 @@ impl ProbeXService {
         snapshot
     }
 
+    /// Start a recording with the default file-size ceiling.
+    pub fn start_recording(&self, session_id: &str) -> Result<Value, ProbeXError> {
+        self.start_recording_with_limit(session_id, None)
+    }
+
     /// Start recording everything the session receives from now on.
     /// Idempotent per session: a second call returns the running recording.
-    pub fn start_recording(&self, session_id: &str) -> Result<Value, ProbeXError> {
+    /// The size ceiling is fixed when the recording starts.
+    pub fn start_recording_with_limit(
+        &self,
+        session_id: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<Value, ProbeXError> {
         let session = self.session_or_err(session_id)?;
         if let Some(existing) = session.recording().filter(|r| !r.is_stopped()) {
             return Ok(existing.snapshot());
@@ -416,19 +430,41 @@ impl ProbeXService {
         let id = ids::new_id("rec");
         let bus = self.inner.bus.clone();
         let error_id = id.clone();
+        let error_session_id = session.id.clone();
+        let max_bytes = max_bytes
+            .unwrap_or(DEFAULT_RECORDING_MAX_BYTES)
+            .clamp(MIN_RECORDING_MAX_BYTES, MAX_RECORDING_MAX_BYTES);
+        let on_limit = {
+            let service = self.clone();
+            let recording_id = id.clone();
+            move || {
+                let service = service.clone();
+                let recording_id = recording_id.clone();
+                // Ingest calls this while holding the session's recording lock.
+                // Reap on another thread so it can clear that lock safely.
+                std::thread::spawn(move || {
+                    let _ = service.stop_recording(&recording_id);
+                });
+            }
+        };
         let recording = Recording::start(
-            id,
-            info.kind.clone(),
-            port,
-            session.id.clone(),
-            path,
+            recording::RecordingOptions {
+                id,
+                kind: info.kind.clone(),
+                port,
+                session_id: session.id.clone(),
+                path,
+                max_bytes,
+            },
             move |message| {
                 bus.publish(json!({
                     "type": "recording.error",
                     "recordingId": error_id,
+                    "sessionId": error_session_id,
                     "message": message,
                 }));
             },
+            on_limit,
         )
         .map_err(|e| ProbeXError::app(format!("Cannot create recording file: {e}")))?;
         let recording = Arc::new(recording);
@@ -1500,6 +1536,36 @@ mod tests {
         });
         svc.register_session(session.clone());
         session
+    }
+
+    #[test]
+    fn recording_size_limit_is_enforced_and_reaped_in_the_background() {
+        let (svc, _dir) = service();
+        let session = serial_session(&svc, "COM3");
+        let started = svc
+            .start_recording_with_limit(&session.id, Some(1))
+            .unwrap();
+        assert_eq!(started["maxBytes"], MIN_RECORDING_MAX_BYTES);
+        let path = PathBuf::from(started["path"].as_str().unwrap());
+
+        session.ingest(&vec![b'x'; MIN_RECORDING_MAX_BYTES as usize + 1]);
+        for _ in 0..100 {
+            if svc.recordings().is_empty() && session.recording().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(svc.recordings().is_empty());
+        assert!(session.recording().is_none());
+        assert_eq!(
+            session.log_snapshot().1.len(),
+            session::LOG_TAIL_CAPACITY,
+            "the terminal tail trims while the recording keeps every byte"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            MIN_RECORDING_MAX_BYTES
+        );
     }
 
     #[test]

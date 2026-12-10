@@ -28,6 +28,7 @@ use serde_json::{json, Map, Value};
 
 use crate::usb::cache::TtlCache;
 use crate::usb::model::UsbTree;
+use crate::usb::roles::is_debug_serial_name;
 use crate::usb::serial_list::{self, NativePnp, PortEnv, SystemPort};
 use crate::usb::tree::{collect_usb_tree, devices_without_serial};
 use crate::usb::HwinfoOutput;
@@ -217,6 +218,7 @@ pub fn enrich_serial_ports(ports: &[Value]) -> Vec<Value> {
 fn serial_role_tag(kind: &str) -> Option<(&'static str, &'static str)> {
     Some(match kind {
         "at" => ("at", "AT"),
+        "debug" => ("debug", "DEBUG"),
         "diag" => ("diag", "DIAG"),
         "modem" => ("modem", "MODEM"),
         "nmea" => ("modem", "NMEA"),
@@ -286,6 +288,18 @@ static ROLE_MODEM: Lazy<Regex> =
 /// The fallback: a guess from name and hwid text only, used when the USB tree had
 /// no answer for this port.
 pub fn detect_serial_port_role(port: &Map<String, Value>) -> &'static str {
+    if [
+        "friendly_name",
+        "description",
+        "name",
+        "interface",
+        "product",
+    ]
+    .iter()
+    .any(|key| is_debug_serial_name(&js_string(port.get(*key))))
+    {
+        return "debug";
+    }
     let text = serial_port_search_text(port);
     if ROLE_AT.is_match(&text) {
         "at"

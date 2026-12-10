@@ -105,7 +105,6 @@ pub fn build(state: ApiState) -> Router {
         // analysis
         .route("/api/analysis/build-prompt", post(analysis::build_prompt))
         .route("/api/analysis/scan-log", post(analysis::scan_log))
-        .route("/api/observe/parse-config", post(analysis::observe_parse))
         .route("/api/observe/run", post(analysis::observe_run))
         .route("/api/sms/encode", post(analysis::sms_encode))
         .route("/api/sms/decode", post(analysis::sms_decode))

@@ -145,6 +145,65 @@ mod usb_roles {
     }
 
     #[test]
+    fn generic_usb_serial_names_are_debug_ports() {
+        for name in [
+            "USB Serial",
+            "USB Serial Port",
+            "USB Serial Device",
+            "Quectel USB Single Serial",
+        ] {
+            let role = classify_interface(
+                &InterfaceFacts::new(2)
+                    .class(0x02, 0x02, 0x01)
+                    .string(name)
+                    .driver("usbser"),
+                None,
+            );
+            assert_eq!(role.kind, r::DEBUG, "{name}");
+            assert_eq!(role.label, r::role_label(r::DEBUG), "{name}");
+            assert!(role.format_basis().contains(name), "{name}");
+        }
+
+        let windows = InterfaceFacts::new(2)
+            .class(0x02, 0x02, 0x01)
+            .string("USB Single Serial")
+            .driver("usbser");
+        let mut windows = windows;
+        windows.string_source = "Windows 设备友好名".into();
+        windows.string_is_device_declared = false;
+        let role = classify_interface(&windows, None);
+        assert_eq!(
+            (role.kind.as_str(), role.confidence.as_str()),
+            (r::DEBUG, r::MEDIUM)
+        );
+        assert!(role.format_basis().contains("协议不足以单独判定 AT 命令"));
+    }
+
+    #[test]
+    fn serial_bridge_names_are_not_debug_ports() {
+        for name in ["USB-SERIAL CH343", "USB Serial Controller"] {
+            let role =
+                classify_interface(&InterfaceFacts::new(0).class(0xFF, 0, 0).string(name), None);
+            assert_ne!(role.kind, r::DEBUG, "{name}");
+        }
+    }
+
+    #[test]
+    fn cdc_control_class_alone_is_not_an_at_port() {
+        let mut facts = InterfaceFacts::new(0)
+            .class(0x02, 0x02, 0x01)
+            .string("USB-Enhanced-SERIAL CH9102（USB Single Serial）")
+            .driver("CH343SER_A64");
+        facts.string_source = "Windows 设备友好名".into();
+        facts.string_is_device_declared = false;
+        let role = classify_interface(&facts, None);
+        assert_eq!(role.kind, r::UNKNOWN);
+        assert_eq!(role.label, r::role_label(r::UNKNOWN));
+        assert_eq!(role.confidence, r::LOW);
+        assert!(role.format_basis().contains("协议不足以单独判定 AT 命令"));
+    }
+
+    #[test]
     fn conflicts_are_reported_not_resolved() {
         let role = classify_interface(&ec200a(4, "CDC ACM Data"), None);
         assert!(role.note.contains("证据不一致"));
@@ -160,6 +219,7 @@ mod usb_roles {
     fn every_kind_and_string_rule_has_a_label() {
         for kind in [
             r::AT,
+            r::DEBUG,
             r::DIAG,
             r::NMEA,
             r::MODEM,

@@ -40,11 +40,6 @@ pub async fn scan_log(State(state): State<ApiState>, JsonBody(body): JsonBody) -
     }))
 }
 
-pub async fn observe_parse(JsonBody(body): JsonBody) -> ApiResult {
-    let dir = std::env::temp_dir().join(format!("probex-observe-{}", std::process::id()));
-    Ok(ok(probex_analysis::api::observe_parse_config(&body, &dir)?))
-}
-
 pub async fn observe_run(State(state): State<ApiState>, JsonBody(body): JsonBody) -> ApiResult {
     let dir = state
         .ctx

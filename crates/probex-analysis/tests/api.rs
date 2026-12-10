@@ -89,65 +89,6 @@ fn sms_decode_returns_the_cli_json() {
 const YAML: &str = "session: s\nport: auto\nwatch:\n  - name: errors\n    pattern: ERROR\n  - name: cme\n    pattern: '\\+CME ERROR'\n    is_regex: true\nexpect:\n  - pattern: ready\nabsence:\n  - pattern: panic\n    is_regex: true\n";
 
 #[test]
-fn observe_parse_config_lists_watch_items_and_assertions() {
-    let result = api::observe_parse_config(&json!({"yamlText": YAML}), Path::new("/cfg")).unwrap();
-    assert_eq!(result["parsed"], true);
-    assert_eq!(
-        result["watchItems"],
-        json!([
-            {"name": "errors", "pattern": "ERROR", "isRegex": false},
-            {"name": "cme", "pattern": "\\+CME ERROR", "isRegex": true},
-        ])
-    );
-    assert_eq!(
-        result["assertions"],
-        json!([
-            {"type": "expect", "pattern": "ready", "isRegex": false},
-            {"type": "absence", "pattern": "panic", "isRegex": true},
-        ])
-    );
-    let dry_run = result["dryRunOutput"].as_str().unwrap();
-    assert!(dry_run.starts_with("=== observe.yaml dry-run ==="));
-    assert!(dry_run.contains("Config dir:  /cfg"));
-}
-
-#[test]
-fn observe_parse_config_fallbacks() {
-    // Valid config without watch items: the "from-yaml" placeholder.
-    let yaml = "session: s\nport: p\nexpect:\n  - pattern: ok\n";
-    let result = api::observe_parse_config(&json!({"yamlText": yaml}), Path::new("/cfg")).unwrap();
-    assert_eq!(
-        result["watchItems"],
-        json!([{"name": "from-yaml", "pattern": "session: s", "isRegex": true}])
-    );
-
-    // Invalid config with `- pattern:` lines: regex fallback.
-    let yaml = "port: p\nwatch:\n  - pattern: \"ERROR\"\n  - pattern: 'WARN'\n";
-    let result = api::observe_parse_config(&json!({"yamlText": yaml}), Path::new("/cfg")).unwrap();
-    assert_eq!(
-        result,
-        json!({
-            "parsed": true,
-            "watchItems": [
-                {"name": "ERROR", "pattern": "ERROR", "isRegex": false},
-                {"name": "WARN", "pattern": "WARN", "isRegex": false},
-            ],
-            "assertions": [],
-            "dryRunOutput": "",
-        })
-    );
-
-    let err = api::observe_parse_config(&json!({"yamlText": "port: p\n"}), Path::new("/cfg"))
-        .unwrap_err();
-    assert_eq!(
-        err.message,
-        "Failed to parse observe config: Config error: 'session' is required in observe.yaml"
-    );
-    let err = api::observe_parse_config(&json!({"yamlText": "  "}), Path::new("/cfg")).unwrap_err();
-    assert_eq!(err.message, "yamlText is empty");
-}
-
-#[test]
 fn observe_run_writes_the_report() {
     let dir = tempfile::tempdir().unwrap();
     let body = json!({"yamlText": YAML, "logText": "boot\nERROR x\n+CME ERROR: 3\nready\n"});

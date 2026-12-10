@@ -1,7 +1,9 @@
 const assert = require('assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const test = require('node:test');
 
-const { bootRenderer } = require('./helpers/boot-renderer.js');
+const { bootRenderer, appRoot } = require('./helpers/boot-renderer.js');
 
 /**
  * The iPerf3 run is a state machine (idle → starting → running → stopping →
@@ -53,6 +55,16 @@ function controllableStream() {
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+test('Live output sits above the result and its report preview', () => {
+  const html = fs.readFileSync(path.join(appRoot, 'index.html'), 'utf8');
+  const live = html.indexOf('id="iperf-live-output-card"');
+  const result = html.indexOf('class="iperf-card iperf-result-card"');
+  const report = html.indexOf('<summary>Report preview (Markdown)</summary>');
+  assert.ok(live >= 0 && result >= 0 && report >= 0, 'the iPerf output elements must exist');
+  assert.ok(live < result && result < report,
+    'Live output must be read before the Result card and its Report preview');
+});
 
 function bootIperf() {
   const ids = [

@@ -20,6 +20,7 @@ use super::compositions::ModuleComposition;
 // ── role kinds ───────────────────────────────────────────────────────────────
 
 pub const AT: &str = "at";
+pub const DEBUG: &str = "debug";
 pub const DIAG: &str = "diag";
 pub const NMEA: &str = "nmea";
 pub const MODEM: &str = "modem";
@@ -45,11 +46,12 @@ pub const LOW: &str = "low";
 pub const VENDOR_SERIAL_LABEL: &str = "厂商自定义串口（功能未知）";
 
 /// Roles that mean "a serial port someone could open".
-pub const SERIAL_ROLES: [&str; 6] = [AT, DIAG, NMEA, MODEM, BRIDGE, CDC_ACM];
+pub const SERIAL_ROLES: [&str; 7] = [AT, DEBUG, DIAG, NMEA, MODEM, BRIDGE, CDC_ACM];
 
 fn known_role_label(kind: &str) -> Option<&'static str> {
     Some(match kind {
         AT => "AT 命令口",
+        DEBUG => "调试串口",
         DIAG => "诊断口（DM）",
         NMEA => "定位口（NMEA/GNSS）",
         MODEM => "拨号口（PPP/Modem）",
@@ -190,6 +192,23 @@ struct StringRule {
     standard_claim: bool,
 }
 
+/// Generic Windows names used for a module's debug UART. They are intentionally
+/// anchored: unlike a bridge or controller name, the whole function name is just
+/// "USB Serial" (optionally "USB Single Serial", "USB Serial Port", and a COM
+/// suffix). Matching the bare words anywhere would also catch names such as
+/// "USB-SERIAL CH343" and "USB Serial Controller", which are USB-UART bridges.
+static DEBUG_SERIAL_NAME: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)(?:^|\s)usb\s+(?:single\s+)?serial(?:\s+(?:port|device))?(?:\s*\(com\d+\))?\s*$",
+    )
+    .expect("valid debug serial name pattern")
+});
+
+/// Whether `name` is the generic Windows function name for a debug UART.
+pub fn is_debug_serial_name(name: &str) -> bool {
+    DEBUG_SERIAL_NAME.is_match(super::pyutil::py_strip(name))
+}
+
 /// Matched against the upper-cased iInterface string, first hit wins. Word
 /// boundaries matter: `AT` sits inside `DATA`, `DM` inside `ADM`.
 static STRING_RULES: Lazy<Vec<StringRule>> = Lazy::new(|| {
@@ -269,6 +288,16 @@ fn from_interface_string(facts: &InterfaceFacts) -> Option<Evidence> {
         MEDIUM
     };
 
+    if is_debug_serial_name(&text) {
+        return Some(Evidence {
+            kind: Some(DEBUG.to_string()),
+            confidence,
+            text: format!("{}=\"{text}\"（{origin}）", facts.string_source),
+            label: role_label(DEBUG).to_string(),
+            standard_claim: false,
+        });
+    }
+
     for rule in STRING_RULES.iter() {
         if rule.pattern.is_match(&upper) {
             return Some(Evidence {
@@ -296,18 +325,8 @@ fn from_interface_string(facts: &InterfaceFacts) -> Option<Evidence> {
 type ClassRule = ((i64, Option<i64>, Option<i64>), &'static str, &'static str);
 
 /// Class triples that determine a role on their own.
-const CLASS_RULES: [ClassRule; 11] = [
+const CLASS_RULES: [ClassRule; 9] = [
     ((0x09, None, None), HUB, "USB 集线器"),
-    (
-        (0x02, Some(0x02), Some(0x01)),
-        AT,
-        "CDC-ACM 控制口，协议声明为 AT 命令",
-    ),
-    (
-        (0x02, Some(0x01), None),
-        AT,
-        "CDC-ACM 控制口（Abstract Control Model）",
-    ),
     ((0x02, None, None), CDC_ACM, "CDC 通信接口"),
     ((0x0A, None, None), DATA, "CDC 数据接口"),
     ((0x08, None, None), STORAGE, "大容量存储"),
@@ -323,6 +342,24 @@ const CLASS_RULES: [ClassRule; 11] = [
 ];
 
 fn from_class_triple(facts: &InterfaceFacts) -> Option<Evidence> {
+    // These are common CDC-ACM control triples, but the class/protocol do not
+    // prove that the port accepts AT commands. USB-UART bridges and vendor
+    // drivers reuse the same triple, so keep the evidence without turning it
+    // into a role. An explicit AT interface name still wins above this.
+    if (facts.class_code == 0x02 && facts.subclass == 0x02 && facts.protocol == 0x01)
+        || (facts.class_code == 0x02 && facts.subclass == 0x01 && facts.protocol == 0x00)
+    {
+        return Some(Evidence {
+            kind: None,
+            confidence: LOW,
+            text: format!(
+                "接口类别 {}（CDC-ACM 控制口；协议不足以单独判定 AT 命令，只确认是通信接口）",
+                facts.class_triple()
+            ),
+            label: String::new(),
+            standard_claim: false,
+        });
+    }
     for ((class_code, subclass, protocol), kind, description) in CLASS_RULES {
         if facts.class_code != class_code
             || subclass.is_some_and(|value| facts.subclass != value)
