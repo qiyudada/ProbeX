@@ -906,9 +906,9 @@ const state = {
   // the in-view All tools button opens the card list when another tool is
   // needed. Empty means no tool has been chosen yet, so the rail shows the list.
   lastTool: readLastToolTab(),
-  // The in-view All tools button belongs to the Tools sidebar entry, not to a
-  // tool tab in general: opening iPerf3 from Home or the app menu must not leave
-  // a button that pretends the user came through the picker.
+  // The in-view All tools button belongs to the open Tools sidebar, not to a
+  // tool tab in general. It disappears with the picker, and direct routes into
+  // iPerf3 or another tool never leave it behind.
   toolsetBackVisible: false,
   // Which sidebar block owns the column, or '' for the menu of headers. In
   // memory only: boot is always the menu, so there is nothing to restore and
@@ -3730,6 +3730,7 @@ function setToolsDrawerVisible(visible) {
     setBlockExpanded('');
   }
   els.toolsDrawer.classList.toggle('hidden', !visible);
+  setToolsetBackVisible(visible);
 }
 
 function bindToolsDrawerButtons() {
@@ -3747,15 +3748,10 @@ function showToolset() {
 }
 
 function setToolsetBackVisible(visible) {
-  state.toolsetBackVisible = Boolean(visible);
+  state.toolsetBackVisible = Boolean(visible && TOOL_RAIL_ACTIONS.has(state.activeTab));
   if (els.workspace) {
     els.workspace.dataset.toolsetBack = state.toolsetBackVisible ? 'true' : 'false';
   }
-}
-
-function openToolFromRail(tab, cameFromToolset) {
-  setActiveTab(tab);
-  if (cameFromToolset) setToolsetBackVisible(true);
 }
 
 function bindSessionDrawerButtons() {
@@ -3845,9 +3841,8 @@ async function runRailAction(action) {
   // button's panel, so the terminal toggle has to judge what was on screen when
   // the user clicked, not what the preamble leaves behind.
   // Either drawer counts: both stand in for the terminal's block menu.
-  const toolsetWasOpen = isToolsDrawerOpen();
   const drawerWasOpen = Boolean(els.sessionDrawer
-    && !els.sessionDrawer.classList.contains('hidden')) || toolsetWasOpen;
+    && !els.sessionDrawer.classList.contains('hidden')) || isToolsDrawerOpen();
 
   if (action !== 'sessions') {
     // Hide session drawer when switching to another rail action
@@ -3908,7 +3903,6 @@ async function runRailAction(action) {
     const lastTool = normalizeToolTab(state.lastTool);
     if (lastTool) setActiveTab(lastTool);
     showToolset();
-    setToolsetBackVisible(true);
     return;
   }
   if (action === 'analysis') {
@@ -3922,7 +3916,7 @@ async function runRailAction(action) {
     return;
   }
   if (action === 'iperf') {
-    openToolFromRail('iperf', toolsetWasOpen);
+    setActiveTab('iperf');
     updateSummary('iPerf3', 'Ready', 'Run bandwidth tests and generate reports');
     return;
   }
@@ -3938,19 +3932,19 @@ async function runRailAction(action) {
     return;
   }
   if (action === 'sms-pdu') {
-    openToolFromRail('sms-pdu', toolsetWasOpen);
+    setActiveTab('sms-pdu');
     highlightRailAction('sms-pdu');
     updateSummary('SMS PDU', 'Ready', 'Encode / decode SMS PDU per 3GPP TS 23.040');
     return;
   }
   if (action === 'file-xfer') {
-    openToolFromRail('file-xfer', toolsetWasOpen);
+    setActiveTab('file-xfer');
     highlightRailAction('file-xfer');
     updateSummary('File Transfer', 'Ready', 'FTP / SFTP file operations');
     return;
   }
   if (action === 'usb-tree') {
-    openToolFromRail('usb-tree', toolsetWasOpen);
+    setActiveTab('usb-tree');
     highlightRailAction('usb-tree');
     updateSummary('USB Tree', 'Ready', 'Topology, interfaces and the evidence behind each role');
     return;
@@ -10204,20 +10198,26 @@ function modalPortOwnerFallback(port) {
 
 function modalPortRoleView(port) {
   const role = String(port && port.role || 'serial').toLowerCase();
-  const roleLabel = String(
+  const rawRoleLabel = String(
     port && (port.roleLabel || port.role_label) || role.toUpperCase()
   ).trim() || role.toUpperCase();
   let iconKey = role;
-  if (role === 'modem' && /NMEA|GNSS|GPS/i.test(roleLabel)) iconKey = 'nmea';
-  else if (role === 'serial' && /UNKNOWN|未知/i.test(roleLabel)) iconKey = 'unknown';
+  let labelRole = role;
+  if (role === 'modem' && /NMEA|GNSS|GPS|定位/i.test(rawRoleLabel)) { iconKey = 'nmea'; labelRole = 'nmea'; }
+  else if (role === 'serial' && /UNKNOWN|未知/i.test(rawRoleLabel)) { iconKey = 'unknown'; labelRole = 'unknown'; }
+  else if (role === 'serial' && /DEBUG|调试/i.test(rawRoleLabel)) labelRole = 'debug';
+  else if (role === 'serial' && /SERIAL|串口|桥/i.test(rawRoleLabel)) labelRole = 'bridge';
   else if (role === 'debug') iconKey = 'serial';
   else if (role === 'data') iconKey = 'net';
   else if (!['at', 'diag', 'modem', 'nmea', 'serial', 'net', 'adb', 'bt', 'audio', 'storage', 'hid', 'video', 'printer', 'unknown'].includes(role)) {
     iconKey = usbRoleIconKey(role, true, false);
   }
+  const roleLabel = usbRoleLabel(labelRole, rawRoleLabel);
   const confidence = String(port && (port.roleConfidence || port.role_confidence) || '').toLowerCase();
   const basisValue = port && (port.roleBasis || port.role_basis);
-  const basis = Array.isArray(basisValue) ? basisValue.join('\n') : String(basisValue || '');
+  const basis = Array.isArray(basisValue)
+    ? basisValue.map(usbDomText).join('\n')
+    : usbDomText(basisValue || '');
   return {
     role,
     label: roleLabel,
@@ -12539,8 +12539,8 @@ function setActiveTab(tab) {
     item.classList.toggle('is-active', item.dataset.panel === nextTab);
     item.style.removeProperty('display');
   });
-  setToolsetBackVisible(false);
   if (els.workspace) els.workspace.dataset.activeTab = nextTab;
+  setToolsetBackVisible(isToolsDrawerOpen());
   // Show mode group only on terminal tab
   if (els.modeGroup) {
     els.modeGroup.style.display = nextTab === 'terminal' ? '' : 'none';
@@ -16143,6 +16143,118 @@ async function requestSseStream(pathname, body, options = {}) {
 // The list is rebuilt wholesale on every change and driven by event delegation
 // on the container, so there is no per-row listener to leak on a re-render.
 
+const USB_ROLE_SOURCE_LABELS = {
+  at: 'AT command port',
+  debug: 'Debug serial port',
+  diag: 'Diagnostic port (DM)',
+  nmea: 'GNSS port (NMEA/GNSS)',
+  modem: 'Modem port (PPP/Modem)',
+  data: 'Data channel',
+  ethernet: 'Network port',
+  bridge: 'USB-UART bridge (generic serial)',
+  'cdc-acm': 'CDC-ACM serial port',
+  adb: 'ADB port',
+  bluetooth: 'Bluetooth port',
+  audio: 'Audio port',
+  storage: 'Storage',
+  hid: 'HID device',
+  hub: 'Hub',
+  video: 'Video port',
+  printer: 'Printer',
+  unknown: 'Unknown function',
+};
+
+function usbLanguage() {
+  return window.probexI18n?.language || 'en';
+}
+
+// The Rust tree is deliberately useful to the CLI and currently carries Chinese
+// structural evidence. The desktop UI is English-source, so map only known
+// structural phrases here; device, vendor and product strings stay verbatim.
+function usbBackendEnglish(value) {
+  let text = String(value ?? '');
+  if (!text) return text;
+  const exact = {
+    '当前平台（Windows）不提供原始 USB 描述符字节流：描述符由系统 USB 栈消费后不再发布。本页的拓扑、硬件 ID、驱动与 COM 口来自系统 PnP 数据库，描述符字段表在此平台不可用。':
+      'This platform (Windows) does not expose raw USB descriptor bytes: the Windows USB stack consumes them and does not republish them. The topology, hardware IDs, drivers and COM ports on this page come from the PnP database; descriptor field tables are unavailable here.',
+    '系统 PnP 数据库中没有任何在线 USB 设备。': 'The PnP database contains no online USB devices.',
+    'PnP 记录里没有可用的父子关系，无法还原出设备树结构。': 'The PnP records contain no usable parent-child relationships, so the tree cannot be reconstructed.',
+    '该设备当前没有暴露串口接口。': 'This device currently exposes no serial interface.',
+    '有接口未绑定驱动': 'One or more interfaces have no driver bound',
+    '未绑定驱动（接口无驱动，因此也不会出现串口设备节点）': 'No driver is bound (so no serial device node can exist)',
+    '没有任何一方声明该接口的功能；以上为全部已观测到的证据。': 'Nothing declares this interface function; the lines above are all observed evidence.',
+    '厂商自定义串口（功能未知）': 'Vendor serial port (function unknown)',
+    '设备自述的接口功能': 'declared by the device',
+    '由驱动或操作系统命名': 'named by the driver or operating system',
+    '该接口既无 iInterface 字符串、类别也是厂商自定义，只能靠组成表或实测判断，本条标签的把握有限。': 'This interface has no iInterface string and uses a vendor-specific class, so the composition table or a live test is required; confidence is limited.',
+  };
+  if (Object.hasOwn(exact, text)) return exact[text];
+
+  const rules = [
+    [/^读取系统 PnP 设备树失败（(.+)），只能给出空树。$/, 'Failed to read the system PnP device tree ($1); only an empty tree is available.'],
+    [/^SetupAPI 查询失败：(.+)$/, 'SetupAPI query failed: $1'],
+    [/^根集线器 (.+)$/, 'Root hub $1'],
+    [/^接口 (\d+)$/, 'Interface $1'],
+    [/^端口 (\d+)$/, 'Port $1'],
+    [/^接口号 (\d+)$/, 'Interface $1'],
+    [/^Windows 设备友好名="(.*)"（由驱动或操作系统命名，未匹配到已知功能关键词）$/, 'Windows friendly name="$1" (named by the driver or OS; no known function keyword matched)'],
+    [/^Windows 设备友好名="(.*)"（由驱动或操作系统命名）$/, 'Windows friendly name="$1" (named by the driver or OS)'],
+    [/^iInterface="(.*)"（设备自述的接口功能）$/, 'iInterface="$1" (declared by the device)'],
+    [/^接口类别 (\S+)（USB 集线器）$/, 'Interface class $1 (USB hub)'],
+    [/^接口类别 (\S+)（CDC 通信接口）$/, 'Interface class $1 (CDC communication interface)'],
+    [/^接口类别 (\S+)（CDC 数据接口）$/, 'Interface class $1 (CDC data interface)'],
+    [/^接口类别 (\S+)（大容量存储）$/, 'Interface class $1 (mass storage)'],
+    [/^接口类别 (\S+)（人机接口设备）$/, 'Interface class $1 (human interface device)'],
+    [/^接口类别 (\S+)（音频）$/, 'Interface class $1 (audio)'],
+    [/^接口类别 (\S+)（视频）$/, 'Interface class $1 (video)'],
+    [/^接口类别 (\S+)（打印机）$/, 'Interface class $1 (printer)'],
+    [/^接口类别 (\S+)（无线控制器，蓝牙）$/, 'Interface class $1 (wireless controller, Bluetooth)'],
+    [/^接口类别 (\S+)（CDC-ACM 控制口；协议不足以单独判定 AT 命令，只确认是通信接口）$/, 'Interface class $1 (CDC-ACM control interface; the protocol does not prove AT-command support, only a communication interface)'],
+    [/^接口类别 (\S+)（厂商自定义，未声明功能）$/, 'Interface class $1 (vendor-specific; function not declared)'],
+    [/^驱动 ([^（]+)（USB-UART 桥芯片专用驱动，接口即通用串口）$/, 'Driver $1 (USB-UART bridge driver; the interface is a generic serial port)'],
+    [/^驱动 ([^（]+)（CDC-ACM 类驱动，通用串口）$/, 'Driver $1 (CDC-ACM driver; generic serial port)'],
+    [/^驱动 ([^（]+)（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）$/, 'Driver $1 (vendor serial driver: it is a serial port, but the driver does not declare its function)'],
+    [/^驱动 ([^（]+)（网卡驱动）$/, 'Driver $1 (network driver)'],
+    [/^驱动 (.+)$/, 'Driver $1'],
+    [/^(\d+) 个接口（If (.+)）未绑定驱动，系统没有为它创建 COM 口。请安装模块厂商的 USB 串口驱动。$/, '$1 interfaces (If $2) have no driver bound; Windows did not create a COM port. Install the module vendor USB serial driver.'],
+    [/^有接口未绑定驱动，系统没有为它创建 COM 口。请安装模块厂商的 USB 串口驱动。$/, 'One or more interfaces have no driver bound; Windows did not create a COM port. Install the module vendor USB serial driver.'],
+    [/^当前 USB 组合只暴露网络接口 (.+)$/, 'This USB composition exposes only network interfaces ($1).'],
+    [/^当前 USB 组合只暴露网络接口 (.+)，没有任何串口（AT\/DIAG\/NMEA\/Modem 等）。需要把模块切换到包含串口的 USB 模式\/组合，重新枚举后才会出现串口。$/, 'This USB composition exposes only network interfaces ($1) and no serial ports (AT/DIAG/NMEA/Modem). Switch the module to a USB mode/composition that includes serial interfaces.'],
+    [/^证据不一致：接口字符串描述符指向「(.*)」，接口类别指向「(.*)」，两者都如实列出，未替用户取舍。$/, 'Evidence disagrees: the interface string points to "$1" while the class points to "$2"; both are shown without choosing one.'],
+  ];
+  for (const [pattern, replacement] of rules) {
+    if (pattern.test(text)) return text.replace(pattern, replacement);
+  }
+  return text;
+}
+
+function usbDomText(value) {
+  const raw = String(value ?? '');
+  return usbLanguage() === 'en' ? usbBackendEnglish(raw) : raw;
+}
+
+function usbUiText(value) {
+  const source = usbDomText(value);
+  return window.probexI18n?.t?.(source) ?? source;
+}
+
+function usbRoleSourceLabel(kind, fallback) {
+  const key = String(kind || '').toLowerCase();
+  if (USB_ROLE_SOURCE_LABELS[key]) return USB_ROLE_SOURCE_LABELS[key];
+  const label = String(fallback || '').trim();
+  return label || (key ? key.toUpperCase() : 'Unknown function');
+}
+
+function usbRoleLabel(kind, fallback) {
+  return usbDomText(usbRoleSourceLabel(kind, fallback));
+}
+
+function usbConfidenceLabel(confidence) {
+  const value = String(confidence || '').toLowerCase();
+  const source = { high: 'high', medium: 'medium', low: 'low' }[value] || value;
+  return usbDomText(source);
+}
+
 const USB_DEFAULT_EXPANDED_KINDS = ['host', 'hub', 'port', 'device', 'interface'];
 
 function usbTreeState() {
@@ -16169,25 +16281,25 @@ function usbTreeState() {
 // const for the same boot-order reason as usbSplitLimits below.
 function usbIconMeta() {
   return {
-    host: ['i-usb-host', '主机控制器'],
-    hub: ['i-usb-hub', '集线器'],
-    port: ['i-usb-port', 'USB 端口'],
-    module: ['i-usb-module', '模组'],
-    device: ['i-usb', 'USB 设备'],
-    at: ['i-usb-at', 'AT 命令'],
-    modem: ['i-usb-modem', 'Modem 拨号'],
-    diag: ['i-usb-diag', 'DIAG 诊断'],
-    nmea: ['i-usb-nmea', 'NMEA 定位'],
-    net: ['i-usb-net', '网卡'],
+    host: ['i-usb-host', 'Host controller'],
+    hub: ['i-usb-hub', 'Hub'],
+    port: ['i-usb-port', 'USB port'],
+    module: ['i-usb-module', 'USB module'],
+    device: ['i-usb', 'USB device'],
+    at: ['i-usb-at', 'AT command'],
+    modem: ['i-usb-modem', 'Modem'],
+    diag: ['i-usb-diag', 'DIAG'],
+    nmea: ['i-usb-nmea', 'NMEA/GNSS'],
+    net: ['i-usb-net', 'Network'],
     adb: ['i-usb-adb', 'ADB'],
-    serial: ['i-usb-serial', '串口'],
-    bt: ['i-usb-bt', '蓝牙'],
-    audio: ['i-usb-audio', '音频'],
-    storage: ['i-usb-storage', '存储'],
+    serial: ['i-usb-serial', 'Serial'],
+    bt: ['i-usb-bt', 'Bluetooth'],
+    audio: ['i-usb-audio', 'Audio'],
+    storage: ['i-usb-storage', 'Storage'],
     hid: ['i-usb-hid', 'HID'],
-    video: ['i-usb-video', '视频'],
-    printer: ['i-usb-printer', '打印机'],
-    unknown: ['i-usb-unknown', '未知'],
+    video: ['i-usb-video', 'Video'],
+    printer: ['i-usb-printer', 'Printer'],
+    unknown: ['i-usb-unknown', 'Unknown'],
   };
 }
 
@@ -16239,7 +16351,7 @@ function usbSummaryIconKey(entry) {
 
 function usbIconHtml(key, title) {
   const meta = usbIconMeta()[key] || usbIconMeta().unknown;
-  return '<span class="usb-ico is-' + escapeHtml(key) + '" title="' + escapeHtml(title || meta[1]) + '" aria-hidden="true">'
+  return '<span class="usb-ico is-' + escapeHtml(key) + '" title="' + escapeHtml(usbDomText(title || meta[1])) + '" aria-hidden="true">'
     + '<svg class="icon"><use href="#' + meta[0] + '"/></svg></span>';
 }
 
@@ -16347,8 +16459,9 @@ async function loadUsbTree(force) {
   } catch (error) {
     state.usbTree = null;
     if (els.usbTreeList) {
-      els.usbTreeList.innerHTML = '<div class="usb-detail-empty">USB 设备树读取失败：'
-        + escapeHtml(error.message || String(error)) + '</div>';
+      els.usbTreeList.innerHTML = '<div class="usb-detail-empty">'
+        + escapeHtml(usbDomText('Failed to read the USB device tree:') + ' '
+          + (error.message || String(error))) + '</div>';
     }
     if (els.usbTreeMeta) els.usbTreeMeta.textContent = 'Unavailable';
     if (els.usbTreeHeadStatus) els.usbTreeHeadStatus.textContent = 'Unavailable';
@@ -16427,9 +16540,10 @@ function setUsbTreeStatus() {
     });
   })(tree.hosts || []);
 
-  let text = devices.length + ' 个设备 · ' + ports.length + ' 个串口';
+  let text = devices.length + ' ' + usbDomText('devices') + ' · '
+    + ports.length + ' ' + usbDomText('serial ports');
   const portless = (tree.devices || []).filter(function (entry) { return entry.status === 'no-serial'; });
-  if (portless.length) text += ' · ' + portless.length + ' 个模块无串口';
+  if (portless.length) text += ' · ' + portless.length + ' ' + usbDomText('modules without serial ports');
   if (els.usbTreeMeta) els.usbTreeMeta.textContent = text;
   if (els.usbTreeHeadStatus) els.usbTreeHeadStatus.textContent = text;
 }
@@ -16515,7 +16629,11 @@ function usbFilterMatches(node, needle) {
   const haystack = [
     node.label, node.id, node.product, node.manufacturer, node.serial,
     node.driver, node.class_triple, node.vid_pid, (node.tty || []).join(' '), (node.net || []).join(' '),
-    (node.roles || []).map(function (role) { return role.label + ' ' + role.kind; }).join(' '),
+    usbDomText(node.label), usbUiText(node.label),
+    (node.roles || []).map(function (role) {
+      const source = usbRoleSourceLabel(role.kind, role.label);
+      return source + ' ' + usbUiText(source) + ' ' + role.kind;
+    }).join(' '),
   ].map(function (value) { return String(value || '').toLowerCase(); }).join(' ');
   return haystack.includes(needle);
 }
@@ -16545,10 +16663,10 @@ function usbVisibleIds(items, needle) {
 // descriptor set read as the complete one.
 function usbTreeCaveats(tree) {
   const caveats = [];
-  if (tree.detail_note) caveats.push(String(tree.detail_note));
-  if (tree.configuration_note) caveats.push(String(tree.configuration_note));
+  if (tree.detail_note) caveats.push(usbDomText(tree.detail_note));
+  if (tree.configuration_note) caveats.push(usbDomText(tree.configuration_note));
   (tree.warnings || []).forEach(function (warning) {
-    caveats.push('枚举警告：' + String(warning));
+    caveats.push(usbDomText('Enumeration warning:') + ' ' + usbDomText(warning));
   });
   return caveats;
 }
@@ -16594,7 +16712,7 @@ function renderUsbTree() {
 
   els.usbTreeList.innerHTML = rows.length
     ? rows.map(usbRowHtml).join('')
-    : '<div class="usb-detail-empty">没有匹配的节点。</div>';
+    : '<div class="usb-detail-empty">' + escapeHtml(usbDomText('No matching nodes.')) + '</div>';
 }
 
 // One chip per icon kind actually on the bus, so the strip explains exactly
@@ -16613,7 +16731,7 @@ function renderUsbLegend(tree) {
   const order = ['at', 'modem', 'diag', 'nmea', 'net', 'adb', 'serial', 'bt', 'audio', 'storage', 'hid', 'video', 'printer', 'unknown'];
   const meta = usbIconMeta();
   const chips = order.filter(function (key) { return seen.has(key); }).map(function (key) {
-    return '<span class="usb-legend-item">' + usbIconHtml(key) + escapeHtml(meta[key][1]) + '</span>';
+    return '<span class="usb-legend-item">' + usbIconHtml(key) + escapeHtml(usbDomText(meta[key][1])) + '</span>';
   });
   els.usbTreeLegend.innerHTML = chips.join('');
   els.usbTreeLegend.classList.toggle('hidden', chips.length === 0);
@@ -16662,12 +16780,13 @@ function setUsbTreeView(view) {
 function usbDeviceMatches(entry, needle) {
   if (!needle) return true;
   const parts = [
-    entry.label, entry.id, entry.usb_path, entry.vid_pid, entry.manufacturer,
-    entry.product, entry.serial, entry.location, entry.hint,
+    entry.label, usbDomText(entry.label), usbUiText(entry.label), entry.id, entry.usb_path, entry.vid_pid, entry.manufacturer,
+    entry.product, entry.serial, entry.location, entry.hint, usbDomText(entry.hint), usbUiText(entry.hint),
     (entry.tty || []).join(' '), (entry.net || []).join(' '),
   ];
   (entry.interfaces || []).forEach(function (iface) {
-    parts.push(iface.name, iface.driver, iface.role_label, iface.role,
+    const role = usbRoleSourceLabel(iface.role, iface.role_label);
+    parts.push(iface.name, iface.driver, iface.role_label, iface.role, role, usbUiText(role),
       (iface.tty || []).join(' '), (iface.net || []).join(' '));
   });
   return parts.map(function (value) { return String(value || '').toLowerCase(); }).join(' ').includes(needle);
@@ -16681,9 +16800,9 @@ function renderUsbDevices(tree) {
   const needle = String(state.usbTreeFilterText || '').trim().toLowerCase();
   const all = (tree.devices || []).filter(function (entry) { return usbDeviceMatches(entry, needle); });
   const sections = [
-    { status: 'no-serial', title: '已连接但没有串口', items: [] },
-    { status: 'serial', title: '串口设备', items: [] },
-    { status: 'other', title: '其他 USB 设备', items: [] },
+    { status: 'no-serial', title: usbDomText('Connected without serial ports'), items: [] },
+    { status: 'serial', title: usbDomText('Serial devices'), items: [] },
+    { status: 'other', title: usbDomText('Other USB devices'), items: [] },
   ];
   all.forEach(function (entry) {
     const section = sections.find(function (item) { return item.status === entry.status; }) || sections[2];
@@ -16703,7 +16822,9 @@ function renderUsbDevices(tree) {
   }).join('');
 
   els.usbTreeList.innerHTML = html
-    || '<div class="usb-detail-empty">' + (needle ? '没有匹配的设备。' : '没有发现 USB 设备。') + '</div>';
+    || '<div class="usb-detail-empty">' + escapeHtml(needle
+      ? usbDomText('No matching devices.')
+      : usbDomText('No USB devices found.')) + '</div>';
 }
 
 function usbDeviceCardHtml(entry) {
@@ -16719,20 +16840,20 @@ function usbDeviceCardHtml(entry) {
     const weak = iface.role_confidence && iface.role_confidence !== 'high';
     const iconKey = usbRoleIconKey(iface.role, (iface.tty || []).length > 0, (iface.net || []).length > 0);
     const role = iface.role_label
-      ? '<span class="usb-role is-' + escapeHtml(iconKey) + (weak ? ' is-weak' : '') + '">' + escapeHtml(iface.role_label)
+      ? '<span class="usb-role is-' + escapeHtml(iconKey) + (weak ? ' is-weak' : '') + '">' + escapeHtml(usbRoleLabel(iface.role, iface.role_label))
         + (weak ? '·' + usbConfidenceText(iface.role_confidence) : '') + '</span>'
       : '';
     const endpoints = [usbTtyChipsHtml(iface.tty), usbNetChipsHtml(iface.net)].filter(Boolean);
     if (!endpoints.length) {
-      endpoints.push('<span class="usb-dev-none">' + (iface.driver ? '—' : '无驱动') + '</span>');
+      endpoints.push('<span class="usb-dev-none">' + (iface.driver ? '—' : escapeHtml(usbDomText('No driver'))) + '</span>');
     }
     return '<div class="usb-dev-iface' + (ifSelected ? ' is-selected' : '') + '" data-usb-node="' + escapeHtml(iface.id) + '">'
-      + usbIconHtml(iconKey, iface.role_label)
+      + usbIconHtml(iconKey, usbRoleLabel(iface.role, iface.role_label))
       + '<span class="usb-dev-ifnum">If ' + escapeHtml(iface.number != null ? String(iface.number) : '?') + '</span>'
       + '<span class="usb-dev-endpoints">' + endpoints.join('') + '</span>'
       + role
-      + '<span class="usb-dev-ifname" title="' + escapeHtml([iface.name, iface.class_triple, iface.driver ? 'driver=' + iface.driver : ''].filter(Boolean).join(' · ')) + '">'
-      + escapeHtml(iface.name || iface.class_triple || '') + (iface.driver ? ' · ' + escapeHtml(iface.driver) : '') + '</span>'
+      + '<span class="usb-dev-ifname" title="' + escapeHtml([usbDomText(iface.name), iface.class_triple, iface.driver ? usbDomText('driver') + '=' + iface.driver : ''].filter(Boolean).join(' · ')) + '">'
+      + escapeHtml(usbDomText(iface.name || iface.class_triple || '')) + (iface.driver ? ' · ' + escapeHtml(iface.driver) : '') + '</span>'
       + '</div>';
   }).join('');
 
@@ -16740,29 +16861,29 @@ function usbDeviceCardHtml(entry) {
     + ' data-usb-node="' + escapeHtml(entry.id) + '" role="listitem">'
     + '<div class="usb-dev-head">'
     + usbIconHtml(usbSummaryIconKey(entry))
-    + '<span class="usb-dev-name">' + escapeHtml(entry.label || entry.id) + '</span>'
+    + '<span class="usb-dev-name">' + escapeHtml(usbDomText(entry.label || entry.id)) + '</span>'
     + (entry.vid_pid ? '<span class="usb-dev-chip">' + escapeHtml(entry.vid_pid) + '</span>' : '')
     + '<span class="usb-dev-chip is-path" title="' + escapeHtml(entry.location || '') + '">USB ' + escapeHtml(entry.usb_path || entry.id) + '</span>'
     + '</div>'
     + (sub ? '<div class="usb-dev-sub">' + escapeHtml(sub) + '</div>' : '')
     + (entry.location ? '<div class="usb-dev-loc">' + escapeHtml(entry.location) + '</div>' : '')
     + (ifaces ? '<div class="usb-dev-ifaces">' + ifaces + '</div>' : '')
-    + (entry.hint ? '<div class="usb-dev-hint">' + escapeHtml(entry.hint) + '</div>' : '')
+    + (entry.hint ? '<div class="usb-dev-hint">' + escapeHtml(usbDomText(entry.hint)) + '</div>' : '')
     + '</div>';
 }
 
 function usbDevicesAsText(tree) {
   const lines = [];
   (tree.devices || []).filter(function (entry) { return entry.status !== 'other'; }).forEach(function (entry) {
-    lines.push((entry.label || entry.id) + '  ' + [entry.vid_pid, 'USB ' + (entry.usb_path || entry.id), entry.serial ? 'SN ' + entry.serial : '']
+    lines.push(usbUiText(entry.label || entry.id) + '  ' + [entry.vid_pid, 'USB ' + (entry.usb_path || entry.id), entry.serial ? 'SN ' + entry.serial : '']
       .filter(Boolean).join(' · '));
     if (entry.location) lines.push('  @ ' + entry.location);
     (entry.interfaces || []).forEach(function (iface) {
       const endpoints = (iface.tty || []).concat(iface.net || []).join(',') || '-';
-      lines.push('  If ' + iface.number + '  ' + endpoints + '  ' + (iface.role_label || '')
-        + (iface.name ? '  (' + iface.name + ')' : '') + (iface.driver ? '  driver=' + iface.driver : ''));
+      lines.push('  If ' + iface.number + '  ' + endpoints + '  ' + usbUiText(usbRoleSourceLabel(iface.role, iface.role_label))
+        + (iface.name ? '  (' + usbUiText(iface.name) + ')' : '') + (iface.driver ? '  driver=' + iface.driver : ''));
     });
-    if (entry.hint) lines.push('  ! ' + entry.hint);
+    if (entry.hint) lines.push('  ! ' + usbUiText(entry.hint));
   });
   return lines.join('\n');
 }
@@ -16779,7 +16900,7 @@ function usbRowHtml(entry) {
   const selected = node.id === state.usbTreeSelected;
   const iconKey = usbNodeIconKey(node);
   const emptyPort = node.kind === 'port' && !(node.children || []).length;
-  const rowLabel = emptyPort ? '' : (node.label || node.id);
+  const rowLabel = emptyPort ? '' : usbDomText(node.label || node.id);
 
   const roles = (node.roles || []).map(function (role) {
     const weak = role.confidence && role.confidence !== 'high';
@@ -16788,9 +16909,9 @@ function usbRowHtml(entry) {
     // passed through it into the literal text "&#10;", and a raw newline in an
     // attribute value is collapsed to a space by the parser before the tooltip
     // ever sees it. The entity is the only spelling that survives both.
-    const title = (role.basis || []).map(escapeHtml).join('&#10;');
+    const title = (role.basis || []).map(function (line) { return escapeHtml(usbDomText(line)); }).join('&#10;');
     return '<span class="usb-role is-' + escapeHtml(iconKey) + (weak ? ' is-weak' : '') + '" title="' + title + '">'
-      + escapeHtml(role.label || role.kind) + (weak ? '·' + usbConfidenceText(role.confidence) : '')
+      + escapeHtml(usbRoleLabel(role.kind, role.label)) + (weak ? '·' + usbConfidenceLabel(role.confidence) : '')
       + '</span>';
   }).join('');
 
@@ -16831,7 +16952,7 @@ function usbRowHtml(entry) {
     + (rowLabel ? '<span class="usb-node-label" title="' + escapeHtml(rowLabel) + '">' + escapeHtml(rowLabel) + '</span>' : '')
     + endpoints
     + roles
-    + '<span class="usb-node-summary">' + escapeHtml(emptyPort ? '空' : usbRowSummary(node)) + '</span>'
+    + '<span class="usb-node-summary">' + escapeHtml(emptyPort ? usbDomText('Empty') : usbRowSummary(node)) + '</span>'
     + '</div>';
 }
 
@@ -16862,7 +16983,7 @@ function usbGuidesHtml(entry) {
 }
 
 function usbConfidenceText(confidence) {
-  return { high: '高', medium: '中', low: '低' }[confidence] || confidence;
+  return usbConfidenceLabel(confidence);
 }
 
 function usbNodeSummary(node) {
@@ -16908,7 +17029,7 @@ async function selectUsbNode(nodeId) {
   if (els.usbTreeDetailEmpty) els.usbTreeDetailEmpty.classList.add('hidden');
   if (els.usbTreeDetailBody) {
     els.usbTreeDetailBody.classList.remove('hidden');
-    els.usbTreeDetailBody.innerHTML = '<div class="usb-detail-empty">读取节点详情…</div>';
+    els.usbTreeDetailBody.innerHTML = '<div class="usb-detail-empty">' + escapeHtml(usbDomText('Reading node details…')) + '</div>';
   }
 
   try {
@@ -16923,8 +17044,8 @@ async function selectUsbNode(nodeId) {
     renderUsbNodeDetail(detail);
   } catch (error) {
     if (els.usbTreeDetailBody) {
-      els.usbTreeDetailBody.innerHTML = '<div class="usb-detail-empty">节点详情读取失败：'
-        + escapeHtml(error.message || String(error)) + '</div>';
+      els.usbTreeDetailBody.innerHTML = '<div class="usb-detail-empty">'
+        + escapeHtml(usbDomText('Failed to read node details:') + ' ' + (error.message || String(error))) + '</div>';
     }
   }
 }
@@ -16950,7 +17071,7 @@ function renderUsbNodeDetail(node) {
   const treeNode = usbFindNode(state.usbTree, node.id) || node;
   const head = '<div class="usb-detail-head">'
     + usbIconHtml(usbNodeIconKey(treeNode))
-    + '<span class="usb-detail-title">' + escapeHtml(node.label || node.id) + '</span>'
+    + '<span class="usb-detail-title">' + escapeHtml(usbDomText(node.label || node.id)) + '</span>'
     + '<span class="usb-detail-id">' + escapeHtml(node.id) + ' · ' + escapeHtml(node.kind) + '</span>'
     + '</div>';
   sections.push(head);
@@ -16970,30 +17091,30 @@ function renderUsbNodeDetail(node) {
 
   const fields = [
     usbFieldRow('VID:PID', node.vid_pid),
-    usbFieldRow('总线 / 地址', [node.bus, node.address].filter(function (v) { return v != null; }).join(' / ')),
-    usbFieldRow('物理端口', node.port_number != null ? String(node.port_number) : ''),
-    usbFieldRow('接口号', node.interface_number != null ? String(node.interface_number) : ''),
-    usbFieldRow('类别', node.class_triple),
-    usbFieldRow('驱动', node.driver),
-    usbFieldRow('速率', usbSpeedText(node.speed)),
-    usbFieldRow('状态', node.state),
-    usbFieldRow('厂商', node.manufacturer),
-    usbFieldRow('产品', node.product),
-    usbFieldRow('序列号', node.serial),
+    usbFieldRow(usbDomText('Bus / Address'), [node.bus, node.address].filter(function (v) { return v != null; }).join(' / ')),
+    usbFieldRow(usbDomText('Physical port'), node.port_number != null ? String(node.port_number) : ''),
+    usbFieldRow(usbDomText('Interface number'), node.interface_number != null ? String(node.interface_number) : ''),
+    usbFieldRow(usbDomText('Class'), node.class_triple),
+    usbFieldRow(usbDomText('Driver'), node.driver),
+    usbFieldRow(usbDomText('Speed'), usbSpeedText(node.speed)),
+    usbFieldRow(usbDomText('State'), usbDomText(node.state)),
+    usbFieldRow(usbDomText('Manufacturer'), usbDomText(node.manufacturer)),
+    usbFieldRow(usbDomText('Product'), usbDomText(node.product)),
+    usbFieldRow(usbDomText('Serial number'), node.serial),
     // The tty names, which is what the reader takes away from here. This row
     // used to read `node.device_node_id`, a field the backend has never emitted,
     // so it was always empty and always dropped -- the one fact the pane is for,
     // silently missing from it.
-    usbFieldRow('串口设备', (node.tty || []).join(' ')),
-    usbFieldRow('网卡', (node.net || []).join(' ')),
+    usbFieldRow(usbDomText('Serial devices'), (node.tty || []).join(' ')),
+    usbFieldRow(usbDomText('Network interfaces'), (node.net || []).join(' ')),
   ].filter(Boolean).join('');
   const summary = ((state.usbTree || {}).devices || []).find(function (entry) { return entry.id === node.id; });
   if (summary && summary.hint) {
-    sections.push('<div class="usb-section"><div class="usb-section-title">为什么没有串口</div>'
-      + '<div class="usb-caveat">' + escapeHtml(summary.hint) + '</div></div>');
+    sections.push('<div class="usb-section"><div class="usb-section-title">' + escapeHtml(usbDomText('Why there is no serial port')) + '</div>'
+      + '<div class="usb-caveat">' + escapeHtml(usbDomText(summary.hint)) + '</div></div>');
   }
   if (fields) {
-    sections.push('<div class="usb-section"><div class="usb-section-title">Facts</div>'
+    sections.push('<div class="usb-section"><div class="usb-section-title">' + escapeHtml(usbDomText('Facts')) + '</div>'
       + '<div class="usb-fields">' + fields + '</div></div>');
   }
 
@@ -17001,39 +17122,39 @@ function renderUsbNodeDetail(node) {
   // of its interfaces, each with its port or netdev and what it was judged to be.
   if (summary && (summary.interfaces || []).length) {
     const rows = summary.interfaces.map(function (iface) {
-      const endpoints = (iface.tty || []).concat(iface.net || []).join(' ') || (iface.driver ? '—' : '无驱动');
+      const endpoints = (iface.tty || []).concat(iface.net || []).join(' ') || (iface.driver ? '—' : usbDomText('No driver'));
       const weak = iface.role_confidence && iface.role_confidence !== 'high';
       const role = iface.role_label
-        ? escapeHtml(iface.role_label) + (weak ? ' · ' + escapeHtml(usbConfidenceText(iface.role_confidence)) : '')
+        ? escapeHtml(usbRoleLabel(iface.role, iface.role_label)) + (weak ? ' · ' + escapeHtml(usbConfidenceText(iface.role_confidence)) : '')
         : '';
       return '<li data-usb-node="' + escapeHtml(iface.id) + '">'
         + '<b>If ' + escapeHtml(iface.number != null ? String(iface.number) : '?') + '</b> '
         + escapeHtml(endpoints) + (role ? ' · ' + role : '')
-        + (iface.name ? ' · ' + escapeHtml(iface.name) : '')
+        + (iface.name ? ' · ' + escapeHtml(usbDomText(iface.name)) : '')
         + (iface.driver ? ' · driver=' + escapeHtml(iface.driver) : '')
         + '</li>';
     }).join('');
-    sections.push('<div class="usb-section"><div class="usb-section-title">接口 '
+    sections.push('<div class="usb-section"><div class="usb-section-title">' + escapeHtml(usbDomText('Interfaces')) + ' '
       + '<span class="usb-field-note">' + summary.interfaces.length + '</span></div>'
       + '<ul class="usb-basis">' + rows + '</ul></div>');
   }
 
   (node.roles || []).forEach(function (role) {
     const basis = (role.basis || []).map(function (line) {
-      return '<li>' + escapeHtml(line) + '</li>';
+      return '<li>' + escapeHtml(usbDomText(line)) + '</li>';
     }).join('');
     sections.push('<div class="usb-section">'
-      + '<div class="usb-section-title">角色 · ' + escapeHtml(role.label || role.kind)
-      + ' <span class="usb-field-note">置信度 ' + escapeHtml(usbConfidenceText(role.confidence)) + '</span></div>'
+      + '<div class="usb-section-title">' + escapeHtml(usbDomText('Role') + ' · ' + usbRoleLabel(role.kind, role.label))
+      + ' <span class="usb-field-note">' + escapeHtml(usbDomText('Confidence') + ' ' + usbConfidenceText(role.confidence)) + '</span></div>'
       + '<ul class="usb-basis">' + basis + '</ul>'
-      + (role.note ? '<div class="usb-caveat">' + escapeHtml(role.note) + '</div>' : '')
+      + (role.note ? '<div class="usb-caveat">' + escapeHtml(usbDomText(role.note)) + '</div>' : '')
       + '</div>');
   });
 
   if ((node.notes || []).length) {
-    sections.push('<div class="usb-section"><div class="usb-section-title">说明</div>'
+    sections.push('<div class="usb-section"><div class="usb-section-title">' + escapeHtml(usbDomText('Notes')) + '</div>'
       + '<ul class="usb-basis">' + node.notes.map(function (note) {
-        return '<li>' + escapeHtml(note) + '</li>';
+        return '<li>' + escapeHtml(usbDomText(note)) + '</li>';
       }).join('') + '</ul></div>');
   }
 
@@ -17045,7 +17166,7 @@ function renderUsbNodeDetail(node) {
     // leaving an empty box the reader would have to interpret.
     sections.push('<div class="usb-section"><div class="usb-section-title">Descriptors</div>'
       + '<div class="usb-caveat">'
-      + escapeHtml(state.usbTree.detail_note || '此平台不提供原始描述符。') + '</div></div>');
+      + escapeHtml(usbDomText(state.usbTree.detail_note || 'This platform does not provide raw descriptors.')) + '</div></div>');
   }
 
   els.usbTreeDetailBody.innerHTML = sections.join('');
@@ -17058,7 +17179,7 @@ function usbDescriptorHtml(descriptor) {
   const table = rows
     ? '<div class="usb-descriptor-body"><div class="usb-fields">' + rows + '</div></div>'
     : '<div class="usb-descriptor-body"><div class="usb-caveat">'
-      + escapeHtml(descriptor.note || '未识别的描述符类型，仅显示原始字节。') + '</div></div>';
+      + escapeHtml(usbDomText(descriptor.note || 'Unrecognized descriptor type; showing raw bytes only.')) + '</div></div>';
 
   const children = (descriptor.children || []).map(usbDescriptorHtml).join('');
   return '<div class="usb-descriptor">'
@@ -17084,12 +17205,13 @@ function usbTreeAsText() {
       const isLast = index === (items || []).length - 1;
       const node = item.node;
       const path = usbTopologyPrefix(node, item.port);
-      let label = node.kind === 'port' ? '' : (node.label || node.id);
+      let label = node.kind === 'port' ? '' : usbUiText(node.label || node.id);
       const children = item.children || [];
       if (node.kind === 'interface' || (!children.length && (node.kind === 'device' || node.kind === 'port'))) {
         if ((node.tty || []).length) label += ' (' + node.tty.join(', ') + ')';
       }
-      const role = ((node.roles || [])[0] || {}).label;
+      const firstRole = (node.roles || [])[0];
+      const role = firstRole ? usbUiText(usbRoleSourceLabel(firstRole.kind, firstRole.label)) : '';
       const body = path && label ? path + ': ' + label : (path || label);
       lines.push(prefix + (isLast ? '\\---' : '|---') + body + (role ? ' - ' + role : ''));
       walk(children, prefix + (isLast ? '    ' : '|   '));
@@ -17099,7 +17221,7 @@ function usbTreeAsText() {
   // The same caveats the page shows, so a pasted tree carries its own limits
   // with it -- the paste is usually where the reader loses the on-screen note.
   const caveats = usbTreeCaveats(tree);
-  return caveats.length ? body + '\n\n' + caveats.join('\n') : body;
+  return caveats.length ? body + '\n\n' + caveats.map(usbUiText).join('\n') : body;
 }
 
 function expandAllUsbNodes(expand) {

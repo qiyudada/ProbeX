@@ -72,8 +72,8 @@ test('Tools shows the picker beside the last tool', async () => {
     // With no remembered tool, the first visit still needs the picker.
     await probe.call('runRailAction', 'tools');
     assert.equal(probe.read('state.activeTab'), 'home');
-    assert.equal(probe.read('state.toolsetBackVisible'), true,
-      'the sidebar Tools entry enables the in-view return button');
+    assert.equal(probe.read('state.toolsetBackVisible'), false,
+      'there is no tool workspace to return from yet');
     assert.equal(drawer.classes.has('hidden'), false, 'the first visit opens the tool picker');
 
     // Choosing a tool changes the workspace and leaves the picker available.
@@ -100,6 +100,13 @@ test('Tools shows the picker beside the last tool', async () => {
     await probe.call('runRailAction', 'tools');
     assert.equal(drawer.classes.has('hidden'), true);
     assert.equal(probe.read('state.activeTab'), 'iperf');
+    assert.equal(probe.read('state.toolsetBackVisible'), false,
+      'closing the Tools drawer also hides the in-view button');
+
+    // Reopening the drawer brings the button back in the active tool header.
+    await probe.call('runRailAction', 'tools');
+    assert.equal(drawer.classes.has('hidden'), false);
+    assert.equal(probe.read('state.toolsetBackVisible'), true);
 
     // The in-view button is another explicit route to the picker.
     assert.equal(typeof back.handlers.click, 'function', 'All tools was never bound');

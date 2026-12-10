@@ -45,7 +45,7 @@ test('the device view groups ports under their module and explains a port-less o
     assert.match(ec200, /data-usb-open="ttyUSB1"/);
     assert.doesNotMatch(html.slice(0, html.indexOf('data-usb-node="3-4.1"')), /ttyUSB1/);
     assert.match(html, /RG620UA-EU/);
-    assert.match(html, /当前 USB 组合只暴露网络接口 cdc_ncm/);
+    assert.match(html, /This USB composition exposes only network interfaces \(cdc_ncm\)/);
     assert.match(html, /enx5ae7/);
     // The port-less module is listed before the serial ones, and unrelated
     // devices stay collapsed until asked for.
@@ -121,8 +121,8 @@ test('the new-session picker groups ownership, orders AT before DIAG, and never 
     })()`);
 
     const legend = probe.read('nsModal.portLegend.innerHTML');
-    assert.match(legend, /usb-ico is-at[^]*AT/);
-    assert.match(legend, /usb-ico is-diag[^]*DIAG/);
+    assert.match(legend, /usb-ico is-at[^]*AT command port/);
+    assert.match(legend, /usb-ico is-diag[^]*Diagnostic port \(DM\)/);
 
     const rendered = probe.read('nsModal.portList.children.map((c) => c.className + " " + c.innerHTML).join("\\n")');
     assert.match(rendered, /ns-port-group-head[^]*usb-ico is-module[^]*EC200A-CNAA @ USB 1-2[^]*2/);
@@ -130,12 +130,12 @@ test('the new-session picker groups ownership, orders AT before DIAG, and never 
     assert.ok(rendered.indexOf('COM8') < rendered.indexOf('COM7'));
     assert.equal(rendered.match(/COM8/g).length, 1);
     assert.equal(rendered.match(/>EC200A-CNAA @ USB 1-2</g).length, 1);
-    assert.match(rendered, /ns-port-item ns-port-role-at is-selected[^]*usb-ico is-at[^]*AT/);
-    assert.match(rendered, /ns-port-item ns-port-role-diag[^]*usb-ico is-diag[^]*DIAG/);
+    assert.match(rendered, /ns-port-item ns-port-role-at is-selected[^]*usb-ico is-at[^]*AT command port/);
+    assert.match(rendered, /ns-port-item ns-port-role-diag[^]*usb-ico is-diag[^]*Diagnostic port \(DM\)/);
     // A port omitted from the backend group list still rejoins the module named by tree_group.
     assert.match(rendered, /RG255AA-CN @ USB 1-3/);
     assert.match(rendered, /COM9/);
-    assert.match(rendered, /AT ×1 · DIAG ×1 · USB 1-2 · 2c7c:6005/);
+    assert.match(rendered, /AT command port ×1 · Diagnostic port \(DM\) ×1 · USB 1-2 · 2c7c:6005/);
     assert.deepEqual(probe.failures, []);
   } finally {
     probe.cleanup();
@@ -175,7 +175,7 @@ test('the new-session picker renders generic USB serial functions as debug ports
     assert.match(rendered, /COM41/);
     assert.match(rendered, /COM42/);
     assert.match(rendered, /ns-port-item ns-port-role-debug/);
-    assert.match(rendered, /ns-port-badge-debug[^]*DEBUG/);
+    assert.match(rendered, /ns-port-badge-debug[^]*Debug serial port/);
     assert.doesNotMatch(rendered, /ns-port-role-at|ns-port-badge-at/);
     assert.deepEqual(probe.failures, []);
   } finally {
@@ -277,7 +277,7 @@ test('the topology lifts hub ports onto the hub, merges a port into its device, 
     assert.match(html, /data-usb-node="3-2:1.0"[^]*usb-ico is-net[^]*enx1/);
     assert.match(html, /data-usb-node="3-2:1.3"[^]*usb-ico is-at[^]*data-usb-open="ttyUSB1"/);
     assert.match(html, /data-usb-node="3-2:1.4"[^]*usb-ico is-modem/);
-    assert.match(probe.read('els.usbTreeLegend.innerHTML'), /AT 命令[^]*Modem 拨号[^]*网卡/);
+    assert.match(probe.read('els.usbTreeLegend.innerHTML'), /AT command[^]*Modem[^]*Network/);
 
     probe.read('state.usbTreeShowEmptyPorts = true; renderUsbTree()');
     assert.match(probe.read('els.usbTreeList.innerHTML'), /data-usb-node="usb3-port1"[^>]*is-dim|is-dim[^>]*data-usb-node="usb3-port1"/);
@@ -325,6 +325,26 @@ test('the topology uses usbtree.exe lane/path prefixes and keeps empty ports', (
   }
 });
 
+test('USB tree structural labels and roles follow the interface language', () => {
+  const probe = boot();
+  try {
+    assert.equal(probe.call('usbRoleLabel', 'diag'), 'Diagnostic port (DM)');
+    assert.equal(probe.call('modalPortRoleView', { role: 'serial', roleLabel: 'UNKNOWN' }).label, 'Unknown function');
+    assert.equal(probe.call('usbUiText', 'No driver'), 'No driver');
+    assert.equal(probe.call('usbUiText', '根集线器 USB Root Hub (USB 3.0)'), 'Root hub USB Root Hub (USB 3.0)');
+
+    probe.sandbox.probexI18n.apply('zh');
+    assert.equal(probe.call('usbRoleLabel', 'diag'), 'Diagnostic port (DM)');
+    assert.equal(probe.call('usbUiText', 'Diagnostic port (DM)'), '诊断口（DM）');
+    assert.equal(probe.call('usbUiText', 'Unknown function'), '功能未知');
+    assert.equal(probe.call('usbUiText', 'No driver'), '无驱动');
+    assert.equal(probe.call('usbUiText', 'Connected without serial ports'), '已连接但没有串口');
+    assert.deepEqual(probe.failures, []);
+  } finally {
+    probe.cleanup();
+  }
+});
+
 test('a composite device\'s detail lists its interfaces, and the split width is clamped', () => {
   const probe = boot();
   try {
@@ -332,7 +352,7 @@ test('a composite device\'s detail lists its interfaces, and the split width is 
     probe.read('els.usbTreeDetailBody = { innerHTML: "" }');
     probe.read('renderUsbNodeDetail({ id: "3-4.2", kind: "device", label: "RG620UA-EU" })');
     const html = probe.read('els.usbTreeDetailBody.innerHTML');
-    assert.match(html, /接口 <span class="usb-field-note">1<\/span>/);
+    assert.match(html, /Interfaces <span class="usb-field-note">1<\/span>/);
     assert.match(html, /data-usb-node="3-4.2:1.0"[^]*If 0[^]*enx5ae7[^]*driver=cdc_ncm/);
 
     // The list never squeezes the detail pane below its minimum, nor itself below its own.
