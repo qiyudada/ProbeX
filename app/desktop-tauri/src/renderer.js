@@ -9306,6 +9306,15 @@ function setAppLanguage(value, { persist = true } = {}) {
   const language = window.probexI18n.apply(value);
   state.profile.settings.language = language;
   if (els.settingLanguage) els.settingLanguage.value = language;
+  // Dynamic USB labels are produced by the renderer, and parts of their source
+  // evidence come from the device backend. Repaint them after the language
+  // change so switching back and forth does not leave translated text cached as
+  // the English source.
+  if (state.usbTree && els.usbTreeList) renderUsbTree();
+  if (state.usbTreeSelected && state.usbTreeDetails?.has(state.usbTreeSelected)) {
+    renderUsbNodeDetail(state.usbTreeDetails.get(state.usbTreeSelected));
+  }
+  if (nsModal.ports?.length && nsModal.portList) renderModalPorts();
   if (persist) void saveProfile();
 }
 
@@ -16187,6 +16196,8 @@ function usbBackendEnglish(value) {
     '设备自述的接口功能': 'declared by the device',
     '由驱动或操作系统命名': 'named by the driver or operating system',
     '该接口既无 iInterface 字符串、类别也是厂商自定义，只能靠组成表或实测判断，本条标签的把握有限。': 'This interface has no iInterface string and uses a vendor-specific class, so the composition table or a live test is required; confidence is limited.',
+    '本次枚举到的接口都没有附带 COM 口名，串口相关的跳转可能因此不可用（驱动尚未加载或设备正被占用）。': 'None of the enumerated interfaces reported a COM port name, so serial-port navigation may be unavailable (the driver is not loaded or the device is in use).',
+    'PnP 记录里没有集线器，树结构可能不完整。': 'The PnP records contain no hub, so the tree may be incomplete.',
   };
   if (Object.hasOwn(exact, text)) return exact[text];
 
@@ -16220,7 +16231,7 @@ function usbBackendEnglish(value) {
     [/^有接口未绑定驱动，系统没有为它创建 COM 口。请安装模块厂商的 USB 串口驱动。$/, 'One or more interfaces have no driver bound; Windows did not create a COM port. Install the module vendor USB serial driver.'],
     [/^当前 USB 组合只暴露网络接口 (.+)$/, 'This USB composition exposes only network interfaces ($1).'],
     [/^当前 USB 组合只暴露网络接口 (.+)，没有任何串口（AT\/DIAG\/NMEA\/Modem 等）。需要把模块切换到包含串口的 USB 模式\/组合，重新枚举后才会出现串口。$/, 'This USB composition exposes only network interfaces ($1) and no serial ports (AT/DIAG/NMEA/Modem). Switch the module to a USB mode/composition that includes serial interfaces.'],
-    [/^证据不一致：接口字符串描述符指向「(.*)」，接口类别指向「(.*)」，两者都如实列出，未替用户取舍。$/, 'Evidence disagrees: the interface string points to "$1" while the class points to "$2"; both are shown without choosing one.'],
+    [/^证据不一致：接口字符串描述符指向「(.*)」，接口类别指向「(.*)」，两者都如实列出，未替用户取舍。$/, 'Evidence disagrees: the interface string and interface class point to different functions; both are shown without choosing one.'],
   ];
   for (const [pattern, replacement] of rules) {
     if (pattern.test(text)) return text.replace(pattern, replacement);

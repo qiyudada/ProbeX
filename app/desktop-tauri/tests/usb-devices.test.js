@@ -345,6 +345,38 @@ test('USB tree structural labels and roles follow the interface language', () =>
   }
 });
 
+test('USB detail roles and evidence are English in the English interface', () => {
+  const probe = boot();
+  try {
+    probe.read('state.usbTree = { hosts: [], devices: [], detail_level: "topology", detail_note: "" }');
+    probe.read('els.usbTreeDetailBody = { innerHTML: "" }');
+    probe.read(`renderUsbNodeDetail({
+      id: 'if-at', kind: 'interface', label: 'Quectel USB AT Port', tty: ['COM176'],
+      roles: [{
+        kind: 'at', label: 'AT 命令口', confidence: 'medium',
+        basis: [
+          '接口号 2',
+          'Windows 设备友好名="Quectel USB AT Port"（由驱动或操作系统命名）',
+          '接口类别 FF/00/00（厂商自定义，未声明功能）',
+          '驱动 option（厂商自定义串口驱动：确认是串口，但驱动未声明其功能）'
+        ],
+        note: '没有任何一方声明该接口的功能；以上为全部已观测到的证据。'
+      }]
+    })`);
+    const html = probe.read('els.usbTreeDetailBody.innerHTML');
+    assert.match(html, /AT command port/);
+    assert.match(html, /Interface 2/);
+    assert.match(html, /Windows friendly name=&quot;Quectel USB AT Port&quot; \(named by the driver or OS\)/);
+    assert.match(html, /Interface class FF\/00\/00 \(vendor-specific; function not declared\)/);
+    assert.match(html, /Driver option \(vendor serial driver: it is a serial port, but the driver does not declare its function\)/);
+    assert.match(html, /Nothing declares this interface function/);
+    assert.doesNotMatch(html, /接口类别|驱动 option（/);
+    assert.deepEqual(probe.failures, []);
+  } finally {
+    probe.cleanup();
+  }
+});
+
 test('a composite device\'s detail lists its interfaces, and the split width is clamped', () => {
   const probe = boot();
   try {
