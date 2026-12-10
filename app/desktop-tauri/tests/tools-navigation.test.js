@@ -43,8 +43,16 @@ function fakeRailButton(action) {
 }
 
 function fakeButton() {
+  const classes = new Set();
   return {
+    classes,
     handlers: {},
+    classList: {
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      contains(name) { return classes.has(name); },
+      toggle(name, on) { if (on) classes.add(name); else classes.delete(name); },
+    },
     addEventListener(event, handler) { this.handlers[event] = handler; },
   };
 }
@@ -72,6 +80,8 @@ test('Tools shows the picker beside the last tool', async () => {
     // With no remembered tool, the first visit still needs the picker.
     await probe.call('runRailAction', 'tools');
     assert.equal(probe.read('state.activeTab'), 'home');
+    assert.equal(back.classes.has('hidden'), true,
+      'the All tools button stays out of the Home header');
     assert.equal(probe.read('state.toolsetBackVisible'), false,
       'there is no tool workspace to return from yet');
     assert.equal(drawer.classes.has('hidden'), false, 'the first visit opens the tool picker');
@@ -79,6 +89,8 @@ test('Tools shows the picker beside the last tool', async () => {
     // Choosing a tool changes the workspace and leaves the picker available.
     await probe.call('runRailAction', 'iperf');
     assert.equal(probe.read('state.activeTab'), 'iperf');
+    assert.equal(back.classes.has('hidden'), false,
+      'the All tools button appears beside the selected tool');
     assert.equal(probe.read('state.toolsetBackVisible'), true,
       'a tool picked from the tools drawer keeps the in-view button available');
     assert.equal(drawer.classes.has('hidden'), false, 'the tool picker stays beside the tool');
@@ -89,6 +101,8 @@ test('Tools shows the picker beside the last tool', async () => {
     // picker on the left and iPerf3 in the workspace.
     await probe.call('runRailAction', 'terminal');
     assert.equal(drawer.classes.has('hidden'), true, 'switching to Terminal closes the tool picker');
+    assert.equal(back.classes.has('hidden'), true,
+      'the All tools button is removed from the Terminal header');
     assert.equal(probe.read('state.toolsetBackVisible'), false,
       'leaving the tool workspace resets the in-view button');
     await probe.call('runRailAction', 'tools');
@@ -100,6 +114,8 @@ test('Tools shows the picker beside the last tool', async () => {
     await probe.call('runRailAction', 'tools');
     assert.equal(drawer.classes.has('hidden'), true);
     assert.equal(probe.read('state.activeTab'), 'iperf');
+    assert.equal(back.classes.has('hidden'), true,
+      'closing the Tools drawer also hides the in-view button');
     assert.equal(probe.read('state.toolsetBackVisible'), false,
       'closing the Tools drawer also hides the in-view button');
 
@@ -107,6 +123,7 @@ test('Tools shows the picker beside the last tool', async () => {
     await probe.call('runRailAction', 'tools');
     assert.equal(drawer.classes.has('hidden'), false);
     assert.equal(probe.read('state.toolsetBackVisible'), true);
+    assert.equal(back.classes.has('hidden'), false);
 
     // The in-view button is another explicit route to the picker.
     assert.equal(typeof back.handlers.click, 'function', 'All tools was never bound');
@@ -129,7 +146,7 @@ test('Tools shows the picker beside the last tool', async () => {
 });
 
 test('All tools stays hidden when a tool is opened outside the sidebar', async () => {
-  const { probe, drawer } = harness();
+  const { probe, drawer, back } = harness();
   try {
     await new Promise((resolve) => setTimeout(resolve, 60));
 
@@ -137,6 +154,7 @@ test('All tools stays hidden when a tool is opened outside the sidebar', async (
     assert.equal(probe.read('state.activeTab'), 'iperf');
     assert.equal(probe.read('state.toolsetBackVisible'), false,
       'a direct tool route must not show a way back to the picker');
+    assert.equal(back.classes.has('hidden'), true);
     assert.equal(drawer.classes.has('hidden'), true);
 
     // Opening the sidebar remains the explicit action that enables the button.

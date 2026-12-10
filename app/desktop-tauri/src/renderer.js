@@ -3749,6 +3749,7 @@ function showToolset() {
 
 function setToolsetBackVisible(visible) {
   state.toolsetBackVisible = Boolean(visible && TOOL_RAIL_ACTIONS.has(state.activeTab));
+  els.toolsetBackBtn?.classList.toggle('hidden', !state.toolsetBackVisible);
   if (els.workspace) {
     els.workspace.dataset.toolsetBack = state.toolsetBackVisible ? 'true' : 'false';
   }
