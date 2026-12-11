@@ -2728,7 +2728,6 @@ test('a newly created SSH session opens its terminal while connecting', () => {
     probe.sandbox.activateSessionTerminal = (sessionId) => { activated = sessionId; };
     probe.sandbox.refreshActiveSessionItemClass = () => {};
     probe.sandbox.updateFooterStatus = () => {};
-    probe.sandbox.updatePortLeds = () => {};
 
     probe.call('activateSessionById', 'ssh_new');
 
