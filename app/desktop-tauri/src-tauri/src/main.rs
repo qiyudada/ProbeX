@@ -175,6 +175,7 @@ fn run_desktop() {
             commands::desktop_read_clipboard_files,
             commands::desktop_read_clipboard_text,
             commands::desktop_stat_paths,
+            commands::desktop_open_device_properties,
             commands::desktop_start_drag,
             commands::desktop_stage_file,
             commands::desktop_window,

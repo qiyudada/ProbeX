@@ -742,7 +742,8 @@
   height: 100%;
 }
 
-.iperf-chart .iperf-axis-label {
+.iperf-chart .iperf-axis-label,
+.iperf-monitor-chart .iperf-axis-label {
   fill: var(--text-muted);
   font-family: var(--mono);
   font-size: 9px;

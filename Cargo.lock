@@ -4008,7 +4008,7 @@ dependencies = [
 
 [[package]]
 name = "probex-analysis"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "hex",
@@ -4026,13 +4026,14 @@ dependencies = [
 
 [[package]]
 name = "probex-api"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
  "chrono",
  "futures-util",
+ "hex",
  "http-body-util",
  "once_cell",
  "probex-analysis",
@@ -4047,6 +4048,7 @@ dependencies = [
  "russh",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -4056,7 +4058,7 @@ dependencies = [
 
 [[package]]
 name = "probex-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4076,7 +4078,7 @@ dependencies = [
 
 [[package]]
 name = "probex-desktop"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "axum",
  "bytes",
@@ -4103,7 +4105,7 @@ dependencies = [
 
 [[package]]
 name = "probex-device"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4130,7 +4132,7 @@ dependencies = [
 
 [[package]]
 name = "probex-domain"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4140,7 +4142,7 @@ dependencies = [
 
 [[package]]
 name = "probex-iperf"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -4161,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "probex-mcp"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4179,7 +4181,7 @@ dependencies = [
 
 [[package]]
 name = "probex-runtime"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4198,7 +4200,7 @@ dependencies = [
 
 [[package]]
 name = "probex-storage"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",

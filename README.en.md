@@ -49,7 +49,8 @@ data and raw captures are unchanged.
 
 When a debug UART also carries kernel logs, **Log Shield** is on by default. While a
 full-screen program such as `vi` or `less` owns the alternate screen, lines with Linux
-kernel timestamps or syslog markers are held out of the display so they cannot paint over
+kernel timestamps, syslog markers or wireless-driver telemetry fields are held out of the
+display so they cannot paint over
 the editor. The most recent held lines are replayed when the program exits. The shield affects display only;
 session captures and raw data remain complete. Ordinary shell output is left untouched,
 and clicking Log Shield turns the behavior off when live interference needs to be seen.
@@ -75,6 +76,14 @@ to follow the selected terminal. Browse and filter remote files, and watch byte 
 when the transfer size is known. Deletion, detected overwrites, and unverified upload
 destinations require confirmation. Listings can become stale, and an interrupted
 transfer can leave an incomplete destination; check it before retrying. FTP is unencrypted.
+
+**Editor** can also edit device files through a serial shell. Return to the shell prompt and
+exit `vi`, then enter an absolute path such as `/etc/config/wireless`. probeX reads the file
+with random framing and SHA-256, edits it locally, checks for device-side changes, writes a
+verified temporary file in the same directory, and atomically replaces the target. Serial
+commands, markers and upload data stay out of the terminal display, while the raw capture
+keeps receiving data. The limit is 128 KiB; the device must provide `sha256sum` and
+BusyBox-compatible `base64 -d`.
 
 SSH Explorer drag and drop works like VS Code: the folder under the pointer is the target
 (a file row means its folder, blank space means the browsed folder), the whole target

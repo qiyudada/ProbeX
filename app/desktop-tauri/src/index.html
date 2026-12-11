@@ -458,7 +458,7 @@
           <div class="header-toolbar" id="header-toolbar">
             <button type="button" class="icon-btn at-status-btn" id="at-status-pill" title="AT Panel Off" aria-label="AT Panel Off" aria-pressed="false"><svg class="icon"><use href="#i-usb-at"/></svg><span class="at-dot" aria-hidden="true"></span></button>
             <button type="button" id="terminal-timestamp-toggle" class="icon-btn" title="Show serial timestamps" aria-label="Show serial timestamps" aria-pressed="false"><svg class="icon"><use href="#i-clock"/></svg></button>
-            <button type="button" id="terminal-log-shield-toggle" class="icon-btn terminal-log-shield-btn is-active" title="Hold kernel logs while a full-screen terminal app is open" aria-label="Hold kernel logs while a full-screen terminal app is open" aria-pressed="true"><svg class="icon"><use href="#i-shield"/></svg><span id="terminal-log-shield-count" class="terminal-log-shield-count hidden" aria-hidden="true"></span></button>
+            <button type="button" id="terminal-log-shield-toggle" class="icon-btn terminal-log-shield-btn is-active" title="Hold background kernel and driver logs while a full-screen terminal app is open" aria-label="Hold background kernel and driver logs while a full-screen terminal app is open" aria-pressed="true"><svg class="icon"><use href="#i-shield"/></svg><span id="terminal-log-shield-count" class="terminal-log-shield-count hidden" aria-hidden="true"></span></button>
 
             <button id="decode-toggle" class="icon-btn" title="Toggle numeral decode (hover/select)" aria-label="Toggle numeral decode (hover/select)" aria-pressed="false"><svg class="icon"><use href="#i-swap"/></svg></button>
 
@@ -1291,11 +1291,20 @@
           </section>
 
           <section class="panel" data-panel="editor">
+            <div id="editor-open-bar" class="editor-open-bar">
+              <span class="editor-open-label">Serial file</span>
+              <select id="editor-serial-session" class="compact-select editor-serial-session" aria-label="Serial session for file editing">
+                <option value="">No connected serial session</option>
+              </select>
+              <input id="editor-serial-path" class="compact-input editor-serial-path" type="text" placeholder="/etc/config/wireless" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Device file path">
+              <button id="editor-serial-open" type="button" class="action-btn action-primary">Open over Serial</button>
+            </div>
             <div id="editor-stage" class="editor-stage">
               <div class="editor-body">
                 <div id="editor-empty" class="editor-empty">
                   <div class="editor-empty-title">Remote Text Editor</div>
                   <div class="editor-empty-copy">Double-click a file in the Explorer tree to open it here. Save writes changes back to the server over SFTP.</div>
+                  <div class="editor-empty-copy">Or open an absolute device path over a serial shell. Exit vi first; probeX reads the file, edits it locally, checks for changes, then writes it back through a verified temporary file.</div>
                   <div class="editor-empty-copy">Or drop a local log here (.log, .txt, or a capture's raw.bin / lines.jsonl) to view and search it read-only.</div>
                 </div>
                 <textarea id="editor-textarea" class="editor-textarea hidden" spellcheck="false" aria-label="File editor" wrap="off"></textarea>

@@ -298,7 +298,16 @@ async fn check_tunnel(ssh: &probex_device::protocols::ssh::SshSession, port: u16
     json!({ "status": status, "url": url })
 }
 
-pub async fn attach_config(State(state): State<ApiState>, Path(id): Path<String>) -> ApiResult {
+#[derive(serde::Deserialize)]
+pub struct AttachmentConfigQuery {
+    language: Option<String>,
+}
+
+pub async fn attach_config(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Query(query): Query<AttachmentConfigQuery>,
+) -> ApiResult {
     let attachment = state.service.attachment(&id).ok_or_else(|| {
         ApiError(ProbeXError::new(
             ErrorCode::AttachNotFound,
@@ -320,12 +329,13 @@ pub async fn attach_config(State(state): State<ApiState>, Path(id): Path<String>
             )));
         }
     };
+    let language = core_agent::GuideLanguage::from_code(query.language.as_deref().unwrap_or("en"));
     Ok(ok(json!({
         "ok": true,
         "attachment": attachment.public(),
         "config": config,
         "command": attachment.public()["command"],
-        "links": state.service.links(&attachment),
+        "links": state.service.links(&attachment, language),
         "remote": state.service.tunnel(&attachment),
     })))
 }

@@ -42,6 +42,14 @@ const SHIELDED_LOG_MAX_LINES = 500;
 const SHIELD_PARTIAL_TIMEOUT_MS = 300;
 const KERNEL_CONSOLE_LINE_PATTERN = /^(?:\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\]\s+)?(?:<[0-9]{1,3}>)?\s*\[\s*[0-9]+(?:\.[0-9]+)?\]\s+/;
 const SYSLOG_CONSOLE_LINE_PATTERN = /^(?:<[0-9]{1,3}>)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+[ 0-9]{2}\s+[0-9]{2}:[0-9]{2}:[0-9]{2}\s+\S+\s+(?:kern|user|daemon|syslog|auth|authpriv|mail|cron|local[0-7])[^:]*:/;
+// Some wireless drivers print telemetry as independent fragments rather than
+// kernel-prefixed lines. These fragments are especially destructive in vi
+// because they arrive without newlines and are painted into whatever cell is
+// current. Require a technical field before shielding, so normal config text and
+// the editor's status line stay visible.
+const DRIVER_TELEMETRY_FIELD_PATTERN = /\b[a-z][a-z0-9_]*(?:_count|_bytes|_pkts?|_packets?|time_per_xfer|awake_cnt)\s*=/g;
+const DRIVER_LOG_TOKEN_PATTERN = /\b(?:acs_exclude_dfs|is awake,?\s*awake_cnt|u(?:8|16|32|64)|s(?:8|16|32|64))\b/g;
+const DRIVER_LOG_TIMESTAMP_FRAGMENT_PATTERN = /\[\s*[0-9]{4,}(?:\.[0-9]+)?\s*[A-Za-z_]/;
 const ALT_SCREEN_MODE_PATTERN = /\x1b\[\?(?:47|1047|1049)([hl])/g;
 // Approximate budget at typical terminal widths, not a hard memory limit.
 const SCROLLBACK_MB_PER_LINE = 0.007;
@@ -321,7 +329,7 @@ function runAppShortcut(id) {
       openLineJumpBar(0);
       return true;
     case 'save':
-      if (!state.editor.open || state.editor.local) { return false; }
+      if (!state.editor.open || state.editor.backend === 'local') { return false; }
       void saveEditorFile();
       return true;
     case 'send-command':
@@ -971,6 +979,11 @@ const state = {
   atPanelVisible: false,
   terminalTimestamps: false,
   terminalLogShield: true,
+  serialFileTransfer: {
+    sessionId: '',
+    active: false,
+    until: 0,
+  },
   paletteOpen: false,
   paletteIndex: 0,
   xtermReady: false,
@@ -1146,6 +1159,7 @@ const state = {
   // Remote file editor
   editor: {
     open: false,
+    backend: '',
     path: '',
     target: null,
     requestId: 0,
@@ -1157,6 +1171,10 @@ const state = {
     local: false,
     localNote: '',
     localTitle: '',
+    serialSessionId: '',
+    serialNote: '',
+    serialHash: '',
+    serialSize: 0,
     // Lines and search state of the local log viewer.
     log: null,
   },
@@ -1589,6 +1607,10 @@ const els = {
   editorReloadBtn: document.getElementById('editor-reload-btn'),
   editorCloseBtn: document.getElementById('editor-close-btn'),
   editorStage: document.getElementById('editor-stage'),
+  editorOpenBar: document.getElementById('editor-open-bar'),
+  editorSerialSession: document.getElementById('editor-serial-session'),
+  editorSerialPath: document.getElementById('editor-serial-path'),
+  editorSerialOpenBtn: document.getElementById('editor-serial-open'),
   editorLogViewer: document.getElementById('editor-log-viewer'),
   editorLogScroll: document.getElementById('editor-log-scroll'),
   editorLogSpacer: document.getElementById('editor-log-spacer'),
@@ -3443,6 +3465,13 @@ function bindUi() {
   els.editorSaveBtn?.addEventListener('click', () => void saveEditorFile());
   els.editorReloadBtn?.addEventListener('click', () => void reloadEditorFile());
   els.editorCloseBtn?.addEventListener('click', closeEditor);
+  els.editorSerialOpenBtn?.addEventListener('click', () => void openSerialFileInEditor());
+  els.editorSerialPath?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      void openSerialFileInEditor();
+    }
+  });
   bindEditorDropZone();
   bindEditorLogViewer();
   els.editorTextarea?.addEventListener('input', markEditorDirty);
@@ -4736,6 +4765,19 @@ function fitAllTerminals() {
   scheduleLiveLineNumberRefresh();
 }
 
+// xterm needs its family as a JavaScript string rather than a CSS declaration.
+// Read the stylesheet's stack when available so terminal text cannot drift away
+// from the MiSans fallback used by the rest of the interface.
+function appFontStack(cssVariable, fallback) {
+  try {
+    const view = globalThis.getComputedStyle?.(document.documentElement);
+    const value = view?.getPropertyValue?.(cssVariable)?.trim?.();
+    return typeof value === 'string' && value ? value : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 /**
  * Builds one xterm instance and its slot.
  *
@@ -4770,7 +4812,7 @@ function createTerminalInstance(opts) {
     cursorBlink: true,
     convertEol: true,
     scrollback: terminalBufferCapacity(scrollback),
-    fontFamily: 'JetBrains Mono, Cascadia Code, Consolas, monospace',
+    fontFamily: appFontStack('--mono', 'JetBrains Mono, MiSans VF, Cascadia Code, Consolas, monospace'),
     fontSize: clampTerminalFontSize(state.profile?.settings?.fontSize),
     // DOM rows clip at the cell boundary; leave room for low glyphs such as _.
     lineHeight: 1.2,
@@ -5567,6 +5609,23 @@ function isKernelConsoleLogLine(text) {
   return KERNEL_CONSOLE_LINE_PATTERN.test(plain) || SYSLOG_CONSOLE_LINE_PATTERN.test(plain);
 }
 
+function driverLogFragmentScore(text) {
+  const plain = terminalPlainTextForKernelMatch(text);
+  let score = 0;
+  // One packet/byte/time field is already strong evidence. Count each field,
+  // but cap the contribution so a noisy line does not keep rescanning forever.
+  const fields = plain.match(DRIVER_TELEMETRY_FIELD_PATTERN) || [];
+  score += Math.min(6, fields.length * 2);
+  const tokens = plain.match(DRIVER_LOG_TOKEN_PATTERN) || [];
+  score += Math.min(4, tokens.length);
+  if (DRIVER_LOG_TIMESTAMP_FRAGMENT_PATTERN.test(plain)) { score += 1; }
+  return score;
+}
+
+function isDriverLogFragmentLine(text) {
+  return driverLogFragmentScore(text) >= 2;
+}
+
 function couldBecomeKernelConsoleLog(text) {
   const plain = terminalPlainTextForKernelMatch(text);
   if (!plain || plain.length > 80 || /[\r\n]/.test(plain)) { return false; }
@@ -5608,9 +5667,9 @@ function scheduleShieldedPendingFlush(sessionId, entry) {
 }
 
 /**
- * Removes complete kernel/syslog lines from the alternate-screen display and
- * keeps them for replay once the full-screen program exits. The bytes still
- * reached the session capture and automation before this point.
+ * Removes kernel/syslog lines and recognizable driver telemetry fragments from
+ * the alternate-screen display and keeps them for replay once the full-screen
+ * program exits. The bytes still reached capture and automation before this.
  */
 function shieldTerminalOutputForSession(sessionId, term, text) {
   const entry = terminalMap.get(sessionId);
@@ -5656,12 +5715,17 @@ function shieldTerminalOutputForSession(sessionId, term, text) {
     }
 
     const continuesHidden = shield.inKernelLine;
-    const matched = isKernelConsoleLogLine(line);
+    const kernelMatched = isKernelConsoleLogLine(line);
+    const driverMatched = !continuesHidden && isDriverLogFragmentLine(line);
+    const matched = continuesHidden || kernelMatched || driverMatched;
     if (continuesHidden || matched) {
       shielded = true;
       if (!continuesHidden) { shield.hiddenLines += 1; }
       stashShieldedTerminalLog(entry, line + ending);
-      shield.inKernelLine = ending === '';
+      // A kernel-prefixed line may continue in the next write. A bare driver
+      // telemetry fragment may not: the next write can already be vi redrawing,
+      // and holding that would hide the file the user is editing.
+      shield.inKernelLine = ending === '' && (continuesHidden || kernelMatched);
       shield.suppressLeadingLf = ending === '\r';
     } else if (!ending && couldBecomeKernelConsoleLog(line)) {
       shield.pending = line;
@@ -5699,7 +5763,7 @@ function releaseShieldedTerminalLogs(sessionId, term, { disabled = false } = {})
     ? 'Log Shield disabled'
     : 'Full-screen app closed';
   const tail = dropped ? ' Showing the most recent lines; the raw capture still has all bytes.' : '';
-  const notice = `${action}: replayed ${count} held kernel log line${count === 1 ? '' : 's'}.${tail}\r\n`;
+  const notice = `${action}: replayed ${count} held background log line${count === 1 ? '' : 's'}.${tail}\r\n`;
   const translated = window.probexI18n?.t?.(notice.trim()) ?? notice.trim();
   queueTerminalWrite(term, appTerminalNotice(`[probeX] ${translated}\r\n`), { monitor: false, raw: true });
   queueTerminalWrite(term, hidden, { monitor: true });
@@ -5722,9 +5786,9 @@ function syncTerminalLogShieldButton() {
   }
   const title = state.terminalLogShield
     ? (hidden > 0
-      ? `Holding ${hidden} kernel log line${hidden === 1 ? '' : 's'} while the full-screen app is open`
-      : 'Hold kernel logs while a full-screen terminal app is open')
-    : 'Kernel log shield off';
+      ? `Holding ${hidden} background log line${hidden === 1 ? '' : 's'} while the full-screen app is open`
+      : 'Hold background kernel and driver logs while a full-screen terminal app is open')
+    : 'Log Shield off';
   const translatedTitle = translate(title);
   button.title = translatedTitle;
   button.setAttribute('aria-label', translatedTitle);
@@ -5953,6 +6017,7 @@ async function _refreshSessionsInternal() {
     renderDrawerSessions(sessions);
     renderSessionControls(sessions);
     renderSendFileSelection();
+    renderSerialFileSessions();
     updateFooterStatus();
   } catch (error) {
     appendTerminal(`[app] refresh sessions failed: ${error.message}`);
@@ -6178,6 +6243,9 @@ async function sendCommand() {
   const sessionId = state.sessionId;
   if (!sessionId) {
     appendTerminal('[app] connect a serial session before sending.');
+    return;
+  }
+  if (state.serialFileTransfer.active && state.serialFileTransfer.sessionId === sessionId) {
     return;
   }
   const text = input?.value || '';
@@ -6933,6 +7001,7 @@ async function createMcpAttachment() {
     remoteHost: els.mcpAttachRemoteHost?.value,
     sshSessionId: els.mcpAttachSsh?.value === MANUAL_TUNNEL ? '' : els.mcpAttachSsh?.value,
     notes: Object.fromEntries(state.agentNotes),
+    language: window.probexI18n?.language || 'en',
   });
   if (els.mcpAttachCreate) {
     els.mcpAttachCreate.disabled = true;
@@ -7016,7 +7085,8 @@ async function extendMcpAttachment(attachId) {
 }
 
 async function fetchMcpAttachmentConfig(attachId) {
-  const result = await requestJson(`/api/mcp/attach/${encodeURIComponent(attachId)}/config`);
+  const language = encodeURIComponent(window.probexI18n?.language || 'en');
+  const result = await requestJson(`/api/mcp/attach/${encodeURIComponent(attachId)}/config?language=${language}`);
   showMcpAttachDraft({
     attachId,
     config: result.config,
@@ -9711,6 +9781,14 @@ function setAppLanguage(value, { persist = true } = {}) {
     renderUsbNodeDetail(state.usbTreeDetails.get(state.usbTreeSelected));
   }
   if (nsModal.ports?.length && nsModal.portList) renderModalPorts();
+  // Setup text comes from the core, so an open hand-over must be fetched again
+  // in the newly selected language rather than keeping the previous language's
+  // agent instructions on screen.
+  if (state.mcpAttachDraft?.attachId) {
+    void fetchMcpAttachmentConfig(state.mcpAttachDraft.attachId).catch((error) => {
+      setMcpAttachStatus(`Cannot refresh the setup text: ${error.message}`, 'error');
+    });
+  }
   if (persist) void saveProfile();
 }
 
@@ -12583,6 +12661,9 @@ async function handleSocketMessage(payload) {
     return;
   }
   if (payload.type === 'serial.data' && (payload.data || payload.bytes)) {
+    if (serialFileFrameSuppressed(payload.sessionId)) {
+      return;
+    }
     // An idle main panel adopts whichever session speaks first, which is how it
     // learns about a session it never saw created.
     if (!state.sessionId && payload.sessionId) {
@@ -16332,13 +16413,13 @@ function renderIperfMonitorChart(samples) {
   const grid = [0, 0.5, 1].map((f) => {
     const value = Math.round(yTop * f);
     return `<line x1="${pad.l}" x2="${width - pad.r}" y1="${y(value)}" y2="${y(value)}" stroke="rgba(140,160,180,0.15)"/>`
-      + `<text x="${pad.l - 4}" y="${y(value) + 3}" text-anchor="end" font-size="9" fill="#74879e">${value}%</text>`;
+      + `<text class="iperf-axis-label" x="${pad.l - 4}" y="${y(value) + 3}" text-anchor="end">${value}%</text>`;
   }).join('');
   const lines = series.map((line) => {
     const points = line.values.filter(([, v]) => Number.isFinite(v)).map(([t, v]) => `${x(t).toFixed(1)},${y(v).toFixed(1)}`);
     return points.length ? `<polyline fill="none" stroke="${line.color}" stroke-width="1.6" points="${points.join(' ')}"/>` : '';
   }).join('');
-  const axis = `<text x="${width - pad.r}" y="${height - 4}" text-anchor="end" font-size="9" fill="#74879e">${Math.round(maxT)}s</text>`;
+  const axis = `<text class="iperf-axis-label" x="${width - pad.r}" y="${height - 4}" text-anchor="end">${Math.round(maxT)}s</text>`;
   els.iperfMonitorChart.innerHTML = `<svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img">${grid}${lines}${axis}</svg>`;
   if (els.iperfMonitorLegend) {
     els.iperfMonitorLegend.innerHTML = series.map((line) => `<span class="iperf-legend-item"><span class="iperf-legend-swatch" style="background:${line.color}"></span>${escapeHtml(line.name)}</span>`).join('');
@@ -16821,6 +16902,41 @@ function usbNetChipsHtml(names) {
   }).join('');
 }
 
+// Windows nodes carry their PnP instance ID as their tree id. Device Manager's
+// supported DeviceProperties_RunDLL entry point accepts exactly that id, so a
+// double-click can open the device's own property sheet instead of merely
+// launching Device Manager and asking the reader to find it again.
+function usbWindowsDevicePropertiesTarget(nodeId) {
+  const onWindows = APP_PLATFORM === 'win32' || APP_PLATFORM === 'windows';
+  if (!onWindows || String(state.usbTree?.platform || '').toLowerCase() !== 'windows') return '';
+  const node = usbFindNode(state.usbTree, nodeId);
+  const id = String(node?.id || '');
+  // Synthetic host/port rows deliberately do not have an enumerator\instance
+  // id. Opening properties for those would merely produce a Device Manager
+  // error box, so leave their double-click as ordinary row selection.
+  return /^[^\\"\u0000-\u001f]+\\[^"\u0000-\u001f]+$/.test(id) ? id : '';
+}
+
+function usbWindowsDevicePropertiesHint(nodeId) {
+  return usbWindowsDevicePropertiesTarget(nodeId)
+    ? usbUiText('Double-click to open Windows device properties')
+    : '';
+}
+
+async function openUsbDeviceProperties(nodeId) {
+  const deviceId = usbWindowsDevicePropertiesTarget(nodeId);
+  const open = window.probexDesktop?.openDeviceProperties;
+  if (!deviceId || typeof open !== 'function') return false;
+  try {
+    await open.call(window.probexDesktop, deviceId);
+    return true;
+  } catch (error) {
+    const message = String(error?.message || error || 'Unknown error');
+    showEditorToast(`${usbUiText('Could not open Windows device properties:')} ${message}`, 'error');
+    return false;
+  }
+}
+
 // The topology as drawn, which is not the topology as enumerated. Two layers
 // of the raw tree carry no information a reader acts on, and together they
 // doubled the depth of every branch:
@@ -17277,8 +17393,10 @@ function usbDeviceCardHtml(entry) {
       + '</div>';
   }).join('');
 
+  const propertiesHint = usbWindowsDevicePropertiesHint(entry.id);
   return '<div class="usb-dev-card is-' + escapeHtml(entry.status || 'other') + (selected ? ' is-selected' : '') + '"'
-    + ' data-usb-node="' + escapeHtml(entry.id) + '" role="listitem">'
+    + ' data-usb-node="' + escapeHtml(entry.id) + '" role="listitem"'
+    + (propertiesHint ? ' title="' + escapeHtml(propertiesHint) + '"' : '') + '>'
     + '<div class="usb-dev-head">'
     + usbIconHtml(usbSummaryIconKey(entry))
     + '<span class="usb-dev-name">' + escapeHtml(usbDomText(entry.label || entry.id)) + '</span>'
@@ -17360,9 +17478,11 @@ function usbRowHtml(entry) {
   const toggleHtml = '<span class="usb-toggle' + (children.length ? '' : ' is-empty') + '"'
     + (children.length ? ' data-usb-toggle="' + escapeHtml(node.id) + '"' : '')
     + '>' + toggle + '</span>';
+  const propertiesHint = usbWindowsDevicePropertiesHint(node.id);
 
   return '<div class="usb-row is-kind-' + escapeHtml(node.kind) + (selected ? ' is-selected' : '') + (emptyPort ? ' is-dim' : '')
     + '" data-usb-node="' + escapeHtml(node.id) + '"'
+    + (propertiesHint ? ' title="' + escapeHtml(propertiesHint) + '"' : '')
     + ' role="treeitem" aria-selected="' + (selected ? 'true' : 'false') + '"'
     + (children.length ? ' aria-expanded="' + (expanded ? 'true' : 'false') + '"' : '') + '>'
     + usbGuidesHtml(entry)
@@ -17687,6 +17807,19 @@ function bindUsbTree() {
       return;
     }
     void selectUsbNode(nodeId);
+  });
+
+  els.usbTreeList?.addEventListener('dblclick', function (event) {
+    // The triangle and the explicit port buttons already have a primary action.
+    // A double-click elsewhere on a Windows PnP row opens that node's Device
+    // Manager property sheet.
+    if (event.target.closest('[data-usb-toggle], [data-usb-open], [data-usb-other-toggle]')) return;
+    const row = event.target.closest('[data-usb-node]');
+    if (!row) return;
+    const nodeId = row.getAttribute('data-usb-node');
+    if (!usbWindowsDevicePropertiesTarget(nodeId)) return;
+    event.preventDefault();
+    void openUsbDeviceProperties(nodeId);
   });
 
   // Open a session on one of a node's ports. Reuses the existing new-session
@@ -18109,6 +18242,29 @@ function appendTerminal(value, addNewline = true) {
   if (addNewline) { recordAppEvent(value); }
 }
 
+function beginSerialFileTransfer(sessionId) {
+  state.serialFileTransfer.sessionId = String(sessionId || '');
+  state.serialFileTransfer.active = true;
+  state.serialFileTransfer.until = 0;
+}
+
+function endSerialFileTransfer(sessionId) {
+  if (state.serialFileTransfer.sessionId !== String(sessionId || '')) { return; }
+  state.serialFileTransfer.active = false;
+  // The API can finish just before the WebSocket delivers the final echoed
+  // frame. Keep suppressing that session briefly so commands and upload chunks
+  // never flash into the terminal after the editor reports success.
+  state.serialFileTransfer.until = Date.now() + 1200;
+  if (els.editorCloseBtn) { els.editorCloseBtn.disabled = false; }
+}
+
+function serialFileFrameSuppressed(sessionId) {
+  const transfer = state.serialFileTransfer;
+  const id = String(sessionId || '');
+  return Boolean(id && transfer.sessionId === id
+    && (transfer.active || Date.now() < Number(transfer.until || 0)));
+}
+
 function recordAppEvent(value, sessionId = state.sessionId || '') {
   const event = ProbexAnalysis.appEventFromNotice(value, sessionId);
   if (!event) { return; }
@@ -18164,6 +18320,9 @@ const rawSendChains = new Map();
 async function sendRawData(text, targetSessionId) {
   const sessionId = targetSessionId || resolveActiveSessionId();
   if (!sessionId) {
+    return;
+  }
+  if (state.serialFileTransfer.active && state.serialFileTransfer.sessionId === sessionId) {
     return;
   }
   const previous = rawSendChains.get(sessionId);
@@ -21170,7 +21329,11 @@ async function requestJsonWithTimeout(pathname, options = {}, timeoutMs = 20000)
     });
     const payload = await response.json();
     if (!response.ok || payload.error) {
-      throw new Error(payload.error?.message || `HTTP ${response.status}`);
+      const error = new Error(payload.error?.message || `HTTP ${response.status}`);
+      error.code = payload.error?.code || '';
+      error.status = response.status;
+      error.details = payload.error?.details || null;
+      throw error;
     }
     return payload;
   } catch (error) {
@@ -22957,6 +23120,154 @@ function bindExplorerDropZone() {
 //  Remote File Editor
 // ═══════════════════════════════════════════════════════════════
 
+function serialFileSessions() {
+  return (state.sessionsCache || []).filter((session) => (
+    String(session.type || '').toLowerCase() === 'serial'
+    && String(session.state || '').toLowerCase() === 'connected'
+  ));
+}
+
+function renderSerialFileSessions() {
+  const select = els.editorSerialSession;
+  if (!select) return;
+  const sessions = serialFileSessions();
+  const previous = String(select.value || '');
+  const activeSerial = sessions.find((session) => session.sessionId === state.sessionId);
+  const selected = sessions.some((session) => session.sessionId === previous)
+    ? previous
+    : activeSerial?.sessionId || sessions[0]?.sessionId || '';
+  if (!sessions.length) {
+    select.innerHTML = '<option value="">No connected serial session</option>';
+    select.value = '';
+  } else {
+    select.innerHTML = sessions.map((session) => {
+      const label = sessionAliasFor(session) || session.port || session.sessionId;
+      const detail = session.port && label !== session.port ? ` · ${session.port}` : '';
+      return `<option value="${escapeHtml(session.sessionId)}">${escapeHtml(label + detail)}</option>`;
+    }).join('');
+    select.value = selected;
+  }
+  if (els.editorSerialOpenBtn) {
+    els.editorSerialOpenBtn.disabled = !sessions.length || state.editor.loading;
+  }
+}
+
+function serialShellPromptState(sessionId) {
+  const entry = terminalMap.get(sessionId);
+  const term = entry?.xterm;
+  const buffer = term?.buffer?.active;
+  if (!term || !buffer) {
+    return { ready: false, message: 'Open the serial terminal before editing a device file.' };
+  }
+  if (String(buffer.type || '').toLowerCase() === 'alternate') {
+    return { ready: false, message: 'Exit vi or another full-screen program before opening a serial file.' };
+  }
+  const rows = Math.max(1, Number(term.rows || 1));
+  const start = Math.max(0, Number(buffer.viewportY || buffer.baseY || 0));
+  const tail = [];
+  for (let row = start; row < start + rows && row < Number(buffer.length || 0); row += 1) {
+    const line = buffer.getLine?.(row);
+    const text = line?.translateToString?.(true) || '';
+    if (text.trim()) tail.push(text.trimEnd());
+  }
+  const last = tail.at(-1) || '';
+  if (!/[#$]\s*$/.test(last)) {
+    return { ready: false, message: 'Return to the device shell prompt (# or $) before opening or saving a serial file.' };
+  }
+  return { ready: true, message: '' };
+}
+
+function serialEditorErrorMessage(err) {
+  const code = String(err?.code || '');
+  const message = String(err?.message || err || '');
+  if (code === 'SERIAL_FILE_CONFLICT') {
+    return 'The device file changed after it was opened. Reload it before saving; your local edits are still here.';
+  }
+  if (code === 'SERIAL_FILE_CORRUPTED' || code === 'SERIAL_FILE_TRUNCATED') {
+    return 'The serial transfer was interrupted by device output. Retry when the log stream is quieter.';
+  }
+  if (code === 'SERIAL_FILE_NO_SHA256' || code === 'SERIAL_FILE_NO_BASE64') {
+    return message;
+  }
+  return message || 'Serial file operation failed.';
+}
+
+async function loadSerialFileIntoEditor(sessionId, pathValue) {
+  const requestId = ++state.editor.requestId;
+  state.editor.open = true;
+  state.editor.backend = 'serial';
+  state.editor.local = false;
+  state.editor.localNote = '';
+  state.editor.log = null;
+  state.editor.path = pathValue;
+  state.editor.target = null;
+  state.editor.serialSessionId = sessionId;
+  state.editor.serialHash = '';
+  state.editor.serialSize = 0;
+  state.editor.serialNote = '';
+  state.editor.content = '';
+  state.editor.savedContent = '';
+  state.editor.dirty = false;
+  state.editor.loading = true;
+  if (els.editorTextarea) els.editorTextarea.value = '';
+  setActiveTab('editor');
+  beginSerialFileTransfer(sessionId);
+  renderEditorChrome();
+  try {
+    const result = await requestJsonWithTimeout(
+      `/api/serial/${encodeURIComponent(sessionId)}/file/read`,
+      {
+        method: 'POST',
+        body: { path: pathValue },
+        timeoutMessage: 'Serial file read timed out. Return to the shell prompt and retry.',
+      },
+      30000,
+    );
+    if (requestId !== state.editor.requestId) return;
+    state.editor.content = String(result.content ?? '');
+    state.editor.savedContent = state.editor.content;
+    state.editor.serialHash = String(result.hash || '');
+    state.editor.serialSize = Number(result.size) || 0;
+    state.editor.serialNote = `Serial · ${state.editor.content.split(/\r\n|\r|\n/).length.toLocaleString('en-US')} lines · ${formatEditorBytes(state.editor.serialSize)}`;
+    if (els.editorTextarea) els.editorTextarea.value = state.editor.content;
+    state.editor.loading = false;
+    renderEditorChrome();
+    els.editorTextarea?.focus?.();
+  } catch (err) {
+    if (requestId !== state.editor.requestId) return;
+    state.editor.loading = false;
+    state.editor.open = false;
+    state.editor.backend = '';
+    state.editor.path = '';
+    state.editor.serialSessionId = '';
+    renderEditorChrome(`Open failed: ${serialEditorErrorMessage(err)}`);
+  } finally {
+    endSerialFileTransfer(sessionId);
+  }
+}
+
+async function openSerialFileInEditor() {
+  const sessionId = String(els.editorSerialSession?.value || state.sessionId || '');
+  const pathValue = String(els.editorSerialPath?.value || '').trim();
+  if (!sessionId) {
+    renderEditorChrome('Select a connected serial session.');
+    return;
+  }
+  if (!pathValue.startsWith('/')) {
+    renderEditorChrome('Enter an absolute device path, for example /etc/config/wireless.');
+    return;
+  }
+  if (state.editor.open && state.editor.dirty && !confirm(`Discard unsaved changes to ${state.editor.path}?`)) {
+    return;
+  }
+  const prompt = serialShellPromptState(sessionId);
+  if (!prompt.ready) {
+    renderEditorChrome(prompt.message);
+    return;
+  }
+  await loadSerialFileIntoEditor(sessionId, pathValue);
+}
+
 function editorBuildBody() {
   return { proto: 'sftp', body: { ...(state.editor.target || {}) } };
 }
@@ -22977,7 +23288,9 @@ function renderEditorChrome(note = '') {
     else if (!state.editor.open) status = '';
     else if (state.editor.local) status = state.editor.localNote || 'Read-only local file';
     else if (state.editor.dirty) status = 'Unsaved changes';
-    else status = 'Saved';
+    else status = state.editor.backend === 'serial'
+      ? state.editor.serialNote || 'Saved on device'
+      : 'Saved';
   }
   if (els.editorStatus) {
     els.editorStatus.textContent = status;
@@ -22988,11 +23301,22 @@ function renderEditorChrome(note = '') {
   const remoteActionsOff = !state.editor.open || state.editor.loading || state.editor.local;
   if (els.editorSaveBtn) els.editorSaveBtn.disabled = remoteActionsOff;
   if (els.editorReloadBtn) els.editorReloadBtn.disabled = remoteActionsOff;
+  if (els.editorReloadBtn) {
+    const title = state.editor.backend === 'serial' ? 'Reload from device' : 'Reload from server';
+    els.editorReloadBtn.title = title;
+    els.editorReloadBtn.setAttribute('aria-label', title);
+  }
+  if (els.editorCloseBtn) {
+    els.editorCloseBtn.disabled = state.serialFileTransfer.active
+      && state.serialFileTransfer.sessionId === state.editor.serialSessionId;
+  }
   const hasContent = state.editor.open && !state.editor.loading;
   const showViewer = hasContent && state.editor.local;
   if (els.editorEmpty) els.editorEmpty.classList.toggle('hidden', hasContent);
   if (els.editorTextarea) els.editorTextarea.classList.toggle('hidden', !hasContent || showViewer);
   if (els.editorLogViewer) els.editorLogViewer.classList.toggle('hidden', !showViewer);
+  els.editorOpenBar?.classList.toggle('hidden', state.editor.open);
+  renderSerialFileSessions();
   if (showViewer) renderEditorLogRows();
 }
 
@@ -23016,8 +23340,13 @@ async function openFileInEditor(remotePath, targetOverride = null) {
   }
   const requestId = ++state.editor.requestId;
   state.editor.open = true;
+  state.editor.backend = 'sftp';
   state.editor.local = false;
   state.editor.localNote = '';
+  state.editor.serialSessionId = '';
+  state.editor.serialNote = '';
+  state.editor.serialHash = '';
+  state.editor.serialSize = 0;
   state.editor.log = null;
   state.editor.path = pathValue;
   state.editor.target = { ...target.body };
@@ -23155,8 +23484,13 @@ async function openLocalFileInEditor(file) {
   const name = String(file.name || 'dropped file');
   const size = Number(file.size) || 0;
   state.editor.open = true;
+  state.editor.backend = 'local';
   state.editor.local = true;
   state.editor.localNote = '';
+  state.editor.serialSessionId = '';
+  state.editor.serialNote = '';
+  state.editor.serialHash = '';
+  state.editor.serialSize = 0;
   state.editor.localTitle = `Local file: ${name} (${formatEditorBytes(size)})`;
   state.editor.path = name;
   state.editor.target = null;
@@ -23171,6 +23505,7 @@ async function openLocalFileInEditor(file) {
   const fail = (message) => {
     state.editor.loading = false;
     state.editor.open = false;
+    state.editor.backend = '';
     state.editor.local = false;
     state.editor.path = '';
     state.editor.log = emptyEditorLog();
@@ -23455,8 +23790,13 @@ function closeEditor() {
   }
   state.editor.open = false;
   state.editor.requestId++;
+  state.editor.backend = '';
   state.editor.local = false;
   state.editor.localNote = '';
+  state.editor.serialSessionId = '';
+  state.editor.serialNote = '';
+  state.editor.serialHash = '';
+  state.editor.serialSize = 0;
   state.editor.log = null;
   state.editor.path = '';
   state.editor.target = null;
@@ -23474,6 +23814,52 @@ async function saveEditorFile() {
   if (!pathValue) return;
   const requestId = state.editor.requestId;
   state.editor.content = els.editorTextarea ? els.editorTextarea.value : '';
+  if (state.editor.backend === 'serial') {
+    const sessionId = state.editor.serialSessionId;
+    if (!sessionId) {
+      renderEditorChrome('The serial session for this file is no longer available.');
+      return;
+    }
+    const prompt = serialShellPromptState(sessionId);
+    if (!prompt.ready) {
+      renderEditorChrome(prompt.message);
+      return;
+    }
+    state.editor.loading = true;
+    beginSerialFileTransfer(sessionId);
+    renderEditorChrome('Saving to device…');
+    try {
+      const result = await requestJsonWithTimeout(
+        `/api/serial/${encodeURIComponent(sessionId)}/file/write`,
+        {
+          method: 'POST',
+          body: {
+            path: pathValue,
+            content: state.editor.content,
+            hash: state.editor.serialHash,
+            size: state.editor.serialSize,
+          },
+          timeoutMessage: 'Serial file save timed out. Reload the device file before trying again.',
+        },
+        100000,
+      );
+      if (requestId !== state.editor.requestId) return;
+      state.editor.savedContent = state.editor.content;
+      state.editor.serialHash = String(result.hash || '');
+      state.editor.serialSize = Number(result.size) || state.editor.content.length;
+      state.editor.serialNote = `Serial · ${state.editor.content.split(/\r\n|\r|\n/).length.toLocaleString('en-US')} lines · ${formatEditorBytes(state.editor.serialSize)}`;
+      state.editor.dirty = false;
+      state.editor.loading = false;
+      renderEditorChrome();
+    } catch (err) {
+      if (requestId !== state.editor.requestId) return;
+      state.editor.loading = false;
+      renderEditorChrome(`Save failed: ${serialEditorErrorMessage(err)}`);
+    } finally {
+      endSerialFileTransfer(sessionId);
+    }
+    return;
+  }
   const { proto, body } = editorBuildBody();
   if (proto !== 'sftp' || !body.host) {
     renderEditorChrome('No SSH/SFTP target configured.');
@@ -23502,10 +23888,21 @@ async function reloadEditorFile() {
   if (state.editor.dirty) {
     if (!confirm(`Discard unsaved changes to ${state.editor.path}?`)) return;
   }
+  if (state.editor.backend === 'serial') {
+    const sessionId = state.editor.serialSessionId;
+    const prompt = serialShellPromptState(sessionId);
+    if (!prompt.ready) {
+      renderEditorChrome(prompt.message);
+      return;
+    }
+    await loadSerialFileIntoEditor(sessionId, state.editor.path);
+    return;
+  }
   await openFileInEditor(state.editor.path, editorBuildBody());
 }
 
 function editorErrorMessage(err) {
+  if (String(err?.code || '').startsWith('SERIAL_FILE_')) return serialEditorErrorMessage(err);
   const message = String(err?.message || err || '');
   if (/timed out|timeout/i.test(message)) return 'SFTP operation timed out.';
   if (/permission denied|authentication|password|publickey|batchmode/i.test(message)) {

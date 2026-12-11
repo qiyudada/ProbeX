@@ -396,7 +396,7 @@ test('alternate-screen log shield holds only kernel console lines and replays af
     state.activeTerminalKey = 'shielded-vi';
   `);
   probe.call('releaseShieldedTerminalLogs', 'shielded-vi', probe.read("terminalMap.get('shielded-vi').xterm"));
-  assert.match(writes[0], /replayed 3 held kernel log lines/);
+  assert.match(writes[0], /replayed 3 held background log lines/);
   assert.match(writes[1], /ath10k/);
   assert.match(writes[1], /cfg80211/);
   assert.equal(probe.read("terminalMap.get('shielded-vi').shieldState.hiddenLines"), 0);
@@ -417,6 +417,38 @@ test('the alternate-screen log shield leaves normal terminal output untouched', 
   assert.equal(probe.call('nextTerminalAlternateScreenState', false, '\x1b[?1049h'), true);
   assert.equal(probe.call('nextTerminalAlternateScreenState', true, '\x1b[?1049l'), false);
   assert.equal(probe.call('isKernelConsoleLogLine', 'Jan  1 12:00:00 OpenWrt kern.warn: radio reset'), true);
+});
+
+test('the log shield catches wireless telemetry fragments without hiding config or vi status', async (t) => {
+  const probe = await boot();
+  t.after(() => probe.cleanup());
+  probe.read("terminalMap.set('driver-vi', { xterm: {}, text: '', shieldState: null });");
+  const altTerm = { buffer: { active: { type: 'alternate' } } };
+  const config = [
+    "config wifi-device 'radio0'",
+    "\toption type 'mac80211'",
+    "\toption path 'platform/soc/soc:ap-ahb/22220000.sdio/mmc_host/mmc2/mmc2:0001/mmc",
+    "- wireless 1/52 1%",
+    '',
+  ].join('\r\n');
+
+  const visible = probe.call('shieldTerminalOutputForSession', 'driver-vi', altTerm, config);
+  assert.equal(visible.displayText, config);
+  assert.equal(probe.read("terminalMap.get('driver-vi').shieldState.hiddenLines"), 0);
+
+  const telemetry = '                           cket_count= 0; ul dl_rx_bytes= 0; u32 dl_sent_packet_count=0; l_sent_failed_packet_count= 0; ul min_time_per_xfer= 0(ns);';
+  const hidden = probe.call('shieldTerminalOutputForSession', 'driver-vi', altTerm, telemetry);
+  assert.equal(hidden.displayText, '');
+  assert.equal(probe.read("terminalMap.get('driver-vi').shieldState.hiddenLines"), 1);
+
+  const awake = '[65557.4acs_exclude_dfs \'1\'  is awake, awake_cnt = 8381';
+  const hiddenAwake = probe.call('shieldTerminalOutputForSession', 'driver-vi', altTerm, awake);
+  assert.equal(hiddenAwake.displayText, '');
+  assert.equal(probe.read("terminalMap.get('driver-vi').shieldState.hiddenLines"), 2);
+
+  const nextViWrite = "config wifi-device 'radio1'\r\n\toption type 'mac80211'\r\n";
+  const afterTelemetry = probe.call('shieldTerminalOutputForSession', 'driver-vi', altTerm, nextViWrite);
+  assert.equal(afterTelemetry.displayText, nextViWrite, 'a partial telemetry fragment must not hold the next vi write');
 });
 
 test('turning Log Shield off releases both a held line and an unfinished candidate', async (t) => {
@@ -492,5 +524,5 @@ test('the compact Log Shield button shows its held count inside the same icon bo
   assert.equal(classes.has('count:hidden'), false);
   assert.equal(classes.has('is-active'), true);
   assert.equal(attributes['aria-pressed'], 'true');
-  assert.match(button.title, /Holding 23 kernel log lines/);
+  assert.match(button.title, /Holding 23 background log lines/);
 });

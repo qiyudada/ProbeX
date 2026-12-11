@@ -62,10 +62,18 @@ test('exposes the probexDesktop contract the renderer reads', () => {
   assert.equal(bridge.hasCustomTitleBar, true);
   assert.equal(bridge.versions.core, 'Rust core 9.9.9');
   for (const fn of ['showOpenDialog', 'showSaveDialog', 'readClipboardFiles', 'readClipboardText', 'startDrag',
-    'statPaths', 'minimizeWindow', 'toggleMaximizeWindow', 'closeWindow', 'isWindowMaximized', 'toggleFullScreen',
+    'statPaths', 'openDeviceProperties', 'minimizeWindow', 'toggleMaximizeWindow', 'closeWindow', 'isWindowMaximized', 'toggleFullScreen',
     'toggleDevTools', 'quitApp', 'onWindowStateChange', 'getPathForFile', 'stageDroppedFiles']) {
     assert.equal(typeof bridge[fn], 'function', fn);
   }
+});
+
+test('Windows device properties go through the narrow native command', async () => {
+  const { window, calls } = loadBridge();
+  const deviceId = 'USB\\VID_2C7C&PID_6005&MI_02\\6&1b2c3d4&0&0002';
+  await window.probexDesktop.openDeviceProperties(deviceId);
+  const call = calls.find((item) => item.cmd === 'desktop_open_device_properties');
+  assert.equal(call.args.deviceId, deviceId);
 });
 
 test('api fetches go over IPC and stream the body back', async () => {

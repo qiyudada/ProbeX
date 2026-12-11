@@ -11,12 +11,12 @@
 //! its attachment: its sessions, its access level, its expiry.
 
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Extension;
 use probex_mcp::{McpServer, SessionRouting, SessionTarget};
-use probex_runtime::agent::{agent_guide, Attachment};
+use probex_runtime::agent::{agent_guide, Attachment, GuideLanguage};
 use probex_runtime::Caller;
 use serde_json::{json, Value};
 
@@ -56,10 +56,16 @@ fn base_url(headers: &HeaderMap, fallback_port: u16) -> String {
 }
 
 /// `GET /agent/<token>`
+#[derive(serde::Deserialize)]
+pub struct GuideQuery {
+    lang: Option<String>,
+}
+
 pub async fn guide(
     State(state): State<ApiState>,
     Extension(caller): Extension<Caller>,
     headers: HeaderMap,
+    Query(query): Query<GuideQuery>,
 ) -> Response {
     let Some(attachment) = attachment_of(caller) else {
         return plain(
@@ -75,7 +81,12 @@ pub async fn guide(
     plain(
         StatusCode::OK,
         "text/markdown; charset=utf-8",
-        agent_guide(&attachment, &base_url(&headers, fallback_port), &sessions),
+        agent_guide(
+            &attachment,
+            &base_url(&headers, fallback_port),
+            &sessions,
+            GuideLanguage::from_code(query.lang.as_deref().unwrap_or("en")),
+        ),
     )
 }
 

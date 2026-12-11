@@ -42,6 +42,8 @@ test('messages with runtime values are translated through patterns, dialogs incl
   assert.equal(i18n.t('Markers 12'), '标记 12');
   assert.equal(i18n.t('Delete 3 items? Folders are removed with everything inside them.'),
     '删除 3 项？文件夹及其中的所有内容都将被删除。');
+  assert.equal(i18n.t('Paste this into the agent; it connects itself'), '粘贴到智能体；它会自行连接');
+  assert.equal(i18n.t('Alternative: register the MCP server yourself'), '替代方式：自行注册 MCP 服务器');
   window.confirm('Discard unsaved changes to /etc/hosts?');
   assert.deepEqual(asked, ['放弃对 /etc/hosts 的未保存更改？']);
 });

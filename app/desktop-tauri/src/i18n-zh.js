@@ -277,6 +277,8 @@ window.probexI18nZh = {
   "Display name": "显示名称",
   "Double-click": "双击",
   "Double-click a file in the Explorer tree to open it here. Save writes changes back to the server over SFTP.": "在资源管理器树中双击文件即可在此打开。保存时将通过 SFTP 把更改写回服务器。",
+  "Double-click to open Windows device properties": "双击打开 Windows 设备属性",
+  "Could not open Windows device properties:": "无法打开 Windows 设备属性：",
   "Download": "下载",
   "Download .md": "下载 .md",
   "Download This Folder…": "下载此文件夹…",
@@ -630,6 +632,7 @@ window.probexI18nZh = {
   "Paste iperf3 -J or --json-stream output here…": "在此粘贴 iperf3 -J 或 --json-stream 输出…",
   "Paste iperf3 JSON output first.": "请先粘贴 iperf3 JSON 输出。",
   "Paste the hand-over text into the agent: it connects itself, nothing to configure on its side. The text carries an access token that works only for the ticked ports and stops working when revoked or expired. This is cleared when you authorise again or revoke; use “Setup” below to show it again.": "将交接文本粘贴到代理中：它会自行连接，代理端无需任何配置。该文本包含一个访问令牌，仅对已勾选的端口有效，撤销或过期后即失效。重新授权或撤销时此内容会被清除；可使用下方的“设置”再次显示。",
+  "Paste this into the agent; it connects itself": "粘贴到智能体；它会自行连接",
   "Paused": "已暂停",
   "Peak interval": "峰值区间",
   "Peer": "对端",
@@ -1124,6 +1127,14 @@ Object.assign(window.probexI18nZh, {
   "Error:": "错误：",
 });
 
+Object.assign(window.probexI18nZh, {
+  "On Windows, open the SSH reverse tunnel (once; skip if already done)": "在 Windows 上打开 SSH 反向隧道（仅需一次；已完成可跳过）",
+  "Send this sentence to the agent (it reads the link and follows it)": "把这句话发给智能体（它会读取链接并照做）",
+  "Alternative: register the MCP server yourself": "替代方式：自行注册 MCP 服务器",
+  "Or start Claude Code here with the stdio command": "或者在此处用 stdio 命令启动 Claude Code",
+  "Check the tunnel on Linux (optional)": "在 Linux 上检查隧道（可选）",
+});
+
 // Messages that embed runtime values. Matched against the whole
 // whitespace-collapsed string after an exact lookup misses.
 window.probexI18nZhPatterns = [
@@ -1147,6 +1158,7 @@ window.probexI18nZhPatterns = [
   [/^No serial ports detected\.$/, '未检测到串口。'],
   [/^Markers (\d+)$/, '标记 $1'],
   [/^MCP info unavailable: (.*)$/, 'MCP 信息不可用：$1'],
+  [/^Cannot refresh the setup text: (.*)$/, '无法刷新设置文本：$1'],
   [/^([\d,]+) lines$/, '$1 行'],
   [/^Read-only · first (\S+ \S+) of (\S+ \S+)(.*)$/, '只读 · 仅加载前 $1（共 $2）$3'],
   [/^Read-only · ([\d,]+) lines(.*)$/, '只读 · $1 行$2'],
@@ -1215,8 +1227,8 @@ Object.assign(window.probexI18nZh, {
   "Record every byte received from now until you stop, regardless of the terminal buffer": "从现在起录制收到的每个字节直到停止，不受终端缓冲区限制",
   "The port dropped; the capture resumes into the same file when it reconnects.": "端口已断开；重新连接后会继续写入同一个文件。",
   "Log Shield": "日志防护",
-  "Hold kernel logs while a full-screen terminal app is open": "全屏终端程序运行时暂存内核日志",
-  "Kernel log shield off": "内核日志防护已关闭",
+  "Hold background kernel and driver logs while a full-screen terminal app is open": "全屏终端程序运行时暂存内核及驱动后台日志",
+  "Log Shield off": "日志防护已关闭",
   "Log Shield disabled": "日志防护已关闭",
   "Full-screen app closed": "全屏程序已关闭",
 });
@@ -1296,10 +1308,30 @@ Object.assign(window.probexI18nZh, {
   "This platform does not provide raw descriptors.": "此平台不提供原始描述符。",
   "Unrecognized descriptor type; showing raw bytes only.": "未识别的描述符类型，仅显示原始字节。",
 });
+Object.assign(window.probexI18nZh, {
+  "Serial file": "串口文件",
+  "Serial session for file editing": "用于文件编辑的串口会话",
+  "Device file path": "设备文件路径",
+  "Open over Serial": "通过串口打开",
+  "No connected serial session": "没有已连接的串口会话",
+  "Saving to device…": "正在保存到设备…",
+  "Saved on device": "已保存到设备",
+  "Reload from device": "从设备重新加载",
+  "Or open an absolute device path over a serial shell. Exit vi first; probeX reads the file, edits it locally, checks for changes, then writes it back through a verified temporary file.": "也可以通过串口 shell 打开绝对路径。请先退出 vi；probeX 会读取文件、在本地编辑、检查设备文件是否变化，再通过已校验的临时文件写回。",
+  "Open the serial terminal before editing a device file.": "编辑设备文件前请先打开串口终端。",
+  "Exit vi or another full-screen program before opening a serial file.": "打开串口文件前请先退出 vi 或其他全屏程序。",
+  "Return to the device shell prompt (# or $) before opening or saving a serial file.": "打开或保存串口文件前，请先回到设备 shell 提示符（# 或 $）。",
+  "The device file changed after it was opened. Reload it before saving; your local edits are still here.": "设备文件在打开后已发生变化。请先重新加载再保存；当前本地编辑内容仍然保留。",
+  "The serial transfer was interrupted by device output. Retry when the log stream is quieter.": "串口传输被设备输出干扰。请在日志较安静时重试。",
+  "Select a connected serial session.": "请选择一个已连接的串口会话。",
+  "Enter an absolute device path, for example /etc/config/wireless.": "请输入设备上的绝对路径，例如 /etc/config/wireless。",
+  "The serial session for this file is no longer available.": "此文件使用的串口会话已不可用。",
+});
 window.probexI18nZhPatterns.push([/^(\d+) reconnects?$/, '重连 $1 次']);
+window.probexI18nZhPatterns.push([/^Serial · (.+) lines · (.+)$/, '串口 · $1 行 · $2']);
 window.probexI18nZhPatterns.push([/^Log Shield (\d+)$/, '日志防护 $1']);
-window.probexI18nZhPatterns.push([/^Holding (\d+) kernel log line(?:s)? while the full-screen app is open$/, '全屏程序运行期间已暂存 $1 行内核日志']);
-window.probexI18nZhPatterns.push([/^Log Shield disabled: replayed (\d+) held kernel log line(?:s)?\. Showing the most recent lines; the raw capture still has all bytes\.$/, '日志防护已关闭：已补回最近 $1 行暂存的内核日志；原始捕获仍保留全部字节。']);
-window.probexI18nZhPatterns.push([/^Log Shield disabled: replayed (\d+) held kernel log line(?:s)?\.$/, '日志防护已关闭：已补回 $1 行暂存的内核日志。']);
-window.probexI18nZhPatterns.push([/^Full-screen app closed: replayed (\d+) held kernel log line(?:s)?\. Showing the most recent lines; the raw capture still has all bytes\.$/, '全屏程序已关闭：已补回最近 $1 行暂存的内核日志；原始捕获仍保留全部字节。']);
-window.probexI18nZhPatterns.push([/^Full-screen app closed: replayed (\d+) held kernel log line(?:s)?\.$/, '全屏程序已关闭：已补回 $1 行暂存的内核日志。']);
+window.probexI18nZhPatterns.push([/^Holding (\d+) background log line(?:s)? while the full-screen app is open$/, '全屏程序运行期间已暂存 $1 行后台日志']);
+window.probexI18nZhPatterns.push([/^Log Shield disabled: replayed (\d+) held background log line(?:s)?\. Showing the most recent lines; the raw capture still has all bytes\.$/, '日志防护已关闭：已补回最近 $1 行暂存的后台日志；原始捕获仍保留全部字节。']);
+window.probexI18nZhPatterns.push([/^Log Shield disabled: replayed (\d+) held background log line(?:s)?\.$/, '日志防护已关闭：已补回 $1 行暂存的后台日志。']);
+window.probexI18nZhPatterns.push([/^Full-screen app closed: replayed (\d+) held background log line(?:s)?\. Showing the most recent lines; the raw capture still has all bytes\.$/, '全屏程序已关闭：已补回最近 $1 行暂存的后台日志；原始捕获仍保留全部字节。']);
+window.probexI18nZhPatterns.push([/^Full-screen app closed: replayed (\d+) held background log line(?:s)?\.$/, '全屏程序已关闭：已补回 $1 行暂存的后台日志。']);

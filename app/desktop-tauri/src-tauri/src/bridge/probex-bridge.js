@@ -278,6 +278,7 @@
     readClipboardText: () => invoke('desktop_read_clipboard_text'),
     startDrag: (options) => invoke('desktop_start_drag', { files: (options && options.files) || [] }),
     statPaths: (paths) => invoke('desktop_stat_paths', { paths: paths || [] }),
+    openDeviceProperties: (deviceId) => invoke('desktop_open_device_properties', { deviceId: String(deviceId || '') }),
     minimizeWindow: () => invoke('desktop_window', { op: 'minimize' }),
     toggleMaximizeWindow: () => invoke('desktop_window', { op: 'toggleMaximize' }),
     closeWindow: () => invoke('desktop_window', { op: 'close' }),

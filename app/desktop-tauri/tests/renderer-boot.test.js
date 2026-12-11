@@ -195,6 +195,7 @@ const BOUND_CONTROLS = [
   'setting-scrollback', 'setting-recording-max-mb', 'setting-terminal-font-size',
   'terminal-font-minus', 'terminal-font-plus',
   'setting-track-window', 'setting-track-report-dir',
+  'editor-serial-open', 'editor-serial-path',
   'config-export-btn', 'config-import-btn',
   'mcp-copy-btn', 'mcp-write-btn', 'open-data-dir-btn', 'open-exports-dir-btn',
   'highlight-add-rule', 'highlight-collapse-btn', 'editor-detect-btn', 'editor-test-btn',

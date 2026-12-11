@@ -717,16 +717,53 @@ pub fn endpoint_port(endpoint: &str) -> Option<u16> {
 /// attachment's scoped token in the path, so they are as sensitive as the
 /// token: loopback only, expiring, revocable, and never accepted for the
 /// master token.
-pub fn agent_links(token: &str, port: u16) -> Value {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuideLanguage {
+    En,
+    Zh,
+}
+
+impl GuideLanguage {
+    pub fn from_code(value: &str) -> Self {
+        let value = value.trim().to_ascii_lowercase();
+        if value == "zh" || value.starts_with("zh-") {
+            Self::Zh
+        } else {
+            Self::En
+        }
+    }
+
+    pub fn from_value(value: Option<&Value>) -> Self {
+        value
+            .and_then(Value::as_str)
+            .map(Self::from_code)
+            .unwrap_or(Self::En)
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Zh => "zh",
+        }
+    }
+}
+
+pub fn agent_links(token: &str, port: u16, language: GuideLanguage) -> Value {
     let base = format!("http://127.0.0.1:{port}");
-    let guide = format!("{base}/agent/{token}");
+    let guide = format!("{base}/agent/{token}?lang={}", language.code());
     let mcp = format!("{base}/mcp/{token}");
+    let prompt = match language {
+        GuideLanguage::En => format!(
+            "I have authorised you to operate serial ports through probeX. Read {guide} first for instructions, then follow my requests."
+        ),
+        GuideLanguage::Zh => format!(
+            "我已授权你通过 probeX 操作串口。请先读取 {guide} 获取说明，然后按我接下来的要求操作。"
+        ),
+    };
     json!({
         "guideUrl": guide,
         "mcpUrl": mcp,
-        "prompt": format!(
-            "我已授权你通过 probeX 操作串口。请先读取 {guide} 获取说明，然后按我接下来的要求操作。"
-        ),
+        "prompt": prompt,
         "mcpAddCommand": format!("claude mcp add --transport http probex {mcp}"),
         "mcpConfig": { "mcpServers": { "probex": { "type": "http", "url": mcp } } },
     })
@@ -805,7 +842,23 @@ pub fn parse_port_notes(body: &Value, session_ids: &[String]) -> HashMap<String,
 
 /// Plain-text instructions an agent with a shell can follow with `curl` alone
 /// (`GET /agent/<token>`), so the whole hand-over can be one link.
-pub fn agent_guide(attachment: &Attachment, base_url: &str, sessions: &[GuideSession]) -> String {
+pub fn agent_guide(
+    attachment: &Attachment,
+    base_url: &str,
+    sessions: &[GuideSession],
+    language: GuideLanguage,
+) -> String {
+    match language {
+        GuideLanguage::En => agent_guide_english(attachment, base_url, sessions),
+        GuideLanguage::Zh => agent_guide_chinese(attachment, base_url, sessions),
+    }
+}
+
+fn agent_guide_english(
+    attachment: &Attachment,
+    base_url: &str,
+    sessions: &[GuideSession],
+) -> String {
     let writable = attachment.mode == "write";
     let token = &attachment.token;
     let mut out = String::new();
@@ -858,6 +911,69 @@ pub fn agent_guide(attachment: &Attachment, base_url: &str, sessions: &[GuideSes
     out
 }
 
+fn agent_guide_chinese(
+    attachment: &Attachment,
+    base_url: &str,
+    sessions: &[GuideSession],
+) -> String {
+    let writable = attachment.mode == "write";
+    let token = &attachment.token;
+    let mut out = String::new();
+    out.push_str("# probeX 串口访问\n\n");
+    out.push_str(&format!(
+        "你已获得用户授权，可通过 probeX 操作以下串口。probeX 持有硬件连接。权限：{}。到期时间：{}。\n\n",
+        if writable {
+            "读写（可发送命令）"
+        } else {
+            "只读（只能观察日志，不能发送命令）"
+        },
+        attachment
+            .expires_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    ));
+    out.push_str("## 串口\n\n");
+    for session in sessions {
+        out.push_str(&format!("- {}\n", session.line()));
+    }
+    if sessions.len() > 1 {
+        out.push_str("\n本次授权包含多个串口，它们可能是同一类模组。每个 URL 中的会话 ID 决定操作哪个设备：每次发送命令前都要对照上面的端口和备注，不能假设默认端口；无法确定目标设备时先询问用户。\n");
+    }
+    let sid = sessions
+        .first()
+        .map(|s| s.session_id.as_str())
+        .unwrap_or("<session>");
+    let header = format!("-H 'x-probex-token: {token}' -H 'content-type: application/json'");
+    out.push_str("\n每个请求都必须包含 `x-probex-token` 请求头（下面的命令已经包含）。只能使用这些串口，访问其他串口会被拒绝。\n\n");
+    out.push_str("## 发送命令并读取回复\n\n");
+    if writable {
+        out.push_str(&format!(
+            "```bash\ncurl -s -X POST '{base_url}/api/serial/{sid}/agent-exec' {header} \\\n  -d '{{\"text\":\"AT\",\"quietMs\":300,\"responseTimeoutMs\":3000}}'\n```\n\n"
+        ));
+        out.push_str("`text` 发送后会附加行结束符（`lineEnding` 默认是 `crlf`，也可用 `cr`、`lf`、`none`）；发送原始字节时改用 `hex`。JSON 回复包含 `response`（设备返回的文本）、`stopped_by`（`quiet`、`timeout` 等）和 `written_bytes`。命令较慢时请调大 `quietMs` / `responseTimeoutMs`。\n\n");
+    } else {
+        out.push_str("不可用：本次授权为只读，`agent-exec` 会被拒绝（HTTP 403）。\n\n");
+    }
+    out.push_str("## 只观察日志，不发送任何内容\n\n");
+    out.push_str(&format!(
+        "```bash\ncurl -s -X POST '{base_url}/api/serial/{sid}/agent-capture' {header} \\\n  -d '{{\"durationS\":5}}'\n```\n\n"
+    ));
+    out.push_str("也可以在匹配到内容时提前结束：`{\"untilPattern\":\"login:\",\"durationS\":30}`。回复中的 `raw_base64` 是捕获数据的 base64，`stopped_by` 说明结束原因。\n\n");
+    out.push_str("## 会话状态和最近输出\n\n");
+    out.push_str(&format!(
+        "```bash\ncurl -s -X POST '{base_url}/api/serial/{sid}/agent-session' {header} -d '{{\"tailLines\":50}}'\n```\n\n"
+    ));
+    out.push_str("## 规则\n\n");
+    out.push_str("- 用户正在查看终端；你发送的每条命令都会显示并记录在那里。\n");
+    out.push_str("- 危险命令（重启、刷写、`rm -rf` 等）会暂存，等待用户在 probeX 中批准，最长等待 2 分钟。如果回复带有 `\"denied\": true`，告诉用户并停止；不要重试或改写命令来绕过拒绝。\n");
+    out.push_str("- 优先发送简短、明确的命令，并在下一步前检查 `response`。如果会话不存在（HTTP 401/404），说明用户已撤销或关闭访问：停止操作并询问用户。\n\n");
+    out.push_str("## 可选：作为 MCP 服务器\n\n");
+    let mcp = format!("{base_url}/mcp/{token}");
+    out.push_str(&format!(
+        "也可以通过 MCP（Streamable HTTP）使用 `serial_send`、`serial_capture`、`session_info`、`serial_read`、`log_grep` 等工具，地址为 `{mcp}`。Claude Code：`claude mcp add --transport http probex {mcp}`；Codex：`codex mcp add probex --url {mcp}`；Gemini CLI：`gemini mcp add --transport http probex {mcp}`；其他客户端：在用户级 MCP 配置中添加名为 `probex` 的 HTTP 服务器，并填写该地址。\n"
+    ));
+    out
+}
+
 /// The one block of text the user pastes into the agent: it says what was
 /// granted and has the agent connect itself (check the link, read the guide,
 /// optionally register the MCP server), so nothing has to be configured by hand
@@ -868,8 +984,69 @@ pub fn agent_handover(
     port: u16,
     sessions: &[GuideSession],
     manual_tunnel: bool,
+    language: GuideLanguage,
 ) -> String {
-    let links = agent_links(&attachment.token, port);
+    match language {
+        GuideLanguage::En => agent_handover_english(attachment, port, sessions, manual_tunnel),
+        GuideLanguage::Zh => agent_handover_chinese(attachment, port, sessions, manual_tunnel),
+    }
+}
+
+fn agent_handover_english(
+    attachment: &Attachment,
+    port: u16,
+    sessions: &[GuideSession],
+    manual_tunnel: bool,
+) -> String {
+    let links = agent_links(&attachment.token, port, GuideLanguage::En);
+    let guide = links["guideUrl"].as_str().unwrap_or_default();
+    let mcp = links["mcpUrl"].as_str().unwrap_or_default();
+    let access = if attachment.mode == "write" {
+        "read + write (commands may be sent)"
+    } else {
+        "read-only (log observation only; commands cannot be sent)"
+    };
+    let expires = attachment
+        .expires_at
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M");
+    let mut out = format!(
+        "I have authorised you in probeX to operate the serial ports below. Access: {access}. Valid until {expires}.\n"
+    );
+    for session in sessions {
+        out.push_str(&format!("- {}\n", session.line()));
+    }
+    out.push_str("\nConnect in this order, then tell me the result in one or two sentences and wait for my instructions:\n");
+    out.push_str(&format!(
+        "1. Run `curl -fsS '{guide}'` and read and follow the returned instructions (how to send commands, read logs, and how dangerous commands need my approval in probeX).\n"
+    ));
+    if manual_tunnel {
+        out.push_str("   If the connection is refused, the `ssh -R` tunnel on Windows has not been established. Tell me; do not try other addresses or ports.\n");
+    } else {
+        out.push_str("   If the connection fails, tell me; do not try other addresses or ports.\n");
+    }
+    out.push_str(&format!(
+        "2. Register probeX as a user-level MCP server (name `probex`, Streamable HTTP, URL `{mcp}`), so later sessions do not need this block pasted again. Run the command for your client:\n\
+         \x20  - Claude Code: `claude mcp remove probex >/dev/null 2>&1; claude mcp add --transport http probex {mcp}`\n\
+         \x20  - Codex: `codex mcp remove probex >/dev/null 2>&1; codex mcp add probex --url {mcp}`\n\
+         \x20  - Gemini CLI: `gemini mcp remove probex >/dev/null 2>&1; gemini mcp add --transport http probex {mcp}`\n\
+         \x20  - Other MCP agents: add or replace a user-level HTTP server named `probex` with that URL; do not add it to a project repository config. If MCP is unsupported, skip this step.\n\
+         \x20  Registration takes effect in new sessions. In the current session, use the curl endpoints from step 1.\n"
+    ));
+    if sessions.len() > 1 {
+        out.push_str("3. Multiple serial ports are authorised. Name the target port for every operation; ask me first if you are unsure which device is meant.\n");
+    }
+    out.push_str("The links contain an access token. Do not write it to files or logs, and do not commit it to a repository.\n");
+    out
+}
+
+fn agent_handover_chinese(
+    attachment: &Attachment,
+    port: u16,
+    sessions: &[GuideSession],
+    manual_tunnel: bool,
+) -> String {
+    let links = agent_links(&attachment.token, port, GuideLanguage::Zh);
     let guide = links["guideUrl"].as_str().unwrap_or_default();
     let mcp = links["mcpUrl"].as_str().unwrap_or_default();
     let access = if attachment.mode == "write" {
@@ -888,7 +1065,7 @@ pub fn agent_handover(
     }
     out.push_str("\n请按顺序完成接入，然后用一两句话告诉我结果，再等待我的指令：\n");
     out.push_str(&format!(
-        "1. 运行 `curl -fsS {guide}`，阅读并严格遵守返回的说明（如何发命令、读日志、危险命令需我在 probeX 里确认）。\n"
+        "1. 运行 `curl -fsS '{guide}'`，阅读并严格遵守返回的说明（如何发命令、读日志、危险命令需我在 probeX 里确认）。\n"
     ));
     if manual_tunnel {
         out.push_str("   如果连接被拒绝，说明 Windows 上的 ssh -R 隧道还没建立，告诉我即可，不要自行尝试其他地址或端口。\n");
@@ -1002,7 +1179,9 @@ impl Attachment {
             "toolCalls": self.tool_calls,
             "configPath": self.config_path.display().to_string(),
             "command": match &self.remote {
-                Some(spec) => agent_links(&self.token, spec.port)["mcpAddCommand"].clone(),
+                Some(spec) => {
+                    agent_links(&self.token, spec.port, GuideLanguage::En)["mcpAddCommand"].clone()
+                }
                 None => json!(attach_command(&self.config_path)),
             },
             "remote": self.remote.as_ref().map(RemoteSpec::public),

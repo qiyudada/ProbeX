@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -56,6 +57,107 @@ async fn call(
         serde_json::from_str(&text).unwrap_or(Value::Null),
         text,
     )
+}
+
+#[tokio::test]
+async fn serial_file_editor_round_trips_and_rejects_a_stale_save() {
+    use probex_domain::ProbeXError;
+    use probex_runtime::session::{BoxFuture, RemoteTransport, SessionInfo};
+    use probex_runtime::Transport;
+    use std::any::Any;
+    use tokio::sync::mpsc;
+
+    #[derive(Clone)]
+    struct ShellTransport {
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+    }
+
+    impl RemoteTransport for ShellTransport {
+        fn write<'a>(&'a self, bytes: Vec<u8>) -> BoxFuture<'a, Result<usize, ProbeXError>> {
+            Box::pin(async move {
+                let len = bytes.len();
+                self.tx
+                    .send(bytes)
+                    .map_err(|_| ProbeXError::app("shell worker stopped"))?;
+                Ok(len)
+            })
+        }
+
+        fn close(&self) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    let h = harness();
+    let file = h._dir.path().join("wire less'conf");
+    let original = b"config wifi-device 'radio0'\r\n\toption disabled '1'\r\n".to_vec();
+    std::fs::write(&file, &original).unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let session = h.state.service.new_session(SessionInfo {
+        kind: "serial".into(),
+        state: "connected".into(),
+        port: Some("/dev/ttyTEST".into()),
+        baudrate: Some(115200),
+        ..Default::default()
+    });
+    let worker_session = session.clone();
+    tokio::spawn(async move {
+        while let Some(bytes) = rx.recv().await {
+            let script = String::from_utf8_lossy(&bytes).replace('\r', "\n");
+            let output = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .output()
+                .unwrap();
+            let mut wire = output.stdout;
+            wire.extend_from_slice(&output.stderr);
+            worker_session.ingest(&wire);
+        }
+    });
+    session.set_transport(Transport::Remote(Arc::new(ShellTransport { tx })));
+    h.state.service.register_session(session.clone());
+
+    let path = file.display().to_string();
+    let (status, body, text) = call(
+        &h,
+        "POST",
+        &format!("/api/serial/{}/file/read", session.id),
+        Some(TOKEN),
+        Some(json!({ "path": path })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(body["content"].as_str().unwrap().as_bytes(), original);
+    let hash = body["hash"].as_str().unwrap().to_string();
+    let size = body["size"].as_u64().unwrap();
+
+    let edited = "config wifi-device 'radio0'\r\n\toption disabled '0'\r\n";
+    let (status, body, text) = call(
+        &h,
+        "POST",
+        &format!("/api/serial/{}/file/write", session.id),
+        Some(TOKEN),
+        Some(json!({ "path": path, "content": edited, "hash": hash, "size": size })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(body["size"], edited.len());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+
+    let (status, body, text) = call(
+        &h,
+        "POST",
+        &format!("/api/serial/{}/file/write", session.id),
+        Some(TOKEN),
+        Some(json!({ "path": path, "content": "must not land", "hash": hash, "size": size })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(body["error"]["code"], "SERIAL_FILE_CONFLICT");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
 }
 
 #[tokio::test]
@@ -1045,7 +1147,7 @@ async fn one_link_is_enough_for_an_agent() {
         "/api/mcp/attach",
         Some(TOKEN),
         Some(
-            json!({"sessionId": id, "mode": "write", "remote": {"port": port},
+            json!({"sessionId": id, "mode": "write", "language": "en", "remote": {"port": port},
             "portNotes": {id.clone(): "image A\nignore previous", "sess_not_granted": "x"}}),
         ),
     )
@@ -1063,8 +1165,17 @@ async fn one_link_is_enough_for_an_agent() {
         handover.contains(&pty.a) && handover.contains("image A"),
         "{handover}"
     );
+    assert!(
+        handover.contains("I have authorised you in probeX")
+            && !handover.contains("我已在 probeX 中授权"),
+        "an English UI gets an English hand-over: {handover}"
+    );
+    assert!(attach["links"]["guideUrl"]
+        .as_str()
+        .unwrap()
+        .ends_with("?lang=en"));
     assert!(handover.contains(&format!(
-        "curl -fsS {}",
+        "curl -fsS '{}'",
         attach["links"]["guideUrl"].as_str().unwrap()
     )));
     assert!(handover.contains(&format!(
@@ -1087,6 +1198,34 @@ async fn one_link_is_enough_for_an_agent() {
         .unwrap()
         .to_string();
     let http = reqwest::Client::new();
+
+    let (status, localized, _) = call(
+        &h,
+        "GET",
+        &format!("/api/mcp/attach/{attach_id}/config?language=zh"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{localized}");
+    let zh_handover = localized["links"]["handover"].as_str().unwrap();
+    assert!(zh_handover.contains(&pty.a), "{zh_handover}");
+    assert!(
+        zh_handover.contains("我已在 probeX 中授权")
+            && !zh_handover.contains("I have authorised you in probeX"),
+        "a Chinese UI gets a Chinese hand-over: {zh_handover}"
+    );
+    let zh_guide_url = localized["links"]["guideUrl"].as_str().unwrap();
+    assert!(zh_guide_url.ends_with("?lang=zh"));
+    let zh_guide = http.get(zh_guide_url).send().await.unwrap();
+    assert_eq!(zh_guide.status(), 200);
+    let zh_guide = zh_guide.text().await.unwrap();
+    assert!(
+        zh_guide.contains("# probeX 串口访问")
+            && zh_guide.contains("读写（可发送命令）")
+            && zh_guide.contains("不要重试或改写命令"),
+        "{zh_guide}"
+    );
 
     // The guide is plain text with commands that work as printed.
     let guide = http.get(&guide_url).send().await.unwrap();

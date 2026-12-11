@@ -396,3 +396,56 @@ test('a composite device\'s detail lists its interfaces, and the split width is 
     probe.cleanup();
   }
 });
+
+test('a Windows USB row opens the exact PnP device properties on double-click', async () => {
+  let dblclick = null;
+  const list = {
+    innerHTML: '',
+    setAttribute() {},
+    classList: { toggle() {} },
+    addEventListener(type, handler) {
+      if (type === 'dblclick') dblclick = handler;
+    },
+  };
+  const probe = bootRenderer({
+    platform: 'windows',
+    elements: { 'usb-tree-list': () => list },
+  });
+  try {
+    const deviceId = 'USB\\VID_2C7C&PID_6005&MI_02\\6&1b2c3d4&0&0002';
+    const opened = [];
+    probe.sandbox.probexDesktop.openDeviceProperties = async (id) => { opened.push(id); };
+    probe.sandbox.__deviceId = deviceId;
+    probe.read(`
+      state.usbTree = {
+        platform: 'windows',
+        hosts: [{ id: __deviceId, kind: 'device', label: 'Quectel USB AT Port', children: [] }],
+        devices: [{ id: __deviceId, label: 'Quectel USB AT Port', status: 'serial', interfaces: [] }],
+      };
+      state.usbTreeView = 'topology';
+      state.usbTreeExpanded = new Set();
+      state.usbTreeFilterText = '';
+      renderUsbTree();
+    `);
+    assert.match(list.innerHTML, /Double-click to open Windows device properties/);
+    assert.equal(typeof dblclick, 'function');
+
+    const row = { getAttribute: (name) => (name === 'data-usb-node' ? deviceId : null) };
+    let prevented = false;
+    dblclick({
+      target: {
+        closest(selector) {
+          return selector === '[data-usb-node]' ? row : null;
+        },
+      },
+      preventDefault() { prevented = true; },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(opened, [deviceId]);
+    assert.equal(prevented, true);
+    assert.deepEqual(probe.failures, []);
+  } finally {
+    probe.cleanup();
+  }
+});

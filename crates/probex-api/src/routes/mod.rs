@@ -9,6 +9,7 @@ pub mod iperf;
 pub mod link;
 pub mod profile;
 pub mod remote;
+pub mod serial_file;
 pub mod sessions;
 
 use axum::extract::DefaultBodyLimit;
@@ -72,6 +73,8 @@ pub fn build(state: ApiState) -> Router {
         )
         .route("/api/serial/connect", post(sessions::connect_serial))
         .route("/api/serial/transfer-file", post(sessions::transfer_file))
+        .route("/api/serial/{id}/file/read", post(serial_file::read))
+        .route("/api/serial/{id}/file/write", post(serial_file::write))
         .route("/api/serial/{id}/send-text", post(sessions::send_text))
         .route("/api/serial/{id}/send-hex", post(sessions::send_hex))
         .route("/api/serial/{id}/send-raw", post(sessions::send_raw))

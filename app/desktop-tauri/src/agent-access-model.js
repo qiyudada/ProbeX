@@ -332,6 +332,7 @@
       mode: form.mode === 'write' ? 'write' : 'read',
       label: String(form.label || '').trim(),
       ttlMinutes: Number(form.ttlMinutes) || 120,
+      language: String(form.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en',
     };
     if (Object.keys(portNotes).length) body.portNotes = portNotes;
     if (form.where === 'remote') {

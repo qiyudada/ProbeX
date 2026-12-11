@@ -124,7 +124,12 @@ test('the attach request names exactly the ticked sessions and only asks for rem
     sessionIds: ['d', 'a'], mode: 'read', label: ' desk ', ttlMinutes: '30', where: 'local',
     remotePort: '9', remoteHost: 'ignored',
   });
-  assert.deepEqual(local, { sessionId: 'd', sessionIds: ['d', 'a'], mode: 'read', label: 'desk', ttlMinutes: 30 });
+  assert.deepEqual(local, { sessionId: 'd', sessionIds: ['d', 'a'], mode: 'read', label: 'desk', ttlMinutes: 30, language: 'en' });
+
+  const chinese = model.buildAttachRequest({
+    sessionIds: ['d'], mode: 'read', language: 'zh-CN', where: 'local',
+  });
+  assert.equal(chinese.language, 'zh');
 
   const remote = model.buildAttachRequest({
     sessionIds: ['d'], mode: 'write', where: 'remote', remotePort: '', remoteHost: 'dev-box',

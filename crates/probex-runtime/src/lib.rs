@@ -1005,6 +1005,7 @@ impl ProbeXService {
         body: &Value,
         tunnel: Option<agent::TunnelLease>,
     ) -> Result<Value, ProbeXError> {
+        let language = agent::GuideLanguage::from_value(body.get("language"));
         let session_id = agent::value_string(body.get("sessionId").unwrap_or(&Value::Null));
         let mut target_ids = vec![session_id.clone()];
         if let Some(extra) = body.get("sessionIds").and_then(Value::as_array) {
@@ -1145,7 +1146,7 @@ impl ProbeXService {
             "config": config,
             "configPath": config_path.display().to_string(),
             "command": attachment.public()["command"],
-            "links": self.links(&attachment),
+            "links": self.links(&attachment, language),
             "remote": self.tunnel(&attachment),
             "token": token,
         }))
@@ -1164,15 +1165,16 @@ impl ProbeXService {
 
     /// Links to hand an agent (`guideUrl`, `mcpUrl`, a ready sentence, the
     /// `claude mcp add` command).
-    pub fn links(&self, attachment: &Attachment) -> Value {
+    pub fn links(&self, attachment: &Attachment, language: agent::GuideLanguage) -> Value {
         let port = self.link_port(attachment);
-        let mut links = agent::agent_links(&attachment.token, port);
+        let mut links = agent::agent_links(&attachment.token, port, language);
         let manual_tunnel = attachment.remote.is_some() && attachment.tunnel.is_none();
         links["handover"] = json!(agent::agent_handover(
             attachment,
             port,
             &self.guide_sessions(attachment),
             manual_tunnel,
+            language,
         ));
         links
     }
@@ -1251,7 +1253,9 @@ impl ProbeXService {
         notes: &HashMap<String, String>,
     ) -> Result<(PathBuf, Value), ProbeXError> {
         let config = match remote {
-            Some(spec) => agent::agent_links(token, spec.port)["mcpConfig"].clone(),
+            Some(spec) => {
+                agent::agent_links(token, spec.port, agent::GuideLanguage::En)["mcpConfig"].clone()
+            }
             None => self.stdio_mcp_config(agent_id, targets, current_session_id, token, notes)?,
         };
         let dir = self.inner.config.user_data_dir.join("mcp");
@@ -1629,12 +1633,16 @@ mod tests {
         let links = &result["links"];
         assert_eq!(
             links["guideUrl"],
-            format!("http://127.0.0.1:9000/agent/{token}")
+            format!("http://127.0.0.1:9000/agent/{token}?lang=en")
         );
         assert!(links["prompt"]
             .as_str()
             .unwrap()
             .contains(&format!("/agent/{token}")));
+        assert!(links["prompt"]
+            .as_str()
+            .unwrap()
+            .starts_with("I have authorised you"));
         assert_eq!(
             result["command"],
             format!("claude mcp add --transport http probex http://127.0.0.1:9000/mcp/{token}")
@@ -1692,7 +1700,12 @@ mod tests {
             baudrate: Some(115200),
             note: String::new(),
         }];
-        let text = agent::agent_guide(&attachment, "http://127.0.0.1:9000", &guide_sessions);
+        let text = agent::agent_guide(
+            &attachment,
+            "http://127.0.0.1:9000",
+            &guide_sessions,
+            agent::GuideLanguage::En,
+        );
         assert!(text.contains("`COM3`, 115200 baud"));
         assert!(text.contains(&format!("/api/serial/{}/agent-exec", session.id)));
         assert!(text.contains(&format!("x-probex-token: {}", attachment.token)));
@@ -1703,7 +1716,12 @@ mod tests {
         let read = svc
             .attachment(read["attachment"]["attachId"].as_str().unwrap())
             .unwrap();
-        let text = agent::agent_guide(&read, "http://127.0.0.1:9000", &guide_sessions);
+        let text = agent::agent_guide(
+            &read,
+            "http://127.0.0.1:9000",
+            &guide_sessions,
+            agent::GuideLanguage::En,
+        );
         assert!(text.contains("read-only"));
         assert!(
             !text.contains("/agent-exec'"),

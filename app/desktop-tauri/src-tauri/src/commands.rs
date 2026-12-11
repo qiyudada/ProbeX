@@ -178,6 +178,61 @@ pub fn desktop_stat_paths(paths: Vec<String>) -> Vec<Value> {
         .collect()
 }
 
+/// Whether a string is shaped like a Windows PnP device instance ID.
+///
+/// The id is passed as one process argument, never through a shell, but keeping
+/// this narrow avoids handing `rundll32` empty or synthetic tree ids when a
+/// caller asks for properties on a host/port row that has no PnP record.
+fn valid_device_instance_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 2048
+        && value.contains('\\')
+        && !value.chars().any(|ch| ch.is_control() || ch == '"')
+}
+
+/// Open the Windows Device Manager property sheet for one PnP device.
+///
+/// Device Manager exports the supported `DeviceProperties_RunDLL` entry point
+/// from `devmgr.dll`; `rundll32` invokes it with the instance id already carried
+/// by each Windows USB-tree node. This is deliberately a named command: the page
+/// gets no general shell access.
+#[tauri::command]
+pub fn desktop_open_device_properties(device_id: String) -> Result<(), String> {
+    if !valid_device_instance_id(&device_id) {
+        return Err("A Windows PnP device instance ID is required.".into());
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::path::PathBuf;
+
+        let windows_dir = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let rundll32 = windows_dir.join("System32").join("rundll32.exe");
+        let mut command = std::process::Command::new(rundll32);
+        command
+            .arg("devmgr.dll,DeviceProperties_RunDLL")
+            .arg("/DeviceID")
+            // Device Manager requires an instance ID containing `&` to be
+            // quoted. `raw_arg` preserves those quotes instead of letting the
+            // standard argument encoder interpret them.
+            .raw_arg(format!("\"{device_id}\""));
+        command
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("Could not open Windows device properties: {error}"))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = device_id;
+        Err("Windows device properties are only available on Windows.".into())
+    }
+}
+
 /// Hand staged local copies to the window manager as a native drag.
 #[tauri::command]
 pub async fn desktop_start_drag(
@@ -356,7 +411,18 @@ pub fn desktop_quit(app: AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{desktop_stat_paths, staged_tree_path};
+    use super::{desktop_stat_paths, staged_tree_path, valid_device_instance_id};
+
+    #[test]
+    fn device_properties_require_a_pnp_instance_id() {
+        assert!(valid_device_instance_id(
+            r"USB\VID_2C7C&PID_6005&MI_02\6&1b2c3d4&0&0002"
+        ));
+        assert!(!valid_device_instance_id(""));
+        assert!(!valid_device_instance_id("host:usb1"));
+        assert!(!valid_device_instance_id("USB\\VID_2C7C\0PID_6005"));
+        assert!(!valid_device_instance_id("USB\\VID_2C7C&PID_6005\\bad\nid"));
+    }
 
     #[test]
     fn desktop_stat_paths_reports_invalid_paths_as_errors() {

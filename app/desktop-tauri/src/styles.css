@@ -47,7 +47,10 @@
   /* The top bar also serves as the self-drawn Linux title bar. */
   --titlebar-h: 28px;
   --titlebar-btn: 18px;
-  --mono: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  /* Keep JetBrains first for ASCII and terminal symbols, then hand CJK glyphs
+     to the same interface face used by --ui. A mono stack without MiSans
+     silently sends every Chinese character to the host's default font. */
+  --mono: "JetBrains Mono", "MiSans VF", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
   --ui: "JetBrains Mono", "MiSans VF", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 
@@ -89,9 +92,21 @@ body {
 button,
 input,
 select,
-textarea {
+textarea,
+option,
+optgroup {
   font: inherit;
   color: inherit;
+}
+
+/* Browser defaults give code-like elements a bare `monospace` stack. Route
+   them through --mono as well, so they keep JetBrains for ASCII without
+   dropping Chinese text onto a host font. */
+pre,
+code,
+kbd,
+samp {
+  font-family: var(--mono);
 }
 
 button {
@@ -6095,6 +6110,59 @@ input[type="checkbox"] {
   overflow: hidden;
 }
 
+.editor-open-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+  border-bottom: 0;
+  background: rgba(17, 23, 30, 0.96);
+}
+
+.editor-open-bar.hidden {
+  display: none;
+}
+
+.editor-open-label {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.editor-serial-session {
+  flex: 0 1 230px;
+  min-width: 130px;
+}
+
+.editor-serial-path {
+  flex: 1 1 320px;
+  min-width: 180px;
+  font-family: var(--mono);
+}
+
+.editor-open-bar .action-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+@media (max-width: 760px) {
+  .editor-open-bar {
+    flex-wrap: wrap;
+  }
+
+  .editor-serial-session,
+  .editor-serial-path {
+    flex-basis: 100%;
+  }
+}
+
 .editor-stage.is-drop-target {
   border-color: #6bb7f0;
   box-shadow: inset 0 0 0 2px rgba(107, 183, 240, 0.45);
@@ -8446,7 +8514,7 @@ input[type="checkbox"] {
 }
 
 .highlight-rule-row .compact-input[name="hr-text"] {
-  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+  font-family: var(--mono);
 }
 
 .highlight-rule-row input[type="color"] {
