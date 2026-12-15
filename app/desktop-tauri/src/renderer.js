@@ -1,5 +1,6 @@
 const apiBaseUrl = window.probexDesktop?.apiBaseUrl || 'http://127.0.0.1:38471';
 const wsUrl = window.probexDesktop?.wsUrl || 'ws://127.0.0.1:38471/ws';
+let eventSocket = null;
 const apiToken = window.probexDesktop?.apiToken || '';
 // Every call to the local API carries the token; the server rejects anything
 // that does not, because these routes drive real hardware.
@@ -68,6 +69,10 @@ const TERMINAL_FONT_SIZE_STEP = 1;
 // deliberately. It marks "the user gave no command", which is why the session
 // lists hide it instead of echoing it back as if it were a typed command.
 const SSH_LOGIN_SHELL_COMMAND = 'exec "${SHELL:-/bin/sh}" -l';
+
+function isRemoteSessionType(type) {
+  return ['adb', 'ssh', 'telnet'].includes(String(type || '').toLowerCase());
+}
 
 // The Analysis dock's height, mirroring `analysisPanelHeight` in the profile.
 // The server clamps to the same range; the renderer clamps again against the
@@ -1321,6 +1326,7 @@ const els = {
   atComposerDock: document.getElementById('at-composer-dock'),
   exportDirInput: document.getElementById('export-dir-input'),
   settingAutoOpenAtPanel: document.getElementById('setting-auto-open-at-panel'),
+  settingAutoOpenQuickCommandsAtPort: document.getElementById('setting-auto-open-quick-commands-at-port'),
   settingAtPanelVisible: document.getElementById('setting-at-panel-visible'),
   settingAutoReconnect: document.getElementById('setting-auto-reconnect'),
   settingReconnectDelay: document.getElementById('setting-reconnect-delay'),
@@ -1744,6 +1750,15 @@ const nsModal = {
   sessionName: null,
   // The user typed into the name field, so picking a target must not refill it.
   nameTouched: false,
+  // ADB fields
+  adbSerial: null,
+  adbCommand: null,
+  adbPty: null,
+  adbRefreshBtn: null,
+  adbStatus: null,
+  adbSummaryText: null,
+  adbDevicesLoaded: false,
+  adbLoadGeneration: 0,
   // SSH fields
   sshHost: null,
   sshPort: null,
@@ -1879,6 +1894,7 @@ function refreshSettingsElementRefs() {
   els.settingsEmptyNote = document.getElementById('settings-empty-note');
   els.exportDirInput = document.getElementById('export-dir-input');
   els.settingAutoOpenAtPanel = document.getElementById('setting-auto-open-at-panel');
+  els.settingAutoOpenQuickCommandsAtPort = document.getElementById('setting-auto-open-quick-commands-at-port');
   els.settingAtPanelVisible = document.getElementById('setting-at-panel-visible');
   els.settingAutoReconnect = document.getElementById('setting-auto-reconnect');
   els.settingReconnectDelay = document.getElementById('setting-reconnect-delay');
@@ -2224,6 +2240,7 @@ function buildAppMenuModel() {
         // terminal behind the dialog would let keystrokes reach the device, so
         // these deliberately leave focus where it was.
         appMenuItem('file-new-session', 'New Session…', () => void openNewSessionModal(), { restoreFocus: false }),
+        appMenuItem('file-new-adb', 'New ADB Shell…', () => void openNewSessionModal('adb'), { restoreFocus: false }),
         appMenuItem('file-new-ssh', 'New SSH Session…', () => void openNewSessionModal('ssh'), { restoreFocus: false }),
         appMenuItem('file-new-telnet', 'New Telnet Session…', () => void openNewSessionModal('telnet'), { restoreFocus: false }),
         appMenuItem('file-new-rdp', 'New RDP Session…', () => void openNewSessionModal('rdp'), { restoreFocus: false }),
@@ -3193,6 +3210,13 @@ function bindUi() {
   els.settingAutoOpenAtPanel?.addEventListener('change', () => {
     void saveProfile();
   });
+  els.settingAutoOpenQuickCommandsAtPort?.addEventListener('change', () => {
+    state.profile.settings.autoOpenQuickCommandsAtPort = Boolean(els.settingAutoOpenQuickCommandsAtPort?.checked);
+    void saveProfile();
+    if (els.settingAutoOpenQuickCommandsAtPort?.checked) {
+      autoOpenQuickCommandsForAtPort(activeTerminalPort());
+    }
+  });
   els.settingAutoReconnect?.addEventListener('change', () => {
     state.serialConfig.autoReconnect = Boolean(els.settingAutoReconnect?.checked);
     void saveProfile();
@@ -3655,7 +3679,7 @@ function setBlockExpanded(blockId) {
   els.leftSidebar?.classList.toggle('has-expanded-block', next !== '');
   highlightRailSidebarBlock(next);
   // Asking for a block implies wanting to see the sidebar that holds it.
-  setSidebarCollapsed(false);
+  setSidebarCollapsed(false, { autoQuickCommands: false });
 }
 
 /** The header's click entry point: a block header, or the chevron inside it. */
@@ -3708,8 +3732,9 @@ function toggleTerminalPanel(drawerWasOpen) {
   }
   // The menu is the terminal panel, so a block sitting over it steps aside.
   // setBlockExpanded('') also un-collapses the column, which is what an opening
-  // click wants.
+  // click wants. Once it is visible, an AT session gets its preferred block.
   setBlockExpanded('');
+  autoOpenQuickCommandsForAtPort(activeTerminalPort());
 }
 
 /**
@@ -4498,7 +4523,7 @@ function initAnalysisDock() {
   applyAnalysisDockChrome();
 }
 
-function setSidebarCollapsed(collapsed) {
+function setSidebarCollapsed(collapsed, { autoQuickCommands = true } = {}) {
   // Only touches the DOM on an actual transition, so callers that fold the
   // sidebar as a side effect can call this unconditionally.
   if (state.sidebarCollapsed === collapsed) return;
@@ -4506,6 +4531,9 @@ function setSidebarCollapsed(collapsed) {
   els.appShell?.classList.toggle('sidebar-collapsed', collapsed);
   els.appRoot?.classList.toggle('sidebar-collapsed', collapsed);
   updateMasterCollapseButton();
+  if (!collapsed && autoQuickCommands) {
+    autoOpenQuickCommandsForAtPort(activeTerminalPort());
+  }
 }
 
 function toggleSidebar() {
@@ -4534,6 +4562,9 @@ function initSidebarResize() {
     els.appShell.classList.toggle('sidebar-collapsed', collapsed);
     els.appRoot?.classList.toggle('sidebar-collapsed', collapsed);
     updateMasterCollapseButton();
+    if (!collapsed) {
+      autoOpenQuickCommandsForAtPort(activeTerminalPort());
+    }
   }
 
   handle.addEventListener('mousedown', (e) => {
@@ -4779,6 +4810,102 @@ function appFontStack(cssVariable, fallback) {
 }
 
 /**
+ * Some IMEs commit an ASCII composition such as `cd` or `ls` with Enter and
+ * consume that Enter themselves. The commit then reaches the page as
+ * compositionend alone -- no keydown, no line break -- so xterm shows the
+ * command but the shell appears to need a second Enter.
+ *
+ * In an interactive terminal, Enter means "commit this composition and submit
+ * the line". xterm finalizes the composition and deliberately consumes that
+ * Enter, so the CR has to be supplied after compositionend. compositionend.data
+ * is not dependable on Chromium -- xterm's own helper reads the textarea -- so
+ * success depends only on having observed Enter during the composition, not on
+ * the committed text or on IME-specific event data. The helper is installed for
+ * every session terminal but acts only for ADB.
+ */
+function installAdbCompositionEnter(slot, onData, sessionId = '') {
+  const root = slot?.addEventListener ? slot : null;
+  if (!root) return null;
+  let composing = false;
+  let enterDuringComposition = false;
+  let lastNewlineAt = 0;
+  let compositionCommitPending = false;
+  let composedText = '';
+  let compositionCommitTimer = null;
+
+  const cancelCompositionCommit = () => {
+    compositionCommitPending = false;
+    composedText = '';
+    if (compositionCommitTimer !== null) {
+      clearTimeout(compositionCommitTimer);
+      compositionCommitTimer = null;
+    }
+  };
+  const supplyCompositionCr = (delayMs) => {
+    if (compositionCommitTimer !== null) clearTimeout(compositionCommitTimer);
+    compositionCommitTimer = setTimeout(() => {
+      compositionCommitTimer = null;
+      if (Date.now() - lastNewlineAt < 50) {
+        cancelCompositionCommit();
+        return;
+      }
+      compositionCommitPending = false;
+      composedText = '';
+      if (!isAdbSessionId(sessionId, 'adb')) return;
+      onData('\r');
+    }, delayMs);
+  };
+
+  root.addEventListener('compositionstart', () => {
+    cancelCompositionCommit();
+    composing = true;
+    enterDuringComposition = false;
+  }, true);
+  root.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.keyCode === 13 || event.keyCode === 229) {
+    }
+    if (composing && (event.key === 'Enter' || event.keyCode === 13)) {
+      enterDuringComposition = true;
+    }
+  }, true);
+  root.addEventListener('compositionend', () => {
+    const submitComposition = composing && enterDuringComposition;
+    composing = false;
+    enterDuringComposition = false;
+    if (submitComposition) {
+      // Some IMEs expose Enter in keydown. Let xterm emit the committed text,
+      // then supply the CR unless xterm already emitted one.
+      supplyCompositionCr(25);
+      return;
+    }
+    // Other IMEs consume the first Enter completely: no Enter keydown arrives,
+    // only compositionend. Their committed text appears through xterm.onData
+    // a few milliseconds later. Track that actual terminal input below.
+    compositionCommitPending = true;
+    composedText = '';
+  }, true);
+  return {
+    noteInput(chunk) {
+      const text = String(chunk || '');
+      if (/[\r\n]/.test(text)) {
+        lastNewlineAt = Date.now();
+        cancelCompositionCommit();
+        return;
+      }
+      if (!compositionCommitPending || !text) return;
+      composedText += text;
+      if (!/^[\x20-\x7e]+$/.test(composedText)) {
+        cancelCompositionCommit();
+        return;
+      }
+      // Two frames cover the IME -> xterm composition flush. A real CR from a
+      // second Enter cancels this timer through the newline branch above.
+      supplyCompositionCr(20);
+    },
+  };
+}
+
+/**
  * Builds one xterm instance and its slot.
  *
  * Shared by the main panel terminal and the per-session slots so the theme
@@ -4793,7 +4920,8 @@ function appFontStack(cssVariable, fallback) {
 function createTerminalInstance(opts) {
   const {
     host, slotAttr, hidden = false, scrollback, cols, rows,
-    highlight = false, onData = null, bufferKey = '',
+    highlight = false, onData = null, bufferKey = '', compositionEnter = false,
+    compositionEnterSessionId = '',
   } = opts || {};
   if (!host) return null;
 
@@ -4859,8 +4987,13 @@ function createTerminalInstance(opts) {
     term.write = createHighlightWriteWrapper(origWrite);
   }
 
+  const composition = compositionEnter
+    ? installAdbCompositionEnter(slot, onData, compositionEnterSessionId || bufferKey)
+    : null;
+
   if (typeof onData === 'function') {
     term.onData((chunk) => {
+      composition?.noteInput(chunk);
       term.write.probexNoteInput?.();
       onData(chunk);
     });
@@ -4986,13 +5119,13 @@ function initXterm() {
     scrollback: clampScrollback(state.profile?.settings?.scrollback),
     highlight: true,
     onData: (chunk) => {
+      const activeSessionId = resolveActiveSessionId();
+      if (!activeSessionId) return;
       // A pending Auto Reply hint owns Enter: it sends the rule's response
       // instead of forwarding the keystroke, which would answer the prompt with
       // an empty line. Any other key dismisses the hint and goes to the device.
-      if (autoReplyHandlePendingKey(chunk)) return;
-      const activeSessionId = resolveActiveSessionId();
-      if (!activeSessionId) return;
-      void sendRawData(chunk);
+      if (autoReplyAppliesToSession(activeSessionId) && autoReplyHandlePendingKey(chunk)) return;
+      queueTerminalInput(chunk);
     },
   });
   if (!main) return;
@@ -5048,13 +5181,17 @@ function createSessionTerminal(sessionId, port) {
     hidden: true,
     scrollback: clampScrollback(state.profile?.settings?.scrollback),
     bufferKey: sessionId,
+    // Install unconditionally and decide at compositionend time. A session
+    // event can create this terminal before the type-bearing list arrives.
+    compositionEnter: true,
+    compositionEnterSessionId: sessionId,
     // Remote shells manage their own SGR state; highlighting them would fight it.
-    highlight: sessionType !== 'ssh' && sessionType !== 'telnet',
+    highlight: !isRemoteSessionType(sessionType),
     // Bound to this specific session, not to whatever is active.
     onData: (chunk) => {
       if (state.sessionId !== sessionId) return;
-      if (autoReplyHandlePendingKey(chunk)) return;
-      void sendRawData(chunk);
+      if (autoReplyAppliesToSession(sessionId) && autoReplyHandlePendingKey(chunk)) return;
+      queueTerminalInput(chunk, sessionId);
     },
   });
   if (!main) return null;
@@ -5144,6 +5281,7 @@ function activateSessionTerminal(sessionId) {
   // manual toggle intact.
   if (switchedSession && entry.port) {
     autoSyncAtPanelForPort(entry.port);
+    autoOpenQuickCommandsForAtPort(entry.port);
   }
 
   scheduleAnalysisRefresh();
@@ -5816,6 +5954,38 @@ function isAutoOpenAtPanelEnabled() {
   return state.profile?.settings?.autoOpenAtPanel !== false;
 }
 
+function isAutoOpenQuickCommandsAtPortEnabled() {
+  return els.settingAutoOpenQuickCommandsAtPort
+    ? els.settingAutoOpenQuickCommandsAtPort.checked !== false
+    : state.profile?.settings?.autoOpenQuickCommandsAtPort !== false;
+}
+
+function activeTerminalPort() {
+  if (state.activeTab !== 'terminal' || !state.sessionId) {
+    return '';
+  }
+  return String(
+    getActiveSessionInfo(state.sessionId)?.port
+    || terminalMap.get(state.activeTerminalKey)?.port
+    || ''
+  ).trim();
+}
+
+function autoOpenQuickCommandsForAtPort(port) {
+  const value = String(port || '').trim();
+  if (!value || state.activeTab !== 'terminal' || state.sidebarCollapsed) {
+    return false;
+  }
+  if (!isAutoOpenQuickCommandsAtPortEnabled() || !isLikelyAtPort(value)) {
+    return false;
+  }
+  if (state.sidebarExpandedBlock === 'sidebar-quick') {
+    return false;
+  }
+  setBlockExpanded('sidebar-quick');
+  return true;
+}
+
 function isLikelyAtPort(port) {
   const key = String(port || '').trim();
   const meta = state.portCatalog.get(key) || {};
@@ -6172,6 +6342,7 @@ async function connectPort(options = {}) {
     appendTerminalForSession(`[app] ${port} @ ${payload.baudrate} connected`, connectedSessionId);
     writeToTerminalForSession(connectedSessionId, `\r\n${appTerminalNotice(`[connect] ${port} @ ${payload.baudrate} connected successfully`, { connected: true })}\r\n`);
     autoSyncAtPanelForPort(port);
+    autoOpenQuickCommandsForAtPort(port);
     rememberRecentPort(port);
     await saveProfile();
     await refreshSessions();
@@ -6205,11 +6376,12 @@ async function disconnectSession(sessionId) {
     return;
   }
   try {
+    discardQueuedTerminalInput(sessionId);
     suppressReconnectFor(3000);
     const wasActive = state.sessionId === sessionId;
     if (wasActive) cancelReconnect('manual disconnect');
     const session = getActiveSessionInfo(sessionId);
-    const protocol = session && (session.type === 'ssh' || session.type === 'telnet') ? session.type : 'serial';
+    const protocol = session && isRemoteSessionType(session.type) ? session.type : 'serial';
     await requestJson(`/api/${protocol}/${encodeURIComponent(sessionId)}/disconnect`, { method: 'POST', body: {} });
     appendTerminalForSession(`[app] disconnected ${sessionId}`, sessionId);
     const successor = destroySessionTerminal(sessionId);
@@ -6230,6 +6402,23 @@ async function disconnectSession(sessionId) {
 
 async function disconnectPort() {
   return disconnectSession(state.sessionId);
+}
+
+function writeLocalAtCommandEcho(sessionId, text) {
+  const target = String(sessionId || state.activeTerminalKey || '');
+  const entry = terminalMap.get(target);
+  if (!entry?.xterm) {
+    return false;
+  }
+  const echo = `${String(text || '')}\r\n`;
+  queueTerminalWrite(entry.xterm, echo, { monitor: false, raw: true });
+  if (target === state.activeTerminalKey) {
+    appendTerminal(echo, false);
+  } else {
+    entry.text = appendBoundedText(entry.text || '', echo, false, MAX_TERMINAL_TEXT_CHARS);
+  }
+  scheduleLiveLineNumberRefresh();
+  return true;
 }
 
 /**
@@ -6254,15 +6443,25 @@ async function sendCommand() {
     return;
   }
   const activeSession = getActiveSessionInfo(sessionId);
-  const isRemote = activeSession && (activeSession.type === 'ssh' || activeSession.type === 'telnet');
+  const isRemote = activeSession && isRemoteSessionType(activeSession.type);
+  const atCommandPort = !isRemote && isLikelyAtPort(
+    activeSession?.port || terminalMap.get(state.activeTerminalKey)?.port
+  );
   const endpoint = state.sendMode === 'hex' && !isRemote ? 'send-hex' : 'send-text';
   const body = state.sendMode === 'hex' && !isRemote
     ? { hex: text }
     : { text: isRemote ? text + '\n' : text, lineEnding: state.serialConfig.lineEnding };
   state.commandHistory = [text, ...state.commandHistory.filter((item) => item !== text)].slice(0, 120);
   state.historyCursor = -1;
-  // Clear input after sending so old text doesn't linger
-  if (input) {
+  // AT command ports commonly omit the terminal echo. Draw the outgoing line
+  // locally so both the composer and Quick Commands leave a readable command
+  // in front of the device's OK/ERROR response.
+  if (atCommandPort) {
+    writeLocalAtCommandEcho(sessionId, text);
+  }
+  // Keep AT polling commands in place for a quick repeat. Other terminal types
+  // retain their existing clear-after-send behavior.
+  if (input && !atCommandPort) {
     input.value = '';
   }
   setBusy(true, 'Running command');
@@ -9061,6 +9260,16 @@ function autoReplyWantsFeed() {
   return state.autoReply.enabled && autoReplyHasUsableRules();
 }
 
+function autoReplyAppliesToSession(sessionId) {
+  return !isAdbSessionId(sessionId);
+}
+
+function isAdbSessionId(sessionId, fallbackType = '') {
+  if (String(sessionId || '').startsWith('adb_')) return true;
+  const type = String(fallbackType || getActiveSessionInfo(sessionId)?.type || '').toLowerCase();
+  return type === 'adb';
+}
+
 function autoReplyRuleMatches(rule, line) {
   const pattern = String(rule.pattern || '');
   if (!pattern || !line) { return false; }
@@ -9802,6 +10011,10 @@ function applyAppSettings(settingsProfile) {
   if (els.settingAutoOpenAtPanel) {
     els.settingAutoOpenAtPanel.checked = autoOpenAt;
   }
+  if (els.settingAutoOpenQuickCommandsAtPort) {
+    els.settingAutoOpenQuickCommandsAtPort.checked =
+      settingsProfile?.autoOpenQuickCommandsAtPort !== false;
+  }
   const scrollback = clampScrollback(settingsProfile?.scrollback);
   updateScrollbackControl(scrollback);
   applyScrollbackToTerminals(scrollback);
@@ -9887,6 +10100,9 @@ function readAppSettings() {
     theme: normalizeAppTheme(state.profile.settings?.theme),
     language: window.probexI18n.normalize(state.profile.settings?.language),
     autoOpenAtPanel: Boolean(els.settingAutoOpenAtPanel?.checked ?? true),
+    autoOpenQuickCommandsAtPort: Boolean(
+      els.settingAutoOpenQuickCommandsAtPort?.checked ?? true
+    ),
     atPanelVisible: Boolean(state.atPanelVisible),
     terminalTimestamps: state.terminalTimestamps,
     scrollback: clampScrollback(els.settingScrollback?.value ?? state.profile.settings?.scrollback),
@@ -10375,6 +10591,14 @@ function initNewSessionModal() {
   nsModal.sessionName = document.getElementById('ns-session-name');
   nsModal.sessionName?.addEventListener('input', () => { nsModal.nameTouched = true; });
 
+  // ADB fields
+  nsModal.adbSerial = document.getElementById('ns-adb-serial');
+  nsModal.adbCommand = document.getElementById('ns-adb-command');
+  nsModal.adbPty = document.getElementById('ns-adb-pty');
+  nsModal.adbRefreshBtn = document.getElementById('ns-adb-refresh');
+  nsModal.adbStatus = document.getElementById('ns-adb-status');
+  nsModal.adbSummaryText = document.getElementById('ns-adb-summary-text');
+
   // SSH fields
   nsModal.sshHost = document.getElementById('ns-ssh-host');
   nsModal.sshPort = document.getElementById('ns-ssh-port');
@@ -10446,7 +10670,11 @@ function initNewSessionModal() {
 
   nsModal.baudSelect?.addEventListener('change', updateModalConnect);
 
-  // SSH/Telnet input change updates connect button state
+  // ADB/SSH/Telnet input change updates connect button state
+  nsModal.adbSerial?.addEventListener('change', updateModalConnect);
+  nsModal.adbCommand?.addEventListener('input', updateModalConnect);
+  nsModal.adbPty?.addEventListener('change', updateModalConnect);
+  nsModal.adbRefreshBtn?.addEventListener('click', () => void loadAdbDevices());
   nsModal.sshHost?.addEventListener('input', updateModalConnect);
   nsModal.sshPort?.addEventListener('input', updateModalConnect);
   nsModal.sshUser?.addEventListener('input', updateModalConnect);
@@ -10472,11 +10700,14 @@ function switchNsSessionType(type) {
     t.classList.toggle('is-active', t.dataset.nsType === type);
   });
   document.getElementById('ns-serial-fields')?.classList.toggle('hidden', type !== 'serial');
+  document.getElementById('ns-adb-fields')?.classList.toggle('hidden', type !== 'adb');
   document.getElementById('ns-ssh-fields')?.classList.toggle('hidden', type !== 'ssh');
   document.getElementById('ns-telnet-fields')?.classList.toggle('hidden', type !== 'telnet');
   document.getElementById('ns-rdp-fields')?.classList.toggle('hidden', type !== 'rdp');
   // RDP hands off to an external client, so there is no session to name.
   document.getElementById('ns-name-row')?.classList.toggle('hidden', type === 'rdp');
+
+  if (type === 'adb' && !nsModal.adbDevicesLoaded) void loadAdbDevices();
 
   // Show/hide refresh button (only serial has ports to refresh)
   const refreshBtn = document.getElementById('ns-refresh');
@@ -10540,6 +10771,7 @@ async function openNewSessionModal(initialType = 'serial', options = {}) {
   if (!nsModal.el) return;
   nsModal.editingRecentKey = String(options.editKey || '');
   nsModal.selectedPort = '';
+  nsModal.adbDevicesLoaded = false;
   nsModal.nameTouched = false;
   if (nsModal.sessionName) nsModal.sessionName.value = '';
   nsModal.el.classList.remove('hidden');
@@ -10597,6 +10829,43 @@ function closeNewSessionModal() {
   if (nsModalPollTimer) {
     clearInterval(nsModalPollTimer);
     nsModalPollTimer = null;
+  }
+}
+
+async function loadAdbDevices(preferredSerial = '') {
+  const select = nsModal.adbSerial;
+  if (!select) return [];
+  const generation = ++nsModal.adbLoadGeneration;
+  const wanted = String(preferredSerial || select.value || '');
+  if (nsModal.adbRefreshBtn) nsModal.adbRefreshBtn.disabled = true;
+  if (nsModal.adbStatus) nsModal.adbStatus.textContent = 'Checking Android devices…';
+  try {
+    const result = await requestJson('/api/adb/devices');
+    if (generation !== nsModal.adbLoadGeneration) return [];
+    const devices = Array.isArray(result?.devices) ? result.devices : [];
+    select.innerHTML = '<option value="">Default adb device</option>' + devices.map((device) => {
+      const serial = String(device.serial || '');
+      const label = [device.model, serial].filter(Boolean).join(' · ');
+      const state = String(device.state || '');
+      return `<option value="${escapeHtml(serial)}">${escapeHtml(label || serial)}${state && state !== 'device' ? ' [' + escapeHtml(state) + ']' : ''}</option>`;
+    }).join('');
+    if (wanted && devices.some((device) => String(device.serial || '') === wanted)) select.value = wanted;
+    if (nsModal.adbStatus) {
+      if (result?.available === false) nsModal.adbStatus.textContent = result.message || 'adb was not found';
+      else if (!devices.length) nsModal.adbStatus.textContent = result?.message || 'No Android device attached';
+      else nsModal.adbStatus.textContent = `${devices.length} device${devices.length === 1 ? '' : 's'} ready`;
+    }
+    nsModal.adbDevicesLoaded = true;
+    return devices;
+  } catch (error) {
+    if (generation !== nsModal.adbLoadGeneration) return [];
+    if (nsModal.adbStatus) nsModal.adbStatus.textContent = `adb devices failed: ${error.message}`;
+    return [];
+  } finally {
+    if (generation === nsModal.adbLoadGeneration) {
+      if (nsModal.adbRefreshBtn) nsModal.adbRefreshBtn.disabled = false;
+      updateModalConnect();
+    }
   }
 }
 
@@ -10941,6 +11210,9 @@ function renderModalRecents() {
     if (type === 'serial') {
       label = escapeHtml(entry.port || '');
       isSelected = nsModal.selectedPort === entry.port;
+    } else if (type === 'adb') {
+      label = escapeHtml(entry.adbSerial || entry.serial || 'Default adb device');
+      isSelected = Boolean(nsModal.adbSerial && String(nsModal.adbSerial.value || '') === String(entry.adbSerial || entry.serial || ''));
     } else if (type === 'ssh') {
       var userHost = (entry.username ? entry.username + '@' : '') + (entry.host || '');
       var sshPort = entry.sshPort || 22;
@@ -11016,6 +11288,12 @@ function selectModalRecent(dedupKey) {
     if (nsModal.sshPassword) nsModal.sshPassword.value = '';
     if (nsModal.sshKeyFile) nsModal.sshKeyFile.value = '';
     updateSshAuthFields();
+  } else if (type === 'adb') {
+    if (nsModal.adbSerial) nsModal.adbSerial.value = entry.adbSerial || entry.serial || '';
+    switchNsSessionType('adb');
+    void loadAdbDevices(entry.adbSerial || entry.serial || '');
+    if (nsModal.adbCommand) nsModal.adbCommand.value = entry.command || '';
+    if (nsModal.adbPty) nsModal.adbPty.checked = entry.allocatePty !== false;
   } else if (type === 'telnet') {
     switchNsSessionType('telnet');
     if (nsModal.telnetHost) nsModal.telnetHost.value = entry.host || '';
@@ -11059,6 +11337,9 @@ function modalSessionTarget() {
     const username = (nsModal.sshAuthMethod?.value || 'password') === 'prompt'
       ? '' : (nsModal.sshUser?.value || '').trim();
     return host ? { type, host, sshPort: Number(nsModal.sshPort?.value || 22), username } : null;
+  }
+  if (type === 'adb') {
+    return { type, adbSerial: String(nsModal.adbSerial?.value || ''), serial: String(nsModal.adbSerial?.value || '') };
   }
   if (type === 'telnet') {
     const host = (nsModal.telnetHost?.value || '').trim();
@@ -11108,6 +11389,15 @@ function editedRecentSessionPayload() {
       command: visibleStartupCommand(nsModal.sshCommand?.value) || SSH_LOGIN_SHELL_COMMAND,
       strictHostKeyChecking: nsModal.sshStrictCheck?.checked ?? true,
       getPty: nsModal.sshGetPty?.checked === true,
+    };
+  }
+  if (type === 'adb') {
+    return {
+      type,
+      adbSerial: String(nsModal.adbSerial?.value || ''),
+      serial: String(nsModal.adbSerial?.value || ''),
+      command: (nsModal.adbCommand?.value || '').trim(),
+      allocatePty: nsModal.adbPty?.checked !== false,
     };
   }
   if (type === 'telnet') {
@@ -11179,7 +11469,10 @@ function updateModalConnect() {
   if (!nsModal.connectBtn) return;
 
   const type = nsModal.sessionType;
-  if (type === 'ssh') {
+  if (type === 'adb') {
+    nsModal.connectBtn.disabled = false;
+    updateAdbModalSummary();
+  } else if (type === 'ssh') {
     const host = (nsModal.sshHost?.value || '').trim();
     nsModal.connectBtn.disabled = !host;
     updateSshModalSummary();
@@ -11197,7 +11490,11 @@ function updateModalConnect() {
   }
 
   if (nsModal.selectedInfo && nsModal.selectedLabel) {
-    if (type === 'ssh') {
+    if (type === 'adb') {
+      const serial = String(nsModal.adbSerial?.value || '');
+      nsModal.selectedLabel.textContent = `adb ${serial || 'default device'} · ${(nsModal.adbCommand?.value || '').trim() || 'interactive shell'}`;
+      nsModal.selectedInfo.classList.remove('hidden');
+    } else if (type === 'ssh') {
       const host = (nsModal.sshHost?.value || '').trim();
       if (host) {
         const port = nsModal.sshPort?.value || '22';
@@ -11236,6 +11533,14 @@ function updateModalConnect() {
   }
 }
 
+function updateAdbModalSummary() {
+  if (!nsModal.adbSummaryText) return;
+  const serial = String(nsModal.adbSerial?.value || '');
+  const command = (nsModal.adbCommand?.value || '').trim();
+  const pty = nsModal.adbPty?.checked !== false ? 'PTY' : 'no PTY';
+  nsModal.adbSummaryText.textContent = `adb ${serial || 'default device'} · ${command || 'interactive shell'} · ${pty}`;
+}
+
 function updateSshModalSummary() {
   const host = (nsModal.sshHost?.value || '').trim();
   const port = nsModal.sshPort?.value || '22';
@@ -11262,6 +11567,7 @@ async function connectFromModal() {
   }
   // Named before connecting, so the new session shows its name from the start.
   applyModalSessionName();
+  if (nsModal.sessionType === 'adb') { await connectAdbFromModal(); return; }
   if (nsModal.sessionType === 'ssh') { await connectSshFromModal(); return; }
   if (nsModal.sessionType === 'telnet') { await connectTelnetFromModal(); return; }
   if (nsModal.sessionType === 'rdp') { await launchRdpFromModal(); return; }
@@ -11291,6 +11597,23 @@ async function connectFromModal() {
     xonxoff: state.serialConfig.xonxoff,
   });
 
+}
+
+async function connectAdbFromModal() {
+  const body = {
+    serial: String(nsModal.adbSerial?.value || ''),
+    command: (nsModal.adbCommand?.value || '').trim(),
+    allocatePty: nsModal.adbPty?.checked !== false,
+  };
+  closeNewSessionModal();
+  try {
+    const result = await requestJson('/api/adb/connect', { method: 'POST', body });
+    adoptOpenedSession(result);
+    appendTerminal(`[app] ADB shell opened: ${body.serial || 'default device'}. Session: ${result.sessionId}`);
+    await refreshSessions();
+  } catch (error) {
+    appendTerminal(`[app] ADB connect failed: ${error.message}`);
+  }
 }
 
 async function connectTelnetFromModal() {
@@ -12627,10 +12950,12 @@ function qcImportCommands(imported) {
 
 function connectSocket() {
   const socket = new WebSocket(wsUrl);
+  eventSocket = socket;
   socket.addEventListener('open', () => {
     appendTerminal('[app] realtime channel connected.');
   });
   socket.addEventListener('close', () => {
+    if (eventSocket === socket) eventSocket = null;
     appendTerminal('[app] realtime channel closed; retrying...');
     setTimeout(connectSocket, 1500);
   });
@@ -12736,6 +13061,7 @@ async function handleSocketMessage(payload) {
     if ((payload.state === 'failed' || payload.state === 'disconnected' || payload.state === 'closed')
       && payload.sessionId === state.sessionId
       && Date.now() > state.suppressReconnectUntil) {
+      discardQueuedTerminalInput(payload.sessionId);
       state.sessionId = '';
       // The monitored port went away — a yanked cable, a device that reset, a
       // failure. Nothing is arriving from it any more, so tracking has to stop
@@ -12778,6 +13104,10 @@ async function handleSocketMessage(payload) {
     // A bridge that fails to open a port reports here, asynchronously, long
     // after the connect call returned 200.
     appendTerminalForSession(`[stderr] ${payload.message.trim()}`, payload.sessionId);
+  }
+  if (payload.type === 'session.input_error' && payload.message) {
+    appendTerminal(`[app] terminal input failed: ${payload.message}`);
+    return;
   }
   if (payload.type === 'highlightRules' && Array.isArray(payload.rules)) {
     loadHighlightRules(payload.rules);
@@ -12978,7 +13308,7 @@ function flushTerminalDataQueue() {
       // runs when the terminal is not ready yet, and a prompt must still be
       // answered. It follows the write so a hint drawn for a prompt in this
       // chunk is queued after the prompt's own text, not before it.
-      autoReplyFeedRaw(text);
+      if (autoReplyAppliesToSession(sessionId)) autoReplyFeedRaw(text);
       // New output moves every match below it, so a count taken before this
       // chunk would name rows that no longer hold the term. Debounced inside.
       scheduleFindRefresh();
@@ -13081,7 +13411,7 @@ function renderSessions(sessions) {
     const stateLabel = String(session.state || '').toLowerCase();
     const isConnected = stateLabel === 'connected';
     const isFailed = stateLabel === 'failed' || stateLabel === 'closed';
-    const isRemote = session.type === 'ssh' || session.type === 'telnet';
+    const isRemote = isRemoteSessionType(session.type);
     const alias = sessionAliasFor(session);
     const targetName = escapeHtml(liveSessionTargetName(session));
     const displayName = alias ? escapeHtml(alias) : targetName;
@@ -13193,6 +13523,7 @@ function selectSessionForView(sessionId) {
   if (state.activeTab !== 'terminal') {
     setActiveTab('terminal');
   }
+  autoOpenQuickCommandsForAtPort(info.port);
 
   if (stateLabel === 'failed' || stateLabel === 'connecting' || stateLabel === 'closed' || stateLabel === 'disconnected') {
     appendTerminal(`[app] viewing ${info.port || sessionId} (${stateLabel}). Press R to retry or refresh sessions.`);
@@ -13227,6 +13558,10 @@ function retrySession(sessionId) {
   const session = (state.sessionsCache || []).find((item) => item.sessionId === sessionId);
   if (!session) return;
   const type = String(session.type || 'serial').toLowerCase();
+  if (type === 'adb') {
+    void openRetryAdbModal(session);
+    return;
+  }
   if (type === 'ssh') {
     openRetrySshModal(session);
     return;
@@ -13246,6 +13581,16 @@ function retrySession(sessionId) {
     rtscts: !!(session.flowControl && session.flowControl.rtscts),
     dsrdtr: !!(session.flowControl && session.flowControl.dsrdtr),
   });
+}
+
+async function openRetryAdbModal(session) {
+  await openNewSessionModal('adb');
+  const serial = String(session.adbSerial || session.host || session.port || '');
+  await loadAdbDevices(serial);
+  if (nsModal.adbSerial) nsModal.adbSerial.value = serial;
+  if (nsModal.adbCommand) nsModal.adbCommand.value = session.command || '';
+  if (nsModal.adbPty) nsModal.adbPty.checked = session.allocatePty !== false;
+  updateModalConnect();
 }
 
 async function openRetrySshModal(session) {
@@ -13305,7 +13650,7 @@ function renderDrawerSessions(sessions) {
     const stateLabel = String(session.state || '').toLowerCase();
     const isConnected = stateLabel === 'connected';
     const isFailed = stateLabel === 'failed' || stateLabel === 'closed';
-    const isRemote = session.type === 'ssh' || session.type === 'telnet';
+    const isRemote = isRemoteSessionType(session.type);
     const alias = sessionAliasFor(session);
     const targetName = escapeHtml(liveSessionTargetName(session));
     const displayName = alias ? escapeHtml(alias) : targetName;
@@ -13394,7 +13739,7 @@ function sessionDragHandleMarkup(dotClass) {
 
 function liveSessionOrderKey(session) {
   const type = String(session?.type || 'serial').toLowerCase();
-  if (type === 'ssh' || type === 'telnet') {
+  if (isRemoteSessionType(type)) {
     return `live:${type}:${session.host || session.port || session.sessionId}`;
   }
   return `live:${type}:${session?.port || session?.sessionId || ''}`;
@@ -13462,7 +13807,7 @@ function liveSessionMenuSpecs(sessionId) {
   const session = (state.sessionsCache || []).find((item) => item.sessionId === sessionId);
   if (!session) return [];
   const isConnected = String(session.state || '').toLowerCase() === 'connected';
-  const name = session.type === 'ssh' || session.type === 'telnet'
+  const name = isRemoteSessionType(session.type)
     ? `${session.type}://${session.host || session.port || sessionId}`
     : String(session.port || sessionId);
   const specs = [{ label: 'Open View', hint: 'Double-click', run: () => selectSessionForView(sessionId) }];
@@ -13471,11 +13816,11 @@ function liveSessionMenuSpecs(sessionId) {
   } else {
     specs.push({ label: 'Reconnect', hint: 'R', run: () => void retrySession(sessionId) });
   }
-  const isRemote = session.type === 'ssh' || session.type === 'telnet';
+  const isRemote = isRemoteSessionType(session.type);
   specs.push({
     label: 'Duplicate',
     // A serial port is opened exclusively, so a second session on it cannot exist.
-    hint: isRemote ? '' : 'SSH / Telnet only',
+    hint: isRemote ? '' : 'ADB / SSH / Telnet only',
     disabled: !isRemote,
     run: () => void duplicateSession(sessionId),
   });
@@ -13500,9 +13845,15 @@ async function duplicateSession(sessionId) {
   const session = (state.sessionsCache || []).find((item) => item.sessionId === sessionId);
   if (!session) return;
   const type = String(session.type || '').toLowerCase();
-  if (type !== 'ssh' && type !== 'telnet') return;
+  if (!isRemoteSessionType(type)) return;
   const portFromLabel = Number(String(session.port || '').split(':').pop()) || 0;
-  const body = type === 'ssh'
+  const body = type === 'adb'
+    ? {
+      serial: session.adbSerial || session.host || session.port || '',
+      command: session.command || '',
+      allocatePty: session.allocatePty !== false,
+    }
+    : type === 'ssh'
     ? {
       host: session.host,
       port: session.sshPort || portFromLabel || 22,
@@ -13524,7 +13875,7 @@ async function duplicateSession(sessionId) {
   try {
     const result = await requestJson(`/api/${type}/connect`, { method: 'POST', body });
     adoptOpenedSession(result);
-    appendTerminal(`[app] Duplicated ${type}://${session.host}. Session: ${result.sessionId}`);
+    appendTerminal(`[app] Duplicated ${type}${session.host ? '://' + session.host : ''}. Session: ${result.sessionId}`);
     await refreshSessions();
   } catch (error) {
     appendTerminal(`[app] Duplicate failed: ${error.message}`);
@@ -13732,6 +14083,13 @@ function recentEntryTargetLabels(entry) {
   if (typeLabel === 'serial') {
     return { name: entry.port || '', meta: (entry.baudrate || '') + ' baud', icon: 'usb' };
   }
+  if (typeLabel === 'adb') {
+    return {
+      name: 'adb://' + (entry.adbSerial || entry.serial || 'default device'),
+      meta: entry.command || 'interactive shell',
+      icon: 'usb-adb',
+    };
+  }
   if (typeLabel === 'ssh') {
     return {
       name: 'ssh://' + ((entry.username ? entry.username + '@' : '') + (entry.host || '') + ':' + (entry.sshPort || 22)),
@@ -13854,6 +14212,9 @@ function recentEntryDedupKey(entry) {
   if (entry.type === 'serial') {
     return 'serial:' + (entry.port || '').trim() + ':' + (entry.baudrate || 115200);
   }
+  if (entry.type === 'adb') {
+    return 'adb:' + String(entry.adbSerial || entry.serial || '').trim();
+  }
   if (entry.type === 'ssh') {
     return 'ssh:' + (entry.host || '').trim() + ':' + (entry.sshPort || 22) + ':' + (entry.username || '').trim();
   }
@@ -13891,6 +14252,9 @@ function sessionAliasKey(item) {
   if (!item) return '';
   const type = String(item.type || 'serial').toLowerCase();
   const portFromLabel = Number(String(item.port || '').split(':').pop()) || 0;
+  if (type === 'adb') {
+    return `adb:${String(item.adbSerial || item.serial || item.host || '').trim()}`;
+  }
   if (type === 'ssh') {
     const host = String(item.host || '').trim();
     if (!host) return '';
@@ -13966,7 +14330,7 @@ function renameRecentSession(key) {
 
 /** The transport-level name of a live session ("ssh://host", "/dev/ttyUSB0"). */
 function liveSessionTargetName(session) {
-  const isRemote = session.type === 'ssh' || session.type === 'telnet';
+  const isRemote = isRemoteSessionType(session.type);
   return isRemote
     ? `${session.type}://${session.host || session.port || session.sessionId}`
     : String(session.port || session.sessionId || '');
@@ -13997,6 +14361,20 @@ async function reconnectFromRecent(key) {
       rtscts: !!(entry.flowControl && entry.flowControl.rtscts),
       dsrdtr: !!(entry.flowControl && entry.flowControl.dsrdtr),
     });
+  } else if (entry.type === 'adb') {
+    try {
+      const body = {
+        serial: entry.adbSerial || entry.serial || '',
+        command: entry.command || '',
+        allocatePty: entry.allocatePty !== false,
+      };
+      const result = await requestJson('/api/adb/connect', { method: 'POST', body });
+      adoptOpenedSession(result);
+      appendTerminal('[app] ADB reconnected: ' + (body.serial || 'default device') + '. Session: ' + result.sessionId);
+      await refreshSessions();
+    } catch (err) {
+      appendTerminal('[app] ADB reconnect failed: ' + err.message);
+    }
   } else if (entry.type === 'ssh') {
     try {
       var body = {
@@ -14273,7 +14651,7 @@ function recordingForSession(session, matchedIds) {
   const list = (state.recordings || []).filter((r) => !matchedIds?.has(r.recordingId));
   const own = list.find((r) => r.sessionId === session.sessionId);
   if (own) return own;
-  if (session.type === 'ssh' || session.type === 'telnet') return null;
+  if (isRemoteSessionType(session.type)) return null;
   return list.find((r) => r.state === 'waiting' && r.type === 'serial' && r.port && r.port === session.port) || null;
 }
 
@@ -14367,7 +14745,7 @@ function recordingBadgeHtml(recording, result) {
 }
 
 function sessionParamsText(session) {
-  if (session.type === 'ssh' || session.type === 'telnet') {
+  if (isRemoteSessionType(session.type)) {
     const user = session.username ? `${session.username}@` : '';
     return `${String(session.type).toUpperCase()} · ${user}${session.host || session.port || ''}`;
   }
@@ -14416,7 +14794,7 @@ function renderSessionControls(sessions) {
     const stateLabel = String(session.state || '').toLowerCase();
     const isConnected = stateLabel === 'connected';
     const isFailed = stateLabel === 'failed' || stateLabel === 'closed' || stateLabel === 'disconnected';
-    const isRemote = session.type === 'ssh' || session.type === 'telnet';
+    const isRemote = isRemoteSessionType(session.type);
     const sessionAlias = sessionAliasFor(session);
     const displayName = sessionAlias
       ? escapeHtml(sessionAlias)
@@ -17893,7 +18271,7 @@ function renderFooterSession() {
   const sessionType = String(info?.type || '').toLowerCase();
   const port = info?.port || entry?.port || '';
   const baud = info?.baudrate || state.serialConfig.baudrate || '';
-  const isRemote = sessionType === 'ssh' || sessionType === 'telnet';
+  const isRemote = isRemoteSessionType(sessionType);
 
   let stateClass = 'state-idle';
   if (stateLabel === 'connected') {
@@ -17974,7 +18352,7 @@ function terminalSessionDisplay(session, peers) {
   if (!portLabel) portLabel = sessionId.replace(/^sess_/, '').slice(0, 12) || sessionId;
 
   var sessionType = String(session?.type || '').toLowerCase();
-  var isRemoteSession = sessionType === 'ssh' || sessionType === 'telnet';
+  var isRemoteSession = isRemoteSessionType(sessionType);
   var shortPort = portLabel.replace(/^\/dev\//, '');
   var displayText = isRemoteSession ? shortPort : shortPort + ' @ ' + baud;
   var titleText = isRemoteSession
@@ -18316,6 +18694,67 @@ function renderAppEvents() {
 // -- a reordered password is silently wrong -- so sends to one session queue
 // behind each other.
 const rawSendChains = new Map();
+const queuedTerminalInputs = new Map();
+const TERMINAL_INPUT_FLUSH_DELAY_MS = 4;
+
+/** Coalesces xterm's per-key callbacks into one ordered write. */
+function queueTerminalInput(text, targetSessionId) {
+  const sessionId = targetSessionId || resolveActiveSessionId();
+  const value = String(text || '');
+  if (!sessionId || !value) return;
+  if (state.serialFileTransfer.active && state.serialFileTransfer.sessionId === sessionId) return;
+  const protocol = getActiveSessionInfo(sessionId)?.type || 'serial';
+  // ADB has a persistent ordered input channel, so every xterm chunk can go out
+  // immediately with no timer at all. This is the native-shell interaction path.
+  if (protocol === 'adb' && eventSocket?.readyState === 1) {
+    void sendRawDataNow(value, sessionId, protocol);
+    return Promise.resolve();
+  }
+  // Every non-ADB transport keeps its previous direct ordered send path.
+  if (protocol !== 'adb') {
+    return enqueueRawSend(value, sessionId, protocol);
+  }
+  const pending = queuedTerminalInputs.get(sessionId);
+  // A single key goes out now. A short timer is only needed once a write is
+  // already in flight, where it turns the rest of a fast burst into one call.
+  if (!pending && !rawSendChains.has(sessionId)) {
+    return enqueueRawSend(value, sessionId, protocol);
+  }
+  const queued = pending || { text: '', protocol, timer: null };
+  queued.text += value;
+  queued.protocol = protocol;
+  if (queued.timer !== null) clearTimeout(queued.timer);
+  queuedTerminalInputs.set(sessionId, queued);
+  // Enter and control keys must not wait behind the typing window. Large
+  // pastes are also cheaper as one write than as a big batch.
+  if (/[\x00-\x1f\x7f]/.test(value) || queued.text.length >= 1024) {
+    return flushQueuedTerminalInput(sessionId);
+  }
+  queued.timer = setTimeout(() => {
+    void flushQueuedTerminalInput(sessionId);
+  }, TERMINAL_INPUT_FLUSH_DELAY_MS);
+  return Promise.resolve();
+}
+
+function flushQueuedTerminalInput(sessionId) {
+  const queued = queuedTerminalInputs.get(sessionId);
+  if (!queued) return Promise.resolve();
+  if (queued.timer !== null) clearTimeout(queued.timer);
+  queuedTerminalInputs.delete(sessionId);
+  if (!queued.text) return Promise.resolve();
+  if (state.serialFileTransfer.active && state.serialFileTransfer.sessionId === sessionId) {
+    return Promise.resolve();
+  }
+  return enqueueRawSend(queued.text, sessionId, queued.protocol);
+}
+
+function discardQueuedTerminalInput(sessionId) {
+  const key = String(sessionId || '');
+  const queued = queuedTerminalInputs.get(key);
+  if (!queued) return;
+  if (queued.timer !== null) clearTimeout(queued.timer);
+  queuedTerminalInputs.delete(key);
+}
 
 async function sendRawData(text, targetSessionId) {
   const sessionId = targetSessionId || resolveActiveSessionId();
@@ -18325,23 +18764,29 @@ async function sendRawData(text, targetSessionId) {
   if (state.serialFileTransfer.active && state.serialFileTransfer.sessionId === sessionId) {
     return;
   }
-  const previous = rawSendChains.get(sessionId);
-  const current = previous
-    ? previous.then(() => sendRawDataNow(text, sessionId))
-    : sendRawDataNow(text, sessionId);
-  rawSendChains.set(sessionId, current);
-  try {
-    await current;
-  } finally {
-    if (rawSendChains.get(sessionId) === current) { rawSendChains.delete(sessionId); }
-  }
+  // A rule response or another direct send must follow keys the user already
+  // typed, even if those keys are still inside the short coalescing window.
+  if (queuedTerminalInputs.has(sessionId)) await flushQueuedTerminalInput(sessionId);
+  return enqueueRawSend(text, sessionId);
 }
 
-async function sendRawDataNow(text, sessionId) {
+function enqueueRawSend(text, sessionId, protocolOverride = '') {
+  const previous = rawSendChains.get(sessionId);
+  const current = previous
+    ? previous.then(() => sendRawDataNow(text, sessionId, protocolOverride))
+    : sendRawDataNow(text, sessionId, protocolOverride);
+  rawSendChains.set(sessionId, current);
+  return current.finally(() => {
+    if (rawSendChains.get(sessionId) === current) { rawSendChains.delete(sessionId); }
+  });
+}
+
+async function sendRawDataNow(text, sessionId, protocolOverride = '') {
   const activeSession = getActiveSessionInfo(sessionId);
-  const protocol = activeSession?.type || 'serial';
+  const protocol = protocolOverride || activeSession?.type || 'serial';
+  if (protocol === 'adb' && sendRawInputOverEventSocket(text, sessionId)) return;
   try {
-    if (protocol === 'ssh' || protocol === 'telnet') {
+    if (isRemoteSessionType(protocol)) {
       await requestJson(`/api/${protocol}/${encodeURIComponent(sessionId)}/send-text`, {
         method: 'POST',
         body: { text },
@@ -18356,6 +18801,21 @@ async function sendRawDataNow(text, sessionId) {
   } catch (error) {
     appendTerminal(`[app] raw input failed: ${error.message}`);
     writeToTerminals(`\r\n\x1b[31m[raw error] ${error.message}\x1b[0m\r\n`);
+  }
+}
+
+function sendRawInputOverEventSocket(text, sessionId) {
+  if (!eventSocket || eventSocket.readyState !== 1) return false;
+  try {
+    eventSocket.send(JSON.stringify({
+      type: 'session.input',
+      sessionId,
+      encoding: 'base64',
+      data: toBase64Utf8(text),
+    }));
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -20767,6 +21227,7 @@ function getPaletteCommands() {
     { id: 'new-session', title: 'New Serial Session', description: 'Open serial connection dialog', shortcut: 'Ctrl+N', action: () => void openNewSessionModal() },
     { id: 'connect', title: 'Connect Serial Port', description: 'Reconnect last port', action: () => void connectPort() },
     { id: 'disconnect', title: 'Disconnect Serial Port', description: 'Close active serial session', action: () => void disconnectPort() },
+    { id: 'adb-connect', title: 'New ADB Shell', description: 'Open an interactive Android shell', action: () => void openNewSessionModal('adb') },
     { id: 'ssh-connect', title: 'New SSH Session', description: 'Open SSH connection dialog', action: () => void openNewSessionModal('ssh') },
     { id: 'telnet-connect', title: 'New Telnet Session', description: 'Open Telnet connection dialog', action: () => void openNewSessionModal('telnet') },
     { id: 'rdp-connect', title: 'New RDP Session', description: 'Open RDP connection dialog', action: () => void openNewSessionModal('rdp') },

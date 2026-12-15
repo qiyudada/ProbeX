@@ -149,6 +149,20 @@ test('event socket delivers JSON events and serial frames with gap detection', a
   assert.equal(messages[2].gap, 2, 'two dropped chunks must be reported');
 });
 
+test('event socket sends terminal input through the direct input command in order', async () => {
+  const { window, calls } = loadBridge((cmd) => (cmd === 'events_subscribe' ? 11 : null));
+  const socket = new window.WebSocket(config.wsUrl);
+  await new Promise((resolve) => socket.addEventListener('open', resolve));
+  socket.send(JSON.stringify({ type: 'session.input', sessionId: 'adb_1', encoding: 'base64', data: 'bHM=' }));
+  socket.send(JSON.stringify({ type: 'session.input', sessionId: 'adb_1', encoding: 'base64', data: 'DQ==' }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const input = calls.filter((call) => call.cmd === 'session_input');
+  assert.equal(input.length, 2);
+  assert.equal(input[0].args.sessionId, 'adb_1');
+  assert.equal(input[0].args.data, 'bHM=');
+  assert.equal(input[1].args.data, 'DQ==');
+});
+
 test('a dropped folder is rebuilt in one staging root, entry by entry', async () => {
   const { window, calls } = loadBridge((cmd, args) => (cmd === 'desktop_stage_file' ? `/stage/${calls.length}` : null));
   const file = (name, text) => ({

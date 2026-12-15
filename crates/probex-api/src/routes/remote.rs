@@ -1,5 +1,5 @@
-//! SSH / Telnet sessions, SFTP / FTP file operations, RDP, external editors
-//! and protocol file transfers over serial.
+//! ADB / SSH / Telnet sessions, SFTP / FTP file operations, RDP, external
+//! editors and protocol file transfers over serial.
 
 use std::any::Any;
 use std::path::PathBuf;
@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::response::Response;
+use probex_device::protocols::adb::{self, AdbConnectOptions, AdbSession};
 use probex_device::protocols::common::{
     CancelFlag, SessionEvent, TransferControl, TransferProgress,
 };
@@ -26,6 +27,20 @@ use crate::error::{ApiError, ApiResult};
 use crate::ApiState;
 
 // ── Transports ───────────────────────────────────────────────────────────
+
+pub struct AdbTransport(pub AdbSession);
+
+impl RemoteTransport for AdbTransport {
+    fn write<'a>(&'a self, bytes: Vec<u8>) -> BoxFuture<'a, Result<usize, ProbeXError>> {
+        Box::pin(async move { self.0.write(&bytes).await })
+    }
+    fn close(&self) {
+        self.0.close();
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
 
 pub struct SshTransport(pub SshSession);
 
@@ -129,6 +144,75 @@ fn pump(state: &ApiState, session: Arc<Session>, mut events: mpsc::Receiver<Sess
             }
         }
     });
+}
+
+// ── ADB ──────────────────────────────────────────────────────────────────
+
+pub async fn adb_devices() -> ApiResult {
+    Ok(ok(adb::devices().await))
+}
+
+pub async fn adb_connect(State(state): State<ApiState>, JsonBody(body): JsonBody) -> ApiResult {
+    let options = AdbConnectOptions::from_body(&body)?;
+    let serial = options.serial.clone();
+    let command = options.command.clone();
+    let (adb, events) = adb::connect(options).await?;
+    let label = if serial.is_empty() {
+        "default device"
+    } else {
+        &serial
+    };
+    let session = state.service.new_session_prefixed(
+        "adb",
+        SessionInfo {
+            kind: "adb".into(),
+            state: "connected".into(),
+            port: Some(label.to_string()),
+            host: Some(serial.clone()),
+            command: Some(command.clone()),
+            started_at: ids::now_iso(),
+            ..Default::default()
+        },
+    );
+    state.service.start_capture(
+        &session,
+        &json!({ "type": "adb", "serial": serial, "sessionId": session.id }),
+    );
+    session.set_transport(Transport::Remote(Arc::new(AdbTransport(adb))));
+    state.service.register_session(session.clone());
+    pump(&state, session.clone(), events);
+    state.service.recent_add(&json!({
+        "type": "adb",
+        "serial": serial,
+        "command": command,
+        "lastSessionId": session.id,
+    }));
+    state.service.audit(
+        &Actor::Ui,
+        "session.open",
+        Some(&session.id),
+        json!({ "type": "adb", "serial": serial }),
+        "ok",
+    );
+    Ok(ok(session.public()))
+}
+
+pub async fn adb_send_text(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody,
+) -> ApiResult {
+    let session = session_of_kind(&state, &id, "adb", "Session is not an ADB shell")?;
+    session
+        .write(&Actor::Ui, s(&body, "text").into_bytes())
+        .await?;
+    Ok(ok(json!({ "ok": true })))
+}
+
+pub async fn adb_disconnect(State(state): State<ApiState>, Path(id): Path<String>) -> ApiResult {
+    session_of_kind(&state, &id, "adb", "Session is not an ADB shell")?;
+    state.service.disconnect(&id)?;
+    Ok(ok(json!({ "ok": true })))
 }
 
 // ── SSH ──────────────────────────────────────────────────────────────────

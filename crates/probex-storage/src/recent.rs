@@ -121,6 +121,10 @@ pub fn recent_session_key(entry: &Value) -> String {
                 format!("ssh:{host}:{}:{user}", or_default("sshPort", 22))
             }
         }
+        Some("adb") => {
+            let serial = trim(&str_or_empty(g("adbSerial").or_else(|| g("serial")))).to_string();
+            format!("adb:{serial}")
+        }
         Some("telnet") => {
             let host = trim(&str_or_empty(g("host"))).to_string();
             if host.is_empty() {

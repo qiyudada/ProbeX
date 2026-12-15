@@ -57,6 +57,7 @@ fn with_timestamp_setting(
         let is_anchor = key == "atPanelVisible";
         settings.insert(key, entry);
         if is_anchor {
+            settings.insert("autoOpenQuickCommandsAtPort".into(), json!(true));
             settings.insert("terminalTimestamps".into(), json!(false));
             settings.insert(
                 "recordingMaxMb".into(),

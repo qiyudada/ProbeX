@@ -12,7 +12,7 @@ and authorization run in Rust. Python, Node.js and Electron are not required at 
 
 ## Capabilities
 
-- **Multi-session workbench**: serial, SSH, SFTP, Telnet, FTP and RDP sessions in one window, with a side-by-side, stacked or 2×2 grid split terminal to watch up to four ports at once.
+- **Multi-session workbench**: serial, ADB shell, SSH, SFTP, Telnet, FTP and RDP sessions in one window, with a side-by-side, stacked or 2×2 grid split terminal to watch up to four ports at once.
 - **Evidence-oriented capture**: raw bytes are written independently with `raw.bin`,
   `lines.jsonl`, `meta.json` and SHA-256. A busy UI may drop display frames, not capture data.
 - **Device discovery**: enumerate serial ports and the USB device tree, including interfaces,
@@ -37,6 +37,10 @@ cargo run -p probex-desktop
 Create a serial or SSH session from the home screen. A serial connection has the usual port,
 baud rate, data bits, parity and stop bits settings. probeX drives `DTR/RTS` low after opening
 a port by default; this can be changed in the connection settings.
+
+The **ADB** tab in New Session lists devices reported by `adb devices` and opens an
+interactive `adb shell`, with an optional startup command. Android platform-tools must be
+installed; approve the RSA debugging prompt on the Android device on first use.
 
 Use the **Command Palette** at the top center to search and run actions, or press
 `Ctrl+P` (`Cmd+P` on macOS). In a focused Linux terminal, use `Ctrl+Shift+P` to

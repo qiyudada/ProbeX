@@ -1525,6 +1525,10 @@ async fn device_routes_answer_on_this_machine() {
     let (status, ports, _) = call(&h, "GET", "/api/serial/ports?enrich=0", Some(TOKEN), None).await;
     assert_eq!(status, StatusCode::OK, "{ports}");
     assert!(ports["ports"].is_array(), "{ports}");
+    let (status, adb, text) = call(&h, "GET", "/api/adb/devices", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(adb["devices"].is_array(), "{adb}");
+    assert!(adb.get("available").is_some(), "{adb}");
     let (status, sig, _) = call(&h, "GET", "/api/usb/signature", Some(TOKEN), None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(sig.get("supported").is_some());

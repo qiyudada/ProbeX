@@ -133,6 +133,7 @@ pub fn default_profile() -> Value {
             "rawInputEnabled": true,
             "autoOpenAtPanel": true,
             "atPanelVisible": false,
+            "autoOpenQuickCommandsAtPort": true,
             "terminalTimestamps": false,
             "recordingMaxMb": DEFAULT_RECORDING_MAX_MB,
             "highlightRulesCollapsed": true,
@@ -348,6 +349,10 @@ pub fn sanitize_profile(value: &Value) -> Result<Value> {
     settings_out.insert(
         "atPanelVisible".into(),
         json!(is_true(s("atPanelVisible")?)),
+    );
+    settings_out.insert(
+        "autoOpenQuickCommandsAtPort".into(),
+        json!(!is_false(s("autoOpenQuickCommandsAtPort")?)),
     );
     settings_out.insert(
         "terminalTimestamps".into(),
@@ -1284,6 +1289,38 @@ mod tests {
                 sanitize_profile(&json!({"settings": {"terminalTimestamps": !enabled}})).unwrap();
             let restored = apply_config_bundle(&current, &export_config_bundle(&saved)).unwrap();
             assert_eq!(restored.profile["settings"]["terminalTimestamps"], enabled);
+        }
+    }
+
+    #[test]
+    fn at_port_quick_commands_round_trip_and_default_on() {
+        let dir = crate::test_support::test_dir();
+        assert_eq!(
+            default_profile()["settings"]["autoOpenQuickCommandsAtPort"],
+            true
+        );
+        assert_eq!(
+            sanitize_profile(&json!({"settings": {"autoOpenQuickCommandsAtPort": "false"}}))
+                .unwrap()["settings"]["autoOpenQuickCommandsAtPort"],
+            true
+        );
+        for enabled in [false, true] {
+            let profile = sanitize_profile(&json!({
+                "settings": {"autoOpenQuickCommandsAtPort": enabled}
+            }))
+            .unwrap();
+            write_profile(dir.path(), &profile).unwrap();
+            let saved = read_profile(dir.path());
+            assert_eq!(saved["settings"]["autoOpenQuickCommandsAtPort"], enabled);
+            let current = sanitize_profile(&json!({
+                "settings": {"autoOpenQuickCommandsAtPort": !enabled}
+            }))
+            .unwrap();
+            let restored = apply_config_bundle(&current, &export_config_bundle(&saved)).unwrap();
+            assert_eq!(
+                restored.profile["settings"]["autoOpenQuickCommandsAtPort"],
+                enabled
+            );
         }
     }
 

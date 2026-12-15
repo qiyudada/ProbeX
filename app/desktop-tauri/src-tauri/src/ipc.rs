@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, Request};
+use base64::Engine;
 use http_body_util::BodyExt;
+use probex_domain::Actor;
 use probex_runtime::BusEvent;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::State;
@@ -39,6 +41,45 @@ fn send_json(channel: &Channel<InvokeResponseBody>, value: serde_json::Value) ->
     channel
         .send(InvokeResponseBody::Json(value.to_string()))
         .is_ok()
+}
+
+pub fn decode_session_input(encoding: &str, data: &str) -> Result<Vec<u8>, String> {
+    if data.len() > 128 * 1024 {
+        return Err("Input frame is too large".into());
+    }
+    match encoding {
+        "" | "utf8" | "text" => Ok(data.as_bytes().to_vec()),
+        "base64" => base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|error| format!("Invalid base64 input: {error}")),
+        other => Err(format!("Unsupported input encoding: {other}")),
+    }
+}
+
+/// Immediate terminal input for the trusted desktop page. This bypasses the
+/// HTTP-shaped API request path so a keystroke only crosses Tauri IPC and the
+/// session transport instead of also allocating an HTTP request and response.
+#[tauri::command]
+pub async fn session_input(
+    core: State<'_, Arc<Core>>,
+    session_id: String,
+    encoding: String,
+    data: String,
+) -> Result<(), String> {
+    let bytes = decode_session_input(&encoding, &data)?;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let session = core
+        .api
+        .service
+        .session_or_err(&session_id)
+        .map_err(|error| error.message)?;
+    session
+        .write(&Actor::Ui, bytes)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.message)
 }
 
 #[tauri::command]
@@ -201,6 +242,8 @@ pub fn events_unsubscribe(core: State<'_, Arc<Core>>, id: u64) {
 
 #[cfg(test)]
 mod tests {
+    use super::decode_session_input;
+
     #[test]
     fn data_frame_layout() {
         let frame = super::encode_data_frame("s1", 7, b"hi");
@@ -209,5 +252,13 @@ mod tests {
         assert_eq!(u16::from_le_bytes(frame[9..11].try_into().unwrap()), 2);
         assert_eq!(&frame[11..13], b"s1");
         assert_eq!(&frame[13..], b"hi");
+    }
+
+    #[test]
+    fn terminal_input_decoding_is_bounded_and_explicit() {
+        assert_eq!(decode_session_input("base64", "aGk=").unwrap(), b"hi");
+        assert_eq!(decode_session_input("utf8", "aGk=").unwrap(), b"aGk=");
+        assert!(decode_session_input("raw", "aGk=").is_err());
+        assert!(decode_session_input("base64", "not base64").is_err());
     }
 }

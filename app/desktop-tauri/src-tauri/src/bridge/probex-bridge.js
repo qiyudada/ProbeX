@@ -8,7 +8,9 @@
 //     JSON, Markdown and SSE responses all work unchanged;
 //   * `new WebSocket(wsUrl)` becomes an IPC event subscription. Serial bytes
 //     arrive as binary frames carrying a sequence number, so a gap (display
-//     frames dropped under load) is reported instead of hidden.
+//     frames dropped under load) is reported instead of hidden. Its `send`
+//     carries terminal input through a direct one-way-ish Tauri command rather
+//     than rebuilding each keystroke as an HTTP request.
 // The loopback HTTP server still exists for external callers (MCP, VS Code).
 (function installProbexBridge() {
   'use strict';
@@ -136,6 +138,7 @@
       this.onopen = null; this.onmessage = null; this.onclose = null; this.onerror = null;
       this._lastSequence = new Map();
       this._subscription = null;
+      this._inputChain = Promise.resolve();
       const channel = newChannel((message) => this._deliver(message));
       invoke('events_subscribe', { onEvent: channel })
         .then((id) => {
@@ -173,7 +176,24 @@
       this._emit('message', new MessageEvent('message', { data }));
     }
 
-    send() { /* the event stream is one-way, as before */ }
+    send(data) {
+      if (this.readyState !== 1 || typeof data !== 'string') return;
+      let payload;
+      try { payload = JSON.parse(data); } catch { return; }
+      if (!payload || payload.type !== 'session.input' || !payload.sessionId) return;
+      // Keep terminal bytes in order even though Tauri commands are async.
+      this._inputChain = this._inputChain
+        .then(() => invoke('session_input', {
+          sessionId: payload.sessionId,
+          encoding: payload.encoding || 'utf8',
+          data: payload.data || '',
+        }))
+        .catch((error) => {
+          this._emit('message', new MessageEvent('message', {
+            data: { type: 'session.input_error', sessionId: payload.sessionId, message: String(error) },
+          }));
+        });
+    }
 
     close() {
       if (this.readyState === 3) return;

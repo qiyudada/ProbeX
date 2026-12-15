@@ -170,6 +170,7 @@ fn run_desktop() {
             ipc::api_abort,
             ipc::events_subscribe,
             ipc::events_unsubscribe,
+            ipc::session_input,
             commands::desktop_show_open_dialog,
             commands::desktop_show_save_dialog,
             commands::desktop_read_clipboard_files,

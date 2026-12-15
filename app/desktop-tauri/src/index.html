@@ -1934,6 +1934,15 @@
                   </div>
                   <div class="settings-row">
                     <div class="settings-row-text">
+                      <label for="setting-auto-open-quick-commands-at-port" class="settings-row-title">Open Quick Commands for AT ports</label>
+                      <div id="setting-auto-open-quick-commands-at-port-description" class="settings-row-desc">When the terminal shows an AT command port and the sidebar is expanded, bring Quick Commands to the front automatically. On by default.</div>
+                    </div>
+                    <div class="settings-row-control">
+                      <input id="setting-auto-open-quick-commands-at-port" type="checkbox" checked aria-describedby="setting-auto-open-quick-commands-at-port-description">
+                    </div>
+                  </div>
+                  <div class="settings-row">
+                    <div class="settings-row-text">
                       <div class="settings-row-title">Show AT panel now</div>
                       <div class="settings-row-desc">Instantly show or hide the AT command composer at the bottom of terminal view.</div>
                     </div>
@@ -2180,6 +2189,7 @@
         <!-- Session type tabs -->
         <div class="ns-type-tabs">
           <button class="ns-type-tab is-active" data-ns-type="serial">Serial</button>
+          <button class="ns-type-tab" data-ns-type="adb">ADB</button>
           <button class="ns-type-tab" data-ns-type="ssh">SSH</button>
           <button class="ns-type-tab" data-ns-type="telnet">Telnet</button>
           <button class="ns-type-tab" data-ns-type="rdp">RDP</button>
@@ -2265,6 +2275,36 @@
           <span id="ns-selected-label"></span>
         </div>
         </div><!-- /ns-serial-fields -->
+
+        <!-- ADB config (shown when ADB tab active) -->
+        <div id="ns-adb-fields" class="ns-type-fields hidden">
+          <div class="ns-config-row">
+            <div class="ns-field ns-field-wide">
+              <span class="ns-field-label">ADB device</span>
+              <select id="ns-adb-serial" class="compact-select">
+                <option value="">Default adb device</option>
+              </select>
+            </div>
+            <div class="ns-field">
+              <span class="ns-field-label">&nbsp;</span>
+              <button id="ns-adb-refresh" class="action-btn" type="button">Refresh devices</button>
+            </div>
+          </div>
+          <div class="ns-config-row">
+            <div class="ns-field ns-field-wide">
+              <span class="ns-field-label">Startup command (optional)</span>
+              <input id="ns-adb-command" class="compact-input" type="text" placeholder="Leave empty for an interactive shell">
+            </div>
+            <div class="ns-field">
+              <label class="toggle-label"><input id="ns-adb-pty" type="checkbox" checked> Allocate PTY</label>
+            </div>
+          </div>
+          <div id="ns-adb-status" class="ns-selected-info">Checking Android devices…</div>
+          <div class="ns-ssh-summary">
+            <span class="ns-ssh-summary-title">adb target</span>
+            <span id="ns-adb-summary-text">Default device · interactive shell</span>
+          </div>
+        </div><!-- /ns-adb-fields -->
 
         <!-- SSH config (shown when SSH tab active) -->
         <div id="ns-ssh-fields" class="ns-type-fields hidden">

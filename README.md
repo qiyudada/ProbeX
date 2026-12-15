@@ -11,7 +11,7 @@ Rust 中执行；运行时不需要 Python、Node.js 或 Electron。
 
 ## 主要能力
 
-- **多会话终端**：同时管理多个串口、SSH、SFTP、Telnet、FTP 和 RDP 会话；终端可左右、上下或 2×2 网格分屏，同时查看最多四个端口。
+- **多会话终端**：同时管理多个串口、ADB Shell、SSH、SFTP、Telnet、FTP 和 RDP 会话；终端可左右、上下或 2×2 网格分屏，同时查看最多四个端口。
 - **证据式采集**：原始字节独立落盘，生成 `raw.bin`、`lines.jsonl`、`meta.json` 和
   SHA-256；界面繁忙时只丢失显示帧，不丢失采集数据。
 - **设备识别**：枚举串口与 USB 设备树，识别接口、驱动和可能的设备角色。
@@ -31,6 +31,10 @@ cargo run -p probex-desktop
 
 启动后从首页新建串口或 SSH 会话。常用的串口参数包括端口、波特率、数据位、校验位和
 停止位；打开串口后会默认把 `DTR/RTS` 置低，可在连接设置中修改。
+
+新建会话的 **ADB** 页会列出 `adb devices` 已识别的 Android 设备，可从中打开交互式
+`adb shell`，也可填入可选启动命令。系统需要安装 Android platform-tools；首次连接时
+请在 Android 设备上确认 RSA 调试授权。
 
 点击窗口顶部居中的**命令面板**可搜索并运行操作，也可按 `Ctrl+P`（macOS 为
 `Cmd+P`）。Linux 终端获得焦点时使用 `Ctrl+Shift+P`，避免向设备发送控制字节。

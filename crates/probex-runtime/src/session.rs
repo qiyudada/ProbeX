@@ -420,6 +420,11 @@ impl Session {
                 json!(info.file_transfer_ready.unwrap_or(false)),
             );
         }
+        if info.kind == "adb" {
+            obj.insert("host".into(), json!(info.host));
+            obj.insert("adbSerial".into(), json!(info.host));
+            obj.insert("command".into(), json!(info.command));
+        }
         if info.kind == "telnet" {
             obj.insert("host".into(), json!(info.host));
             obj.insert("sshPort".into(), json!(info.remote_port));

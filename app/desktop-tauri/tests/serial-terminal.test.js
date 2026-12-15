@@ -8,8 +8,57 @@ async function boot() {
   return probe;
 }
 
+function fakeControl(value = '') {
+  return {
+    value,
+    checked: false,
+    disabled: false,
+    hidden: false,
+    textContent: '',
+    style: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    addEventListener() {},
+    setAttribute() {},
+    removeAttribute() {},
+    focus() {},
+    setSelectionRange() {},
+  };
+}
+
+function fakeSidebarBlock() {
+  const makeClassList = () => {
+    const names = new Set();
+    return {
+      names,
+      toggle(name, enabled) { if (enabled) names.add(name); else names.delete(name); },
+      remove(name) { names.delete(name); },
+      contains(name) { return names.has(name); },
+    };
+  };
+  const block = {
+    classList: makeClassList(),
+    body: { classList: makeClassList() },
+    toggleBtn: { title: '', setAttribute() {} },
+  };
+  block.querySelector = (selector) => {
+    if (selector === '.block-body') return block.body;
+    if (selector === '.sidebar-collapse-btn') return block.toggleBtn;
+    return null;
+  };
+  return block;
+}
+
 test('connecting a port uses the AT role shown in the picker before slow refreshes', async (t) => {
-  const probe = await boot();
+  const quickBlock = fakeSidebarBlock();
+  const autoOpenSetting = fakeControl();
+  autoOpenSetting.checked = true;
+  const probe = bootRenderer({
+    elements: {
+      'sidebar-quick': () => quickBlock,
+      'setting-auto-open-quick-commands-at-port': () => autoOpenSetting,
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 60));
   t.after(() => probe.cleanup());
   probe.read(`
     state.profile.settings.autoOpenAtPanel = true;
@@ -33,6 +82,8 @@ test('connecting a port uses the AT role shown in the picker before slow refresh
   assert.equal(probe.read('state.atPanelVisible'), true);
   assert.equal(visibleWhenSaved, true, 'the opened state is included in the connection save');
   assert.equal(probe.call('isLikelyAtPort', 'COM7'), true, 'other UI uses the same port role');
+  assert.equal(probe.read('state.sidebarExpandedBlock'), 'sidebar-quick',
+    'a new AT session opens Quick Commands beside the terminal');
 
   probe.call('setAtPanelVisible', false);
   finishRefresh();
@@ -121,6 +172,164 @@ test('switching between open sessions follows each serial port AT role', async (
   probe.call('selectSessionForView', 'at-session');
   assert.equal(probe.read('state.atPanelVisible'), false,
     're-selecting the same session keeps a manual close');
+});
+
+test('an AT session opens Quick Commands when the sidebar is expanded', async (t) => {
+  const quickBlock = fakeSidebarBlock();
+  const autoOpenSetting = fakeControl();
+  autoOpenSetting.checked = true;
+  const probe = bootRenderer({
+    elements: {
+      'sidebar-quick': () => quickBlock,
+      'setting-auto-open-quick-commands-at-port': () => autoOpenSetting,
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  t.after(() => probe.cleanup());
+  const entry = {
+    xterm: { focus() {} },
+    xtermFit: {},
+    observer: { disconnect() {} },
+    vpEl: {},
+    slot: { style: {}, querySelector() { return null; } },
+    text: '',
+    port: 'COM316',
+  };
+  probe.sandbox.__atEntry = entry;
+  probe.sandbox.fitAndSnapTerminal = () => {};
+  probe.sandbox.scheduleAnalysisRefresh = () => {};
+  probe.sandbox.scheduleLiveLineNumberRefresh = () => {};
+  probe.sandbox.refreshActiveSessionItemClass = () => {};
+  probe.sandbox.renderSessionControls = () => {};
+  probe.sandbox.updateFooterStatus = () => {};
+  probe.read(`
+    state.profile.settings.autoOpenQuickCommandsAtPort = true;
+    state.portCatalog = new Map([['COM316', { device: 'COM316', role: 'at' }]]);
+    state.sessionsCache = [{ sessionId: 'at-session', type: 'serial', port: 'COM316', state: 'connected' }];
+    state.activeTab = 'home';
+    state.sidebarCollapsed = false;
+    state.sidebarExpandedBlock = '';
+    terminalMap.set('at-session', __atEntry);
+  `);
+
+  probe.call('selectSessionForView', 'at-session');
+  assert.equal(probe.read('state.sidebarExpandedBlock'), 'sidebar-quick');
+  assert.ok(quickBlock.classList.contains('is-expanded'));
+
+  autoOpenSetting.checked = false;
+  probe.call('setBlockExpanded', '');
+  probe.call('autoOpenQuickCommandsForAtPort', 'COM316');
+  assert.equal(probe.read('state.sidebarExpandedBlock'), '', 'the preference can disable auto-open');
+  assert.equal(probe.call('readAppSettings').autoOpenQuickCommandsAtPort, false);
+
+  autoOpenSetting.checked = true;
+  probe.read('state.sidebarCollapsed = true');
+  probe.call('autoOpenQuickCommandsForAtPort', 'COM316');
+  assert.equal(probe.read('state.sidebarExpandedBlock'), '',
+    'auto-open never expands a sidebar the user collapsed');
+});
+
+test('AT command sends keep the composer text and write a local echo', async (t) => {
+  const input = fakeControl('AT+CSQ');
+  const probe = bootRenderer({ elements: { 'terminal-input': () => input } });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  t.after(() => probe.cleanup());
+  const writes = [];
+  probe.sandbox.__writes = writes;
+  probe.read(`
+    state.profile.settings.autoOpenQuickCommandsAtPort = true;
+    state.portCatalog = new Map([['COM316', { device: 'COM316', role: 'at' }]]);
+    state.sessionsCache = [{ sessionId: 'at-session', type: 'serial', port: 'COM316', state: 'connected' }];
+    state.sessionId = 'at-session';
+    state.activeTerminalKey = 'at-session';
+    terminalMap.set('at-session', {
+      xterm: { write(text, done) { __writes.push(text); if (done) done(); } },
+      text: '',
+      port: 'COM316',
+    });
+    state.terminalText = '';
+  `);
+  const requests = [];
+  probe.sandbox.requestJson = async (url, options) => {
+    requests.push({ url, options });
+    return {};
+  };
+
+  await probe.call('sendCommand');
+
+  assert.equal(input.value, 'AT+CSQ', 'the AT command stays available for a repeat send');
+  assert.equal(requests.length, 1);
+  assert.deepEqual(writes, ['AT+CSQ\r\n']);
+  assert.match(probe.read('state.terminalText'), /AT\+CSQ\r?\n/);
+});
+
+test('non-AT serial sends keep their normal clear and skip the local echo', async (t) => {
+  const input = fakeControl('linux-command');
+  const probe = bootRenderer({ elements: { 'terminal-input': () => input } });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  t.after(() => probe.cleanup());
+  const writes = [];
+  probe.sandbox.__writes = writes;
+  probe.read(`
+    state.portCatalog = new Map([['COM8', { device: 'COM8', role: 'diag' }]]);
+    state.sessionsCache = [{ sessionId: 'diag-session', type: 'serial', port: 'COM8', state: 'connected' }];
+    state.sessionId = 'diag-session';
+    state.activeTerminalKey = 'diag-session';
+    terminalMap.set('diag-session', {
+      xterm: { write(text, done) { __writes.push(text); if (done) done(); } },
+      text: '',
+      port: 'COM8',
+    });
+    state.terminalText = '';
+  `);
+  probe.sandbox.requestJson = async () => ({});
+
+  await probe.call('sendCommand');
+
+  assert.equal(input.value, '', 'non-AT terminals retain clear-after-send');
+  assert.deepEqual(writes, [], 'device-echoing terminals are not given a duplicate line');
+});
+
+test('Quick Commands use the same visible AT echo path', async (t) => {
+  const input = fakeControl();
+  const probe = bootRenderer({
+    elements: {
+      'terminal-input': () => input,
+      'qc-search': () => fakeControl(),
+      'quick-command-list': () => ({ innerHTML: '', querySelectorAll: () => [] }),
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  t.after(() => probe.cleanup());
+  const writes = [];
+  probe.sandbox.__writes = writes;
+  probe.read(`
+    state.profile.settings.autoOpenQuickCommandsAtPort = true;
+    state.profile.quickCommands = [];
+    state.portCatalog = new Map([['COM316', { device: 'COM316', role: 'at' }]]);
+    state.sessionsCache = [{ sessionId: 'at-session', type: 'serial', port: 'COM316', state: 'connected' }];
+    state.sessionId = 'at-session';
+    state.activeTerminalKey = 'at-session';
+    terminalMap.set('at-session', {
+      xterm: { write(text, done) { __writes.push(text); if (done) done(); } },
+      text: '',
+      port: 'COM316',
+    });
+    state.terminalText = '';
+  `);
+  const requests = [];
+  probe.sandbox.requestJson = async (url, options) => {
+    requests.push({ url, options });
+    return {};
+  };
+  probe.sandbox.saveProfile = async () => true;
+
+  await probe.call('qcExecuteCommand', 'at_at');
+
+  assert.equal(input.value, 'AT');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].options.body.text, 'AT');
+  assert.ok(writes.includes('AT\r\n'));
 });
 
 test('port scans update the catalog used by recent connections', async (t) => {

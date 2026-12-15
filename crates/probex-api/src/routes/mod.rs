@@ -132,6 +132,11 @@ pub fn build(state: ApiState) -> Router {
         .route("/api/iperf/report", post(iperf::report))
         .route("/api/iperf/save-report", post(iperf::save_report))
         // remote protocols and editor
+        .route("/api/adb/devices", get(remote::adb_devices))
+        .route("/api/adb/connect", post(remote::adb_connect))
+        .route("/api/adb/{id}/send-text", post(remote::adb_send_text))
+        .route("/api/adb/{id}/resize", post(remote::resize))
+        .route("/api/adb/{id}/disconnect", post(remote::adb_disconnect))
         .route("/api/ssh/connect", post(remote::ssh_connect))
         .route("/api/ssh/cwd", post(remote::ssh_cwd))
         .route("/api/ssh/{id}/send-text", post(remote::ssh_send_text))

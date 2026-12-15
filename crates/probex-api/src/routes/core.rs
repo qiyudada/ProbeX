@@ -48,6 +48,7 @@ pub async fn health(
 pub async fn capabilities() -> Response {
     ok(json!({
         "serial": { "supported": true, "supportsHexSend": true, "supportsScriptRun": true, "supportsRawInput": true },
+        "adb": { "supported": true, "interactiveShell": true, "externalTool": "adb" },
         "context": {
             "supportsExternalContextImport": true,
             "supportedKinds": ["workspace", "selection", "file", "diagnostics", "remote-log", "notes"],

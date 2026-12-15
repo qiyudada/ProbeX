@@ -6,6 +6,7 @@
 //!
 //! | Module      | Serves                                                        |
 //! |-------------|---------------------------------------------------------------|
+//! | [`adb`]     | `/api/adb/connect`, device list, interactive shell            |
 //! | [`ssh`]     | `/api/ssh/connect`, `send-text`, `disconnect`, `ssh.ready`     |
 //! | [`sftp`]    | `/api/sftp/*`, `/api/ssh/cwd`                                  |
 //! | [`ftp`]     | `/api/ftp/{list,upload,download,delete}`                       |
@@ -18,6 +19,7 @@
 // `ProbeXError` is the workspace-wide error type; boxing it is not ours to decide.
 #![allow(clippy::result_large_err)]
 
+pub mod adb;
 pub mod common;
 pub mod editor;
 pub mod ftp;
@@ -28,6 +30,7 @@ pub mod telnet;
 pub mod tools;
 pub mod transfer;
 
+pub use adb::{AdbConnectOptions, AdbSession};
 pub use common::{CancelFlag, RemoteEntry, SessionEvent, TransferControl, TransferProgress};
 pub use sftp::{SftpContext, SshSessionProvider};
 pub use ssh::{SshConnectOptions, SshEvent, SshSession};
