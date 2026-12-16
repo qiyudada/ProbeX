@@ -20,7 +20,10 @@
   --line-rgb: 43, 59, 82;
   --surface-rgb: 255, 255, 255;
   --surface-muted-rgb: 248, 250, 252;
+  --surface-hover-rgb: 241, 245, 249;
   --shadow-rgb: 15, 23, 42;
+  --modal-scrim: rgba(15, 23, 42, 0.34);
+  --switch-off-bg: #cbd5e1;
   --app-bg-start: #f9fbfd;
   --surface-gradient: linear-gradient(180deg, #ffffff, #f7f9fc);
   --scrollbar-track: rgba(var(--line-rgb), 0.06);
@@ -123,7 +126,10 @@
   --line-rgb: 116, 135, 158;
   --surface-rgb: 17, 22, 28;
   --surface-muted-rgb: 10, 15, 19;
+  --surface-hover-rgb: 32, 42, 53;
   --shadow-rgb: 0, 0, 0;
+  --modal-scrim: rgba(2, 5, 8, 0.68);
+  --switch-off-bg: #2a3644;
   --success: #2bd995;
   --connected: var(--success);
   --connected-rgb: 43, 217, 149;
@@ -1564,7 +1570,7 @@ html:not(.has-custom-titlebar) .system-menu > .app-menu-popup {
 .console-tab:hover,
 .recent-port-chip:hover {
   border-color: rgba(var(--accent-rgb), 0.34);
-  background: rgba(241, 245, 249, 0.98);
+  background: rgba(var(--surface-hover-rgb), 0.98);
 }
 
 .action-btn:disabled {
@@ -2048,7 +2054,7 @@ input[type="checkbox"] {
 
 .device-card:hover {
   border-color: rgba(var(--line-rgb), 0.34);
-  background: rgba(241, 245, 249, 0.98);
+  background: rgba(var(--surface-hover-rgb), 0.98);
 }
 
 .device-card.is-active {
@@ -2187,7 +2193,7 @@ input[type="checkbox"] {
 
 .device-card-action:hover {
   border-color: rgba(var(--line-rgb), 0.38);
-  background: rgba(241, 245, 249, 0.98);
+  background: rgba(var(--surface-hover-rgb), 0.98);
   color: var(--text);
 }
 
@@ -3640,7 +3646,7 @@ input[type="checkbox"] {
   grid-template-rows: minmax(0, 1fr);
   border-color: rgba(var(--line-rgb), 0.12);
   background: var(--terminal-bg);
-  box-shadow: inset 0 1px 0 rgba(var(--shadow-rgb), 0.03), 0 14px 40px rgba(241, 245, 249, 0.78);
+  box-shadow: inset 0 1px 0 rgba(var(--shadow-rgb), 0.03), 0 14px 40px rgba(var(--shadow-rgb), 0.12);
 }
 
 .ai-panel-head {
@@ -4525,7 +4531,7 @@ input[type="checkbox"] {
   justify-content: space-between;
   padding: 6px 10px;
   border-bottom: 1px solid rgba(var(--line-rgb), 0.14);
-  background: rgba(241, 245, 249, 0.78);
+  background: rgba(var(--surface-hover-rgb), 0.78);
   cursor: grab;
   user-select: none;
 }
@@ -6953,7 +6959,7 @@ input[type="checkbox"] {
   flex: none;
   margin: 0;
   border-radius: var(--radius-pill);
-  background: #cbd5e1;
+  background: var(--switch-off-bg);
   position: relative;
   cursor: pointer;
   transition: background 0.15s ease;
@@ -7434,7 +7440,7 @@ input[type="checkbox"] {
   display: grid;
   place-items: start center;
   padding: calc(var(--titlebar-h) + 6px) 8px 8px;
-  background: rgba(var(--ink-rgb), 0.34);
+  background: var(--modal-scrim);
   z-index: 100;
 }
 
@@ -7461,7 +7467,7 @@ input[type="checkbox"] {
   display: grid;
   place-items: center;
   padding: 16px;
-  background: rgba(var(--ink-rgb), 0.34);
+  background: var(--modal-scrim);
 }
 
 .settings-modal.hidden {
@@ -7952,7 +7958,7 @@ input[type="checkbox"] {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--ink-rgb), 0.34);
+  background: var(--modal-scrim);
   backdrop-filter: blur(3px);
 }
 
@@ -9411,7 +9417,7 @@ input[type="checkbox"] {
 .agent-confirm-cmd {
   font-family: var(--mono);
   font-size: 12px;
-  background: rgba(241, 245, 249, 0.9);
+  background: rgba(var(--surface-hover-rgb), 0.9);
   border-left: 2px solid #b45309;
   border-radius: 4px;
   padding: 6px 8px;

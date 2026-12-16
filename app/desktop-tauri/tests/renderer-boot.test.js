@@ -20,6 +20,21 @@ test('boot lands on the quick-navigation home view, not on a bare terminal', asy
   }
 });
 
+test('dark-mode hover surfaces use the dark surface token instead of light gray', () => {
+  const css = fs.readFileSync(path.join(appRoot, 'styles.css'), 'utf8');
+  const darkRoot = css.match(/:root\[data-appearance="dark"\] \{([\s\S]*?)\n\}/)?.[1] || '';
+  assert.match(darkRoot, /--surface-hover-rgb:\s*32, 42, 53;/);
+  assert.match(css, /background:\s*rgba\(var\(--surface-hover-rgb\), 0\.98\)/);
+  assert.doesNotMatch(css, /background:\s*rgba\(241,\s*245,\s*249/,
+    'hover backgrounds must follow the active appearance');
+  assert.match(darkRoot, /--modal-scrim:\s*rgba\(2, 5, 8, 0\.68\);/);
+  assert.doesNotMatch(css, /background:\s*rgba\(var\(--ink-rgb\), 0\.34\)/,
+    'dialog scrims must darken the page instead of following light text color');
+  assert.match(darkRoot, /--switch-off-bg:\s*#2a3644;/);
+  assert.doesNotMatch(css, /background:\s*#cbd5e1/,
+    'switch tracks must not stay pale white in dark mode');
+});
+
 test('renderer boots without reference errors on the synchronous boot path', async () => {
   const probe = bootRenderer();
   try {
