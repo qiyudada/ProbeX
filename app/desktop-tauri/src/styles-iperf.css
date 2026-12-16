@@ -31,7 +31,7 @@
   padding: 7px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: rgba(17, 22, 28, 0.72);
+  background: rgba(var(--surface-rgb), 0.92);
   box-shadow: var(--shadow-panel);
 }
 
@@ -41,7 +41,7 @@
   height: 8px;
   border-radius: 50%;
   background: var(--text-muted);
-  box-shadow: 0 0 0 3px rgba(116, 135, 158, 0.12);
+  box-shadow: 0 0 0 3px rgba(var(--line-rgb), 0.12);
 }
 
 .iperf-env.is-ok .iperf-env-dot {
@@ -95,7 +95,7 @@
 .iperf-env.is-error .iperf-env-dot { margin-top: 4px; }
 
 .iperf-env.is-error .iperf-env-detail {
-  color: #ffb3bd;
+  color: var(--danger);
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -129,9 +129,9 @@
 }
 
 .iperf-get {
-  border: 1px solid rgba(64, 156, 255, 0.34);
+  border: 1px solid rgba(var(--info-rgb), 0.34);
   border-radius: var(--radius-md);
-  background: rgba(64, 156, 255, 0.06);
+  background: rgba(var(--info-rgb), 0.06);
   padding: 8px 10px;
   display: flex;
   align-items: center;
@@ -162,7 +162,7 @@
 }
 
 .iperf-get.is-error .iperf-get-note {
-  color: #e5534b;
+  color: var(--danger);
 }
 
 .iperf-get-progress {
@@ -178,7 +178,7 @@
   display: block;
   height: 100%;
   width: 0;
-  background: #409cff;
+  background: var(--info);
   transition: width 0.3s ease;
 }
 
@@ -226,8 +226,8 @@
   padding: 4px 8px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
-  background: #05090d;
-  color: #dce8f6;
+  background: var(--terminal-bg);
+  color: var(--text);
   font-family: var(--mono);
   font-size: 11.5px;
   overflow-x: auto;
@@ -254,7 +254,7 @@
   padding: 7px 10px 9px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: rgba(10, 16, 22, 0.96);
+  background: rgba(var(--surface-rgb), 0.94);
   box-shadow: var(--shadow-panel);
   backdrop-filter: blur(10px);
 }
@@ -276,8 +276,8 @@
 }
 
 .iperf-runbar-state.is-running { color: var(--theme-accent-text, var(--accent)); }
-.iperf-runbar-state.is-ok { color: #8ef2c6; }
-.iperf-runbar-state.is-error { color: #ff8c9a; }
+.iperf-runbar-state.is-ok { color: var(--success); }
+.iperf-runbar-state.is-error { color: var(--danger); }
 
 .iperf-runbar-path {
   min-width: 0;
@@ -335,7 +335,7 @@
   height: 3px;
   overflow: hidden;
   border-radius: 0 0 var(--radius-md) var(--radius-md);
-  background: rgba(116, 135, 158, 0.16);
+  background: rgba(var(--line-rgb), 0.16);
 }
 
 .iperf-runbar-progress > span {
@@ -416,7 +416,7 @@
   min-width: 0;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  background: rgba(10, 16, 22, 0.78);
+  background: rgba(var(--surface-rgb), 0.92);
   box-shadow: var(--shadow-soft);
   overflow: hidden;
 }
@@ -470,8 +470,8 @@
 }
 
 .iperf-run-status.is-running { color: var(--theme-accent-text, var(--accent)); }
-.iperf-run-status.is-ok { color: #8ef2c6; }
-.iperf-run-status.is-error { color: #ff8c9a; }
+.iperf-run-status.is-ok { color: var(--success); }
+.iperf-run-status.is-error { color: var(--danger); }
 
 /* ── Data path ─────────────────────────────────────────────────────── */
 
@@ -512,9 +512,9 @@
   min-height: 0;
 }
 
-.iperf-probe-status.is-ok { color: #8ef2c6; }
+.iperf-probe-status.is-ok { color: var(--success); }
 .iperf-probe-status.is-warn { color: var(--warning); }
-.iperf-probe-status.is-error { color: #ff8c9a; }
+.iperf-probe-status.is-error { color: var(--danger); }
 
 /* ── Commands ──────────────────────────────────────────────────────── */
 
@@ -530,8 +530,8 @@
   padding: 6px 9px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
-  background: #05090d;
-  color: #dce8f6;
+  background: var(--terminal-bg);
+  color: var(--text);
   font-family: var(--mono);
   font-size: 11.5px;
   line-height: 1.45;
@@ -551,7 +551,7 @@
   flex: 1 1 auto;
   height: 6px;
   border-radius: var(--radius-pill);
-  background: rgba(116, 135, 158, 0.16);
+  background: rgba(var(--line-rgb), 0.16);
   overflow: hidden;
 }
 
@@ -640,7 +640,7 @@
   padding: 7px 9px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
-  background: rgba(9, 13, 16, 0.5);
+  background: rgba(var(--surface-muted-rgb), 0.88);
 }
 
 .iperf-flow-head {
@@ -732,7 +732,7 @@
   min-height: 150px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
-  background: #05090d;
+  background: var(--terminal-bg);
   overflow: hidden;
 }
 
@@ -750,7 +750,7 @@
 }
 
 .iperf-chart .iperf-grid-line {
-  stroke: rgba(116, 135, 158, 0.14);
+  stroke: rgba(var(--line-rgb), 0.14);
   stroke-width: 1;
 }
 
@@ -769,7 +769,7 @@
 .iperf-chart .iperf-area.is-backward { fill: rgba(231, 102, 36, 0.1); }
 
 .iperf-chart .iperf-crosshair {
-  stroke: rgba(230, 237, 247, 0.3);
+  stroke: rgba(23, 32, 51, 0.24);
   stroke-width: 1;
 }
 
@@ -790,8 +790,8 @@
   padding: 7px 9px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  background: rgba(8, 12, 16, 0.96);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  background: rgba(var(--surface-rgb), 0.98);
+  box-shadow: 0 8px 24px rgba(var(--shadow-rgb), 0.14);
   color: var(--text);
   font-size: 11px;
   pointer-events: none;
@@ -883,7 +883,7 @@
   gap: 7px;
   padding: 6px 9px;
   border-radius: var(--radius-sm);
-  background: rgba(255, 255, 255, 0.04);
+  background: rgba(var(--ink-rgb), 0.045);
   color: var(--text);
   font-size: 11.5px;
   line-height: 1.45;
@@ -908,7 +908,7 @@
 
 .iperf-error {
   border: 1px solid rgba(239, 95, 113, 0.45);
-  color: #ffb3bd;
+  color: var(--danger);
 }
 
 .iperf-report-actions {
@@ -928,7 +928,7 @@
 }
 
 .iperf-import {
-  background: rgba(10, 16, 22, 0.6);
+  background: rgba(var(--surface-muted-rgb), 0.88);
 }
 
 .iperf-import > summary.file-xfer-card-head {
@@ -968,8 +968,8 @@
   padding: 9px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
-  background: #05090d;
-  color: #dce8f6;
+  background: var(--terminal-bg);
+  color: var(--text);
   font-family: var(--mono);
   font-size: 11px;
   overflow: auto;
@@ -977,10 +977,10 @@
 }
 
 #iperf-status.is-ok,
-#iperf-head-status.is-ok { color: #8ef2c6; }
+#iperf-head-status.is-ok { color: var(--success); }
 
 #iperf-status.is-error,
-#iperf-head-status.is-error { color: #ff8c9a; }
+#iperf-head-status.is-error { color: var(--danger); }
 
 #iperf-status.is-muted,
 #iperf-head-status.is-muted { color: var(--text-muted); }
@@ -1002,8 +1002,8 @@
   padding: 7px 9px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
-  background: #05090d;
-  color: #cfdbe8;
+  background: var(--terminal-bg);
+  color: var(--text);
   font-family: var(--mono);
   font-size: 11.5px;
   line-height: 1.45;
@@ -1016,8 +1016,8 @@
   max-height: 180px;
 }
 
-.iperf-console .is-stderr { color: #ffb3bd; }
-.iperf-console .is-command { color: #8ec8ff; }
+.iperf-console .is-stderr { color: var(--danger); }
+.iperf-console .is-command { color: var(--info); }
 .iperf-console .is-note { color: var(--text-muted); font-style: italic; }
 
 /* ── Monitor ───────────────────────────────────────────────────────── */
@@ -1035,13 +1035,13 @@
   height: 120px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
-  background: rgba(5, 9, 13, 0.6);
+  background: rgba(var(--surface-muted-rgb), 0.9);
 }
 
 .iperf-monitor-chart svg { display: block; width: 100%; height: 100%; }
 
 .iperf-monitor-table td.is-missing { color: var(--text-muted); font-style: italic; }
-.iperf-monitor-table td.is-hot { color: #ffb86b; font-weight: 700; }
+.iperf-monitor-table td.is-hot { color: var(--warning); font-weight: 700; }
 .iperf-monitor-table tr.is-section td {
   color: var(--text-muted);
   font-size: 10px;
@@ -1052,12 +1052,12 @@
 /* ── Live chart ────────────────────────────────────────────────────── */
 
 .iperf-chart .iperf-avg-line {
-  stroke: rgba(220, 232, 246, 0.45);
+  stroke: rgba(23, 32, 51, 0.34);
   stroke-width: 1;
   stroke-dasharray: 4 4;
 }
 
-.iperf-chart .iperf-avg-label { fill: rgba(220, 232, 246, 0.7); }
+.iperf-chart .iperf-avg-label { fill: rgba(23, 32, 51, 0.58); }
 
 .iperf-chart .iperf-live-pulse {
   fill: none;
@@ -1069,7 +1069,7 @@
 }
 
 .iperf-chart .iperf-live-tag {
-  fill: #ff7a90;
+  fill: var(--danger);
   font-family: var(--mono);
   font-size: 10px;
   font-weight: 700;

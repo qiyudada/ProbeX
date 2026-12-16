@@ -1827,6 +1827,25 @@
             </section>
 
             <section class="settings-section" data-settings-section="appearance">
+              <div class="settings-group settings-card" data-settings-group="appearance-background">
+                <div class="settings-group-head-row">
+                  <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-appearance-background">
+                    <svg class="icon settings-group-chevron"><use href="#i-chevron-down"/></svg>
+                    <span class="settings-card-title">Background</span>
+                  </button>
+                </div>
+                <div id="settings-group-appearance-background" class="settings-group-body">
+                  <div class="settings-block">
+                    <div id="setting-appearance-description" class="settings-row-desc">Choose the background used by the workspace, panels, terminal and dialogs. The accent colors can be selected separately below.</div>
+                    <fieldset id="setting-appearance-choices" class="appearance-choices" aria-describedby="setting-appearance-description">
+                      <legend class="settings-row-title">App background</legend>
+                      <label class="appearance-choice"><input type="radio" name="app-appearance" value="dark" checked><span class="appearance-preview is-dark" aria-hidden="true"></span><span>Dark</span></label>
+                      <label class="appearance-choice"><input type="radio" name="app-appearance" value="light"><span class="appearance-preview is-light" aria-hidden="true"></span><span>White</span></label>
+                    </fieldset>
+                  </div>
+                </div>
+              </div>
+
               <div class="settings-group settings-card" data-settings-group="appearance-theme">
                 <div class="settings-group-head-row">
                   <button class="settings-group-head" type="button" aria-expanded="true" aria-controls="settings-group-appearance-theme">
@@ -1836,7 +1855,7 @@
                 </div>
                 <div id="settings-group-appearance-theme" class="settings-group-body">
                   <div class="settings-block">
-                    <div id="setting-theme-description" class="settings-row-desc">Choose a rainbow color for the entire workspace. Changes apply immediately and are saved with your profile. Warning, error and terminal ANSI colors stay unchanged.</div>
+                    <div id="setting-theme-description" class="settings-row-desc">Choose an accent color for controls, highlights and selection states. It is independent of the background and applies immediately.</div>
                     <fieldset id="setting-theme-choices" class="theme-choices" aria-describedby="setting-theme-description">
                       <legend class="settings-row-title">App theme</legend>
                       <label class="theme-choice"><input type="radio" name="app-theme" value="default" checked><span class="theme-swatch" data-theme-color="default"></span><span>Default</span></label>

@@ -52,6 +52,8 @@ pub const DEFAULT_FALLBACK_CHAIN: &[&str] = &["vim", "nano", "gedit"];
 pub const THEMES: &[&str] = &[
     "default", "red", "orange", "yellow", "green", "blue", "indigo", "violet",
 ];
+/// App background modes. Dark is the established default for existing profiles.
+pub const APPEARANCES: &[&str] = &["dark", "light"];
 /// UI languages; the first is the default.
 pub const LANGUAGES: &[&str] = &["en", "zh"];
 pub const TRACKER_GROUP_COLORS: &[&str] = &[
@@ -128,6 +130,7 @@ pub fn default_profile() -> Value {
         },
         "exports": { "logDir": "" },
         "settings": {
+            "appearance": "dark",
             "theme": "default",
             "language": "en",
             "rawInputEnabled": true,
@@ -320,6 +323,15 @@ pub fn sanitize_profile(value: &Value) -> Result<Value> {
 
     let s = |key: &str| field(settings_profile, key);
     let mut settings_out = Map::new();
+    let appearance = s("appearance")?;
+    settings_out.insert(
+        "appearance".into(),
+        if includes_str(APPEARANCES, appearance) {
+            appearance.cloned().unwrap()
+        } else {
+            json!(APPEARANCES[0])
+        },
+    );
     let theme = s("theme")?;
     settings_out.insert(
         "theme".into(),
@@ -1240,6 +1252,24 @@ mod tests {
         assert_eq!(lang(r#"{"settings":{"language":"fr"}}"#), "en");
         assert_eq!(lang(r#"{"settings":{"language":1}}"#), "en");
         assert_eq!(lang(r#"{}"#), "en");
+    }
+
+    #[test]
+    fn appearance_defaults_to_dark_and_round_trips() {
+        let appearance =
+            |text: &str| sanitize_profile(&v(text)).unwrap()["settings"]["appearance"].clone();
+        assert_eq!(appearance(r#"{}"#), "dark");
+        assert_eq!(
+            appearance(r#"{"settings":{"appearance":"light"}}"#),
+            "light"
+        );
+        assert_eq!(appearance(r#"{"settings":{"appearance":"white"}}"#), "dark");
+        assert_eq!(appearance(r#"{"settings":{"appearance":true}}"#), "dark");
+
+        let dir = crate::test_support::test_dir();
+        let profile = sanitize_profile(&json!({"settings": {"appearance": "light"}})).unwrap();
+        write_profile(dir.path(), &profile).unwrap();
+        assert_eq!(read_profile(dir.path())["settings"]["appearance"], "light");
     }
 
     #[test]

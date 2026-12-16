@@ -15,7 +15,7 @@ use std::sync::Arc;
 use probex_api::ApiState;
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
-/// Linux and Windows draw their own title bar so the dark theme, the app menus
+/// Linux and Windows draw their own title bar so the app theme, the app menus
 /// and the centred command box share one row with the window buttons (GNOME
 /// sizes native decorations from the GTK theme; Windows paints them white).
 /// macOS keeps its native frame and traffic lights.
@@ -50,6 +50,11 @@ fn main() {
 fn bridge_script(api: &ApiState, port: u16, webview_version: &str) -> String {
     let token = api.service.config().api_token.clone();
     let profile = probex_storage::profile::read_profile(&api.ctx.user_data_dir);
+    let appearance = profile
+        .pointer("/settings/appearance")
+        .and_then(|v| v.as_str())
+        .unwrap_or("dark")
+        .to_string();
     let theme = profile
         .pointer("/settings/theme")
         .and_then(|v| v.as_str())
@@ -66,6 +71,7 @@ fn bridge_script(api: &ApiState, port: u16, webview_version: &str) -> String {
         "coreVersion": format!("Rust core {}", probex_domain::APP_VERSION),
         "webviewVersion": webview_version,
         "tauriVersion": tauri::VERSION,
+        "initialAppearance": appearance,
         "initialTheme": theme,
         "initialLanguage": language,
         "platform": probex_api::node_platform(),

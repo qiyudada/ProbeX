@@ -20,7 +20,7 @@ const appRoot = path.resolve(__dirname, '..', '..', 'src');
  * aborts every listener registration after it — the app still renders, but most
  * buttons stop responding.
  */
-function bootRenderer({ elements, createElement, querySelector, querySelectorAll, platform, initialTheme, fetch, localStorage } = {}) {
+function bootRenderer({ elements, createElement, querySelector, querySelectorAll, platform, initialAppearance, initialTheme, fetch, localStorage } = {}) {
   const listeners = new Map();
   const documentHandlers = new Map();
   // id -> factory. Real elements are substituted in for the handful of ids a
@@ -140,6 +140,7 @@ function bootRenderer({ elements, createElement, querySelector, querySelectorAll
   base.probexDesktop = {
     appName: 'probeX',
     appVersion: '0.0.0',
+    initialAppearance,
     initialTheme,
     // Read by renderer.js at script-evaluation time to pick the terminal
     // keymap, so it has to be in place before the sources run below.

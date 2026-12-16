@@ -263,6 +263,77 @@ test('AT command sends keep the composer text and write a local echo', async (t)
   assert.match(probe.read('state.terminalText'), /AT\+CSQ\r?\n/);
 });
 
+test('an AT device echo is removed even when split across serial frames', async (t) => {
+  const input = fakeControl('AT+CSQ');
+  const probe = bootRenderer({ elements: { 'terminal-input': () => input } });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  t.after(() => probe.cleanup());
+  const writes = [];
+  probe.sandbox.__writes = writes;
+  probe.read(`
+    state.portCatalog = new Map([['COM316', { device: 'COM316', role: 'at' }]]);
+    state.sessionsCache = [{ sessionId: 'at-session', type: 'serial', port: 'COM316', state: 'connected' }];
+    state.sessionId = 'at-session';
+    state.activeTerminalKey = 'at-session';
+    terminalMap.set('at-session', {
+      xterm: { write(text, done) { __writes.push(text); if (done) done(); } },
+      text: '',
+      port: 'COM316',
+    });
+    state.terminalText = '';
+  `);
+  probe.sandbox.requestJson = async () => ({});
+
+  await probe.call('sendCommand');
+  await probe.call('handleSocketMessage', {
+    type: 'serial.data',
+    sessionId: 'at-session',
+    bytes: Buffer.from('AT+CS'),
+  });
+  probe.call('flushTerminalDataQueue');
+  assert.deepEqual(writes, ['AT+CSQ\r\n'], 'a partial echo is held back');
+
+  await probe.call('handleSocketMessage', {
+    type: 'serial.data',
+    sessionId: 'at-session',
+    bytes: Buffer.from('Q\r\nOK\r\n'),
+  });
+  probe.call('flushTerminalDataQueue');
+  assert.deepEqual(writes, ['AT+CSQ\r\n', 'OK\r\n']);
+});
+
+test('serial output that is not an AT echo is preserved', async (t) => {
+  const input = fakeControl('AT+CSQ');
+  const probe = bootRenderer({ elements: { 'terminal-input': () => input } });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  t.after(() => probe.cleanup());
+  const writes = [];
+  probe.sandbox.__writes = writes;
+  probe.read(`
+    state.portCatalog = new Map([['COM316', { device: 'COM316', role: 'at' }]]);
+    state.sessionsCache = [{ sessionId: 'at-session', type: 'serial', port: 'COM316', state: 'connected' }];
+    state.sessionId = 'at-session';
+    state.activeTerminalKey = 'at-session';
+    terminalMap.set('at-session', {
+      xterm: { write(text, done) { __writes.push(text); if (done) done(); } },
+      text: '',
+      port: 'COM316',
+    });
+    state.terminalText = '';
+  `);
+  probe.sandbox.requestJson = async () => ({});
+
+  await probe.call('sendCommand');
+  await probe.call('handleSocketMessage', {
+    type: 'serial.data',
+    sessionId: 'at-session',
+    bytes: Buffer.from('+CSQ: 24,99\r\nOK\r\n'),
+  });
+  probe.call('flushTerminalDataQueue');
+
+  assert.deepEqual(writes, ['AT+CSQ\r\n', '+CSQ: 24,99\r\nOK\r\n']);
+});
+
 test('non-AT serial sends keep their normal clear and skip the local echo', async (t) => {
   const input = fakeControl('linux-command');
   const probe = bootRenderer({ elements: { 'terminal-input': () => input } });

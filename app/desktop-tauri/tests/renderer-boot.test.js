@@ -54,6 +54,38 @@ test('terminal header actions are icon-only buttons named by tooltip and aria-la
   }
 });
 
+test('background appearance switches independently from the accent theme and persists', async () => {
+  const probe = bootRenderer({ initialAppearance: 'dark', initialTheme: 'default' });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(probe.read('document.documentElement.dataset.appearance'), 'dark');
+    assert.equal(probe.read('appTerminalTheme().background'), '#080c0f');
+
+    const savedProfiles = [];
+    probe.sandbox.requestJson = async (url, options) => {
+      if (url === '/api/profile' && options?.method === 'POST') {
+        savedProfiles.push(structuredClone(options.body));
+        return options.body;
+      }
+      return { ok: true };
+    };
+    probe.call('setAppAppearance', 'light', { persist: false });
+    assert.equal(probe.read('document.documentElement.dataset.appearance'), 'light');
+    assert.equal(probe.read('state.profile.settings.appearance'), 'light');
+    assert.equal(probe.read('state.profile.settings.theme'), 'default');
+    assert.equal(probe.read('appTerminalTheme().background'), '#ffffff');
+    await probe.call('saveProfile');
+    assert.equal(savedProfiles.at(-1).settings.appearance, 'light');
+
+    probe.call('setAppAppearance', 'dark', { persist: false });
+    assert.equal(probe.read('document.documentElement.dataset.appearance'), 'dark');
+    assert.equal(probe.read('appTerminalTheme().background'), '#080c0f');
+    assert.deepEqual(probe.failures, [], `appearance switch reported:\n${probe.failures.join('\n')}`);
+  } finally {
+    probe.cleanup();
+  }
+});
+
 test('highlight rules survive saves before the lazy editor opens and after profile replacement', async () => {
   const list = { innerHTML: '', querySelectorAll: () => [] };
   const probe = bootRenderer({ elements: { 'highlight-rules-list': () => list } });
@@ -191,7 +223,7 @@ const BOUND_CONTROLS = [
   // targets for the categorized page, so a dead container would leave a
   // sidebar that cannot switch and a search box that cannot filter.
   'settings-nav', 'settings-content', 'settings-search-input',
-  'setting-theme-choices',
+  'setting-appearance-choices', 'setting-theme-choices',
   'setting-scrollback', 'setting-recording-max-mb', 'setting-terminal-font-size',
   'terminal-font-minus', 'terminal-font-plus',
   'setting-track-window', 'setting-track-report-dir',
@@ -2765,6 +2797,8 @@ test('opening a port in the foreground shows its terminal; an unattended reconne
     await probe.call('connectPort', { portOverride: '/dev/ttyUSB1', fromReconnect: true });
     assert.equal(probe.read('state.activeTab'), 'usb-tree',
       'an automatic reconnect must not pull the view out from under the user');
+    assert.equal(probe.read("state.sessionsCache.filter((session) => session.clientOnly).length"), 0,
+      'a successful open retires its temporary connection session');
 
     assert.deepEqual(probe.failures, [], `connect reported:\n${probe.failures.join('\n')}`);
   } finally {
@@ -2824,6 +2858,68 @@ test('the terminal reports a serial connection success only after the port opens
     assert.match(written[0], /Opening COM300/);
     assert.doesNotMatch(written.join(''), /connected successfully/,
       'a failed open must not claim success');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('a missing recent port reports its failure in its own terminal, not the active session', async () => {
+  const probe = bootRenderer();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.read(`
+      globalThis.activeWrites = [];
+      globalThis.attemptWrites = [];
+      state.sessionId = 'sess_a';
+      state.activeTerminalKey = 'sess_a';
+      state.activeTab = 'terminal';
+      state.sessionsCache = [
+        { sessionId: 'sess_a', type: 'serial', port: 'COM7', baudrate: 115200, state: 'connected' },
+      ];
+      terminalMap.clear();
+      terminalMap.set('sess_a', {
+        xterm: { write(text) { activeWrites.push(text); }, options: {} },
+        text: '', port: 'COM7',
+      });
+      xterm = terminalMap.get('sess_a').xterm;
+      activateSessionTerminal = (sessionId) => {
+        state.activeTerminalKey = sessionId;
+        xterm = terminalMap.get(sessionId)?.xterm || xterm;
+        state.terminalText = terminalMap.get(sessionId)?.text || '';
+      };
+      createSessionTerminal = (sessionId, port) => {
+        const entry = {
+          xterm: { write(text) { attemptWrites.push(text); }, options: {} },
+          text: '', port,
+        };
+        terminalMap.set(sessionId, entry);
+        return entry;
+      };
+      renderSessions = () => {};
+      renderDrawerSessions = () => {};
+      renderSessionControls = () => {};
+      refreshActiveSessionItemClass = () => {};
+    `);
+    probe.sandbox.requestJson = async (url) => {
+      if (url === '/api/serial/connect') {
+        throw new Error('Failed to open serial port COM316: port not found.');
+      }
+      return {};
+    };
+
+    await probe.call('connectPort', { portOverride: 'COM316', baudrate: 115200 });
+
+    const attemptId = probe.read(
+      `(state.sessionsCache.find((session) => session.port === 'COM316') || {}).sessionId || ''`
+    );
+    assert.match(attemptId, /^local_serial_attempt_/);
+    assert.equal(probe.read(`state.sessionsCache.find((session) => session.sessionId === '${attemptId}').state`), 'failed');
+    assert.equal(probe.read('state.sessionId'), attemptId,
+      'the failed recent target stays selected so its retry controls describe the right port');
+    assert.match(probe.read('attemptWrites').join(''), /Opening COM316/);
+    assert.match(probe.read('attemptWrites').join(''), /connect failed: Failed to open serial port COM316/);
+    assert.deepEqual(Array.from(probe.read('activeWrites')), [],
+      'COM7 must not receive another port\'s connection progress or failure');
   } finally {
     probe.cleanup();
   }

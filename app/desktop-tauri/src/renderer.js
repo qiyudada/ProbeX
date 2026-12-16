@@ -486,8 +486,6 @@ const AI_PANEL_SNAP_CLOSE_W = 160; // dragged to or below this, the panel collap
 const AI_PANEL_KEY_STEP = 16;
 const AI_PANEL_WIDTH_STORAGE_KEY = 'probex.aiPanelWidth';
 
-const APP_THEME_COLORS = window.probexTheme.colors;
-
 /**
  * Resolves an assistant-panel drag into the layout it should produce:
  * `{ collapsed: true }`, or `{ collapsed: false, width }` with a width in
@@ -513,26 +511,49 @@ function resolveAiPanelWidth({ delta, fromWidth, maxWidth = MAX_AI_PANEL_W }) {
 // slots). One literal because three copies of a 16-colour theme is three places
 // for a colour to drift; spread it into the constructor so no two terminals ever
 // share the object.
-const XTERM_THEME = {
-  background: '#080c0f',
-  foreground: '#dce8f6',
-  cursor: '#00d6b2',
-  black: '#0d141a',
-  red: '#ef5f71',
-  green: '#2bd995',
-  yellow: '#e2ab2f',
-  blue: '#00a7e6',
-  magenta: '#8b6cff',
-  cyan: '#00d6b2',
-  white: '#e6edf7',
-  brightBlack: '#536071',
-  brightRed: '#ff8c9a',
-  brightGreen: '#8ef2c6',
-  brightYellow: '#ffd985',
-  brightBlue: '#74d8ff',
-  brightMagenta: '#b8a4ff',
-  brightCyan: '#8df7e5',
-  brightWhite: '#ffffff',
+const XTERM_THEMES = {
+  dark: {
+    background: '#080c0f',
+    foreground: '#dce8f6',
+    cursor: '#00d6b2',
+    black: '#0d141a',
+    red: '#ef5f71',
+    green: '#2bd995',
+    yellow: '#e2ab2f',
+    blue: '#00a7e6',
+    magenta: '#8b6cff',
+    cyan: '#00d6b2',
+    white: '#e6edf7',
+    brightBlack: '#536071',
+    brightRed: '#ff8c9a',
+    brightGreen: '#8ef2c6',
+    brightYellow: '#ffd985',
+    brightBlue: '#74d8ff',
+    brightMagenta: '#b8a4ff',
+    brightCyan: '#8df7e5',
+    brightWhite: '#ffffff',
+  },
+  light: {
+    background: '#ffffff',
+    foreground: '#172033',
+    cursor: '#008571',
+    black: '#172033',
+    red: '#b4233c',
+    green: '#087f5b',
+    yellow: '#8a5a00',
+    blue: '#0369a1',
+    magenta: '#6d28d9',
+    cyan: '#0f766e',
+    white: '#475569',
+    brightBlack: '#64748b',
+    brightRed: '#c23b52',
+    brightGreen: '#047857',
+    brightYellow: '#a16207',
+    brightBlue: '#075985',
+    brightMagenta: '#7e22ce',
+    brightCyan: '#0f766e',
+    brightWhite: '#111827',
+  },
 };
 
 // The sidebar accordion's membership, in DOM order. Declared up here with the
@@ -1718,7 +1739,9 @@ let lineNumberRefreshFrame = 0;
 let consoleRenderFrame = 0;
 let terminalDataFlushTimer = 0;
 const terminalDataQueue = new Map();
+const pendingAtCommandEchoes = new Map();
 const serialTimestampStates = new Map();
+const AT_ECHO_SUPPRESS_WINDOW_MS = 1500;
 let lastLineNumberHtml = '';
 const logMonitorHighlights = new Map();
 const logMonitorWriteQueues = new WeakMap();
@@ -1886,6 +1909,7 @@ async function boot() {
 }
 
 function refreshSettingsElementRefs() {
+  els.settingAppearanceChoices = document.getElementById('setting-appearance-choices');
   els.settingThemeChoices = document.getElementById('setting-theme-choices');
   els.settingLanguage = document.getElementById('setting-language');
   els.settingsNav = document.getElementById('settings-nav');
@@ -3147,6 +3171,11 @@ function bindUi() {
   });
   els.settingTerminalMarkersVisible?.addEventListener('change', () => {
     setTerminalMarkersVisible(els.settingTerminalMarkersVisible.checked, { persist: true });
+  });
+  els.settingAppearanceChoices?.addEventListener('change', (event) => {
+    if (event.target?.name === 'app-appearance' && event.target.checked) {
+      setAppAppearance(event.target.value);
+    }
   });
   els.settingThemeChoices?.addEventListener('change', (event) => {
     if (event.target?.name === 'app-theme' && event.target.checked) {
@@ -5174,7 +5203,9 @@ function initXterm() {
 function createSessionTerminal(sessionId, port) {
   if (terminalMap.has(sessionId) || !els.xtermHost) return terminalMap.get(sessionId) || null;
 
-  const sessionType = String((state.sessionsCache || []).find((s) => s.sessionId === sessionId)?.type || '').toLowerCase();
+  const sessionInfo = (state.sessionsCache || []).find((s) => s.sessionId === sessionId);
+  const sessionType = String(sessionInfo?.type || '').toLowerCase();
+  const clientOnly = sessionInfo?.clientOnly === true;
   const main = createTerminalInstance({
     host: els.xtermHost,
     slotAttr: sessionId,
@@ -5189,7 +5220,7 @@ function createSessionTerminal(sessionId, port) {
     highlight: !isRemoteSessionType(sessionType),
     // Bound to this specific session, not to whatever is active.
     onData: (chunk) => {
-      if (state.sessionId !== sessionId) return;
+      if (state.sessionId !== sessionId || clientOnly) return;
       if (autoReplyAppliesToSession(sessionId) && autoReplyHandlePendingKey(chunk)) return;
       queueTerminalInput(chunk, sessionId);
     },
@@ -5215,9 +5246,10 @@ function createSessionTerminal(sessionId, port) {
 
   const entry = {
     xterm: main.term, xtermFit: main.fit, observer: main.observer, vpEl: main.vpEl, slot: main.slot,
-    text: '', port: port || '',
+    text: '', port: port || '', clientOnly,
   };
   terminalMap.set(sessionId, entry);
+  if (clientOnly && entry.xterm.options) entry.xterm.options.disableStdin = true;
   entry.xterm.writeln(appTerminalNotice(`[session] ${port || sessionId}`));
   if (terminalDataQueue.has(sessionId)) { scheduleTerminalDataFlush(); }
   return entry;
@@ -6177,10 +6209,19 @@ async function refreshSessionsImmediate() {
   return _refreshSessionsInternal();
 }
 
+function mergeClientOnlySessions(sessions) {
+  const backendSessions = Array.isArray(sessions) ? sessions : [];
+  const backendIds = new Set(backendSessions.map((session) => session.sessionId));
+  const clientOnly = (state.sessionsCache || []).filter((session) =>
+    session?.clientOnly === true && session.sessionId && !backendIds.has(session.sessionId)
+  );
+  return clientOnly.length ? [...backendSessions, ...clientOnly] : backendSessions;
+}
+
 async function _refreshSessionsInternal() {
   try {
     const payload = await requestJson('/api/sessions');
-    const sessions = payload.sessions || [];
+    const sessions = mergeClientOnlySessions(payload.sessions || []);
     state.sessionsCache = sessions;
     ensureActiveSessionSelection(sessions);
     renderSessions(sessions);
@@ -6240,7 +6281,47 @@ function sanitizeRecentSessions(entries) {
 
 let serialConnectGeneration = 0;
 let serialConnectInFlight = 0;
+let localSerialConnectAttemptSeq = 0;
 const SERIAL_CONNECT_TIMEOUT_MS = 20000;
+
+function createSerialConnectAttempt(port, config, { activate = false } = {}) {
+  const sessionId = `local_serial_attempt_${++localSerialConnectAttemptSeq}`;
+  const session = {
+    sessionId,
+    type: 'serial',
+    port,
+    baudrate: config.baudrate,
+    state: 'connecting',
+    clientOnly: true,
+  };
+  state.sessionsCache = [...(state.sessionsCache || []), session];
+  createSessionTerminal(sessionId, port);
+  if (activate) {
+    state.sessionId = sessionId;
+    setActiveTab('terminal');
+    activateSessionTerminal(sessionId);
+  }
+  renderSessions(state.sessionsCache);
+  renderDrawerSessions(state.sessionsCache);
+  renderSessionControls(state.sessionsCache);
+  refreshActiveSessionItemClass();
+  updateFooterStatus();
+  return sessionId;
+}
+
+function markSerialConnectAttemptFailed(sessionId, message) {
+  const session = (state.sessionsCache || []).find((item) => item.sessionId === sessionId);
+  if (!session) return;
+  session.state = 'failed';
+  session.lastError = message;
+  const entry = terminalMap.get(sessionId);
+  if (entry?.xterm?.options) entry.xterm.options.disableStdin = true;
+  renderSessions(state.sessionsCache);
+  renderDrawerSessions(state.sessionsCache);
+  renderSessionControls(state.sessionsCache);
+  refreshActiveSessionItemClass();
+  updateFooterStatus();
+}
 
 async function connectPort(options = {}) {
   const port = options.portOverride || '';
@@ -6258,13 +6339,17 @@ async function connectPort(options = {}) {
   if (options.sessionId && options.fromReconnect !== true) {
     selectSessionForView(options.sessionId);
   }
-  const noticeSessionId = options.sessionId || state.sessionsCache?.find((session) =>
+  let noticeSessionId = options.sessionId || state.sessionsCache?.find((session) =>
     session.port === port && terminalMap.has(session.sessionId)
   )?.sessionId || '';
   if (serialConnectInFlight) {
     if (options.fromReconnect !== true) {
-      appendTerminalForSession(`[app] still opening ${port}; wait for that connection to finish.`, noticeSessionId);
-      writeToTerminalForSession(noticeSessionId, `\r\n\x1b[33m[connect] still opening ${port}…\x1b[0m\r\n`);
+      if (noticeSessionId) {
+        appendTerminalForSession(`[app] still opening ${port}; wait for that connection to finish.`, noticeSessionId);
+        writeToTerminalForSession(noticeSessionId, `\r\n\x1b[33m[connect] still opening ${port}…\x1b[0m\r\n`);
+      } else {
+        showEditorToast(`Another serial port is still opening. Wait before trying ${port}.`, 'error');
+      }
     }
     return;
   }
@@ -6286,8 +6371,19 @@ async function connectPort(options = {}) {
   };
 
   cancelReconnect('connecting');
+  const previousSessionId = state.sessionId;
   const generation = ++serialConnectGeneration;
   serialConnectInFlight = generation;
+  let localAttemptSessionId = '';
+  if (!noticeSessionId) {
+    localAttemptSessionId = createSerialConnectAttempt(port, config, {
+      activate: options.fromReconnect !== true,
+    });
+    noticeSessionId = localAttemptSessionId;
+  } else {
+    const session = (state.sessionsCache || []).find((item) => item.sessionId === noticeSessionId);
+    if (session?.clientOnly === true) localAttemptSessionId = noticeSessionId;
+  }
   if (options.fromReconnect !== true) {
     // Put the user in a terminal before the OS open completes. A Windows COM
     // port can take a moment to open, and leaving the modal close on the old
@@ -6298,7 +6394,6 @@ async function connectPort(options = {}) {
   }
 
   try {
-    const previousSessionId = state.sessionId;
     const payload = await requestJson('/api/serial/connect', {
       method: 'POST',
       body: config,
@@ -6306,6 +6401,17 @@ async function connectPort(options = {}) {
       timeoutMessage: `Opening ${port} timed out. The port may be held by another program; close it and retry.`,
     });
     if (generation !== serialConnectGeneration) return;
+    createSessionTerminal(payload.sessionId, port);
+    if (localAttemptSessionId) {
+      // The temporary terminal carried the attempt while the OS was opening.
+      // Seed the real terminal with that progress before retiring the attempt.
+      appendTerminalForSession(`[app] opening ${port} @ ${config.baudrate}…`, payload.sessionId);
+      writeToTerminalForSession(payload.sessionId, `\r\n\x1b[36m[connect] Opening ${port} @ ${config.baudrate}…\x1b[0m\r\n`);
+      state.sessionsCache = (state.sessionsCache || []).filter(
+        (s) => s.sessionId !== localAttemptSessionId
+      );
+      destroySessionTerminal(localAttemptSessionId);
+    }
     state.sessionId = payload.sessionId;
     state.reconnectAttempt = 0;
     // Save the config used for reconnect
@@ -6321,7 +6427,6 @@ async function connectPort(options = {}) {
     );
     state.sessionsCache.push(payload);
     updateFooterStatus();
-    createSessionTerminal(payload.sessionId, port);
     if (options.fromReconnect === true && previousSessionId && previousSessionId !== payload.sessionId
         && state.sessionsCache.some((session) => session.sessionId === previousSessionId)) {
       // A background reconnect must not steal the terminal someone is reading.
@@ -6348,8 +6453,12 @@ async function connectPort(options = {}) {
     await refreshSessions();
   } catch (error) {
     if (generation !== serialConnectGeneration) return;
-    updateFooterStatus();
     const message = `connect failed: ${error.message}`;
+    if (localAttemptSessionId) {
+      markSerialConnectAttemptFailed(localAttemptSessionId, error.message);
+    } else {
+      updateFooterStatus();
+    }
     appendTerminalForSession(`[app] ${message}`, noticeSessionId);
     writeToTerminalForSession(noticeSessionId, `\r\n\x1b[31m[${message}]\x1b[0m\r\n`);
     if (options.fromReconnect === true) {
@@ -6421,6 +6530,109 @@ function writeLocalAtCommandEcho(sessionId, text) {
   return true;
 }
 
+function rememberAtCommandEcho(sessionId, text) {
+  const target = String(sessionId || '');
+  const command = String(text || '');
+  if (!target || !command) { return null; }
+  const queue = pendingAtCommandEchoes.get(target) || [];
+  const pending = { command, buffer: '', timer: 0 };
+  queue.push(pending);
+  pendingAtCommandEchoes.set(target, queue);
+  pending.timer = setTimeout(() => flushPendingAtCommandEcho(target, pending), AT_ECHO_SUPPRESS_WINDOW_MS);
+  return pending;
+}
+
+function removePendingAtCommandEcho(sessionId, pending) {
+  const target = String(sessionId || '');
+  const queue = pendingAtCommandEchoes.get(target);
+  if (!queue) { return; }
+  const index = queue.indexOf(pending);
+  if (index < 0) { return; }
+  clearTimeout(pending.timer);
+  pending.timer = 0;
+  queue.splice(index, 1);
+  if (!queue.length) { pendingAtCommandEchoes.delete(target); }
+}
+
+function flushPendingAtCommandEcho(sessionId, pending) {
+  const target = String(sessionId || '');
+  const queue = pendingAtCommandEchoes.get(target);
+  if (!queue || !queue.includes(pending)) { return; }
+  removePendingAtCommandEcho(target, pending);
+  if (pending.buffer) {
+    enqueueTerminalData(target, pending.buffer);
+    pending.buffer = '';
+  }
+}
+
+function discardPendingAtCommandEcho(sessionId, text) {
+  const queue = pendingAtCommandEchoes.get(String(sessionId || ''));
+  if (!queue) { return; }
+  const pending = queue.find((entry) => entry.command === String(text || ''));
+  if (pending) { removePendingAtCommandEcho(sessionId, pending); }
+}
+
+function clearPendingAtCommandEchoes(sessionId) {
+  const target = String(sessionId || '');
+  const queue = pendingAtCommandEchoes.get(target);
+  if (!queue) { return; }
+  for (const pending of queue) {
+    clearTimeout(pending.timer);
+    pending.timer = 0;
+  }
+  pendingAtCommandEchoes.delete(target);
+}
+
+/**
+ * The renderer draws an AT command locally because many modules do not echo it.
+ * Modules that do echo would otherwise show the same command twice, so remove
+ * that one echoed line before it reaches xterm. A partial frame is held until
+ * the rest arrives or the short suppression window expires.
+ */
+function filterAtCommandEcho(sessionId, value) {
+  const target = String(sessionId || '');
+  let text = String(value || '');
+  const queue = pendingAtCommandEchoes.get(target);
+  if (!queue || !queue.length) { return text; }
+  let strippedEcho = false;
+
+  while (queue.length) {
+    const pending = queue[0];
+    if (pending.buffer) {
+      text = pending.buffer + text;
+      pending.buffer = '';
+    }
+    if (!text) { return ''; }
+
+    if (pending.command.startsWith(text) && text.length < pending.command.length) {
+      pending.buffer = text;
+      return '';
+    }
+    if (!text.startsWith(pending.command)) {
+      // Once one echo has been removed, the remainder is this command's
+      // response. A later queued command may still be waiting for its own echo,
+      // so do not discard it just because this response came first.
+      if (!strippedEcho) { removePendingAtCommandEcho(target, pending); }
+      break;
+    }
+
+    const remainder = text.slice(pending.command.length);
+    if (!remainder) {
+      pending.buffer = text;
+      return '';
+    }
+    const lineEnding = remainder.match(/^[\r\n]+/);
+    if (!lineEnding) {
+      if (!strippedEcho) { removePendingAtCommandEcho(target, pending); }
+      break;
+    }
+    removePendingAtCommandEcho(target, pending);
+    strippedEcho = true;
+    text = remainder.slice(lineEnding[0].length);
+  }
+  return text;
+}
+
 /**
  * Sends the text currently in the composer to the active session.
  *
@@ -6457,7 +6669,9 @@ async function sendCommand() {
   // locally so both the composer and Quick Commands leave a readable command
   // in front of the device's OK/ERROR response.
   if (atCommandPort) {
-    writeLocalAtCommandEcho(sessionId, text);
+    if (writeLocalAtCommandEcho(sessionId, text)) {
+      rememberAtCommandEcho(sessionId, text);
+    }
   }
   // Keep AT polling commands in place for a quick repeat. Other terminal types
   // retain their existing clear-after-send behavior.
@@ -6470,6 +6684,7 @@ async function sendCommand() {
     await requestJson(`/api/${protocol}/${encodeURIComponent(sessionId)}/${endpoint}`, { method: 'POST', body });
     appendTerminal(`[tx] ${text}`);
   } catch (error) {
+    discardPendingAtCommandEcho(sessionId, text);
     appendTerminal(`[app] send failed: ${error.message}`);
   } finally {
     setBusy(false);
@@ -6966,7 +7181,7 @@ function renderMcpAttachForm() {
 async function refreshAgentAccess() {
   try {
     const result = await requestJson('/api/sessions');
-    state.sessionsCache = Array.isArray(result.sessions) ? result.sessions : [];
+    state.sessionsCache = mergeClientOnlySessions(Array.isArray(result.sessions) ? result.sessions : []);
     ensureActiveSessionSelection(state.sessionsCache);
   } catch (error) {
     setMcpAttachStatus(`Cannot read sessions: ${error.message}`, 'error');
@@ -7170,7 +7385,7 @@ function copyAgentSetupStep(stepId) {
 async function createMcpAttachment() {
   try {
     const result = await requestJson('/api/sessions');
-    state.sessionsCache = Array.isArray(result.sessions) ? result.sessions : [];
+    state.sessionsCache = mergeClientOnlySessions(Array.isArray(result.sessions) ? result.sessions : []);
     ensureActiveSessionSelection(state.sessionsCache);
   } catch (error) {
     setMcpAttachStatus(`Cannot read sessions: ${error.message}`, 'error');
@@ -9946,22 +10161,46 @@ function normalizeAppTheme(value) {
   return window.probexTheme.normalize(value);
 }
 
+function normalizeAppAppearance(value) {
+  return window.probexTheme.normalizeAppearance(value);
+}
+
 function appTerminalNotice(text, { connected = false } = {}) {
   const theme = normalizeAppTheme(state.profile?.settings?.theme);
   // Use truecolor only for app prose; remapping ANSI green/cyan would also
   // recolor device output and custom highlights.
   const sgr = theme === 'default'
     ? (connected ? '32' : '36')
-    : `38;2;${APP_THEME_COLORS[theme].split(', ').join(';')}`;
+    : `38;2;${window.probexTheme.colorFor(theme).split(', ').join(';')}`;
   return `\x1b[${sgr}m${text}\x1b[0m`;
 }
 
 function appTerminalTheme() {
+  const appearance = normalizeAppAppearance(state.profile?.settings?.appearance);
   const theme = normalizeAppTheme(state.profile?.settings?.theme);
-  if (theme === 'default') return { ...XTERM_THEME };
-  const rgb = APP_THEME_COLORS[theme];
+  const base = XTERM_THEMES[appearance];
+  if (theme === 'default') return { ...base };
+  const rgb = window.probexTheme.colorFor(theme);
   // ANSI colours retain their diagnostic meaning; only UI chrome follows the theme.
-  return { ...XTERM_THEME, cursor: `rgb(${rgb})`, selectionBackground: `rgba(${rgb}, 0.25)` };
+  return { ...base, cursor: `rgb(${rgb})`, selectionBackground: `rgba(${rgb}, 0.25)` };
+}
+
+function refreshTerminalThemes() {
+  if (xterm) xterm.options.theme = appTerminalTheme();
+  for (const entry of terminalMap.values()) {
+    if (entry?.xterm) entry.xterm.options.theme = appTerminalTheme();
+  }
+}
+
+function setAppAppearance(value, { persist = true } = {}) {
+  const appearance = window.probexTheme.applyAppearance(value);
+  if (state.profile?.settings) state.profile.settings.appearance = appearance;
+  els.settingAppearanceChoices?.querySelectorAll('input[name="app-appearance"]').forEach((input) => {
+    input.checked = input.value === appearance;
+  });
+  refreshTerminalThemes();
+  if (persist) void saveProfile();
+  return appearance;
 }
 
 function setAppTheme(value, { persist = true } = {}) {
@@ -9970,10 +10209,7 @@ function setAppTheme(value, { persist = true } = {}) {
   els.settingThemeChoices?.querySelectorAll('input[name="app-theme"]').forEach((input) => {
     input.checked = input.value === theme;
   });
-  if (xterm) xterm.options.theme = appTerminalTheme();
-  for (const entry of terminalMap.values()) {
-    if (entry?.xterm) entry.xterm.options.theme = appTerminalTheme();
-  }
+  refreshTerminalThemes();
   if (persist) void saveProfile();
 }
 
@@ -10002,6 +10238,7 @@ function setAppLanguage(value, { persist = true } = {}) {
 }
 
 function applyAppSettings(settingsProfile) {
+  setAppAppearance(settingsProfile?.appearance, { persist: false });
   setAppTheme(settingsProfile?.theme, { persist: false });
   setAppLanguage(settingsProfile?.language, { persist: false });
   const autoOpenAt = settingsProfile?.autoOpenAtPanel !== false;
@@ -10097,6 +10334,7 @@ function readExportProfile() {
 
 function readAppSettings() {
   return {
+    appearance: normalizeAppAppearance(state.profile.settings?.appearance),
     theme: normalizeAppTheme(state.profile.settings?.theme),
     language: window.probexI18n.normalize(state.profile.settings?.language),
     autoOpenAtPanel: Boolean(els.settingAutoOpenAtPanel?.checked ?? true),
@@ -11081,9 +11319,9 @@ function renderModalPortLegend(ports) {
   if (!nsModal.portLegend) return;
   const roles = modalPortRoleSummary(ports);
   nsModal.portLegend.innerHTML = roles.map((role) => (
-    '<span class="ns-port-legend-item">'
+    '<span class="ns-port-legend-item" role="img" aria-label="' + escapeHtml(role.label)
+      + '" title="' + escapeHtml(role.label) + '">'
       + usbIconHtml(role.iconKey, role.label)
-      + '<span>' + escapeHtml(role.label) + '</span>'
       + '</span>'
   )).join('');
   nsModal.portLegend.classList.toggle('hidden', roles.length === 0);
@@ -13003,7 +13241,7 @@ async function handleSocketMessage(payload) {
     const decoded = payload.bytes
       ? decodeSessionBytes(targetSessionId, payload.bytes)
       : decodeBase64Utf8(payload.data);
-    enqueueTerminalData(targetSessionId, decoded);
+    enqueueTerminalData(targetSessionId, filterAtCommandEcho(targetSessionId, decoded));
     return;
   }
   if (payload.type === 'recording.state') {
@@ -13623,7 +13861,7 @@ async function openRetryTelnetModal(session) {
 async function refreshDrawerSessions() {
   try {
     const payload = await requestJson('/api/sessions');
-    const sessions = payload.sessions || [];
+    const sessions = mergeClientOnlySessions(payload.sessions || []);
     state.sessionsCache = sessions;
     ensureActiveSessionSelection(sessions);
     renderDrawerSessions(sessions);
@@ -14432,12 +14670,20 @@ async function removeRecentHistoryEntry(key) {
 
 async function deleteSession(sessionId, sessions) {
   if (!sessionId) return;
+  const session = (state.sessionsCache || []).find((item) => item.sessionId === sessionId);
   suppressReconnectFor(1500);
   cancelReconnect('session removed');
   state.sessionsCache = (state.sessionsCache || []).filter((session) => session.sessionId !== sessionId);
   renderSessions(state.sessionsCache);
   renderDrawerSessions(state.sessionsCache);
   renderSessionControls(state.sessionsCache);
+  if (session?.clientOnly === true) {
+    if (state.sessionId === sessionId) state.sessionId = '';
+    destroySessionTerminal(sessionId);
+    refreshActiveSessionItemClass();
+    updateFooterStatus();
+    return;
+  }
   try {
     await requestJson(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
   } catch (error) {
@@ -14461,6 +14707,7 @@ async function deleteSession(sessionId, sessions) {
 function destroySessionTerminal(sessionId) {
   terminalDataQueue.delete(sessionId);
   serialTimestampStates.delete(sessionId);
+  clearPendingAtCommandEchoes(sessionId);
   const shieldState = terminalMap.get(sessionId)?.shieldState;
   clearTerminalShieldTimer(shieldState);
   const overflow = state.terminalBufferOverflow;

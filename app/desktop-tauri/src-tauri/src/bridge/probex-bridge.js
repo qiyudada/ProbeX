@@ -278,6 +278,7 @@
   window.probexDesktop = Object.freeze({
     appName: 'probeX',
     appVersion: config.appVersion,
+    initialAppearance: config.initialAppearance,
     initialTheme: config.initialTheme,
     initialLanguage: config.initialLanguage,
     platform: config.platform,

@@ -53,7 +53,11 @@ fn with_timestamp_setting(
     };
     let settings = profile["settings"].as_object_mut().unwrap();
     assert!(settings.contains_key("atPanelVisible"));
-    for (key, entry) in std::mem::take(settings) {
+    let legacy_settings = std::mem::take(settings);
+    // The background preference was added after the JS snapshot. Existing
+    // profiles choose dark, so project that default ahead of the legacy theme.
+    settings.insert("appearance".into(), json!("dark"));
+    for (key, entry) in legacy_settings {
         let is_anchor = key == "atPanelVisible";
         settings.insert(key, entry);
         if is_anchor {

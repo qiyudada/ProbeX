@@ -16,6 +16,7 @@ const config = {
   coreVersion: 'Rust core 9.9.9',
   webviewVersion: 'WebKitGTK 2.50',
   tauriVersion: '2.x',
+  initialAppearance: 'light',
   initialTheme: 'violet',
   initialLanguage: 'zh',
   platform: 'linux',
@@ -57,6 +58,7 @@ test('exposes the probexDesktop contract the renderer reads', () => {
   assert.equal(bridge.apiBaseUrl, 'http://127.0.0.1:1234');
   assert.equal(bridge.apiToken, 'tok');
   assert.equal(bridge.appVersion, '9.9.9');
+  assert.equal(bridge.initialAppearance, 'light');
   assert.equal(bridge.initialTheme, 'violet');
   assert.equal(bridge.initialLanguage, 'zh');
   assert.equal(bridge.hasCustomTitleBar, true);

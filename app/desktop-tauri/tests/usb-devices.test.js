@@ -121,8 +121,10 @@ test('the new-session picker groups ownership, orders AT before DIAG, and never 
     })()`);
 
     const legend = probe.read('nsModal.portLegend.innerHTML');
-    assert.match(legend, /usb-ico is-at[^]*AT command port/);
-    assert.match(legend, /usb-ico is-diag[^]*Diagnostic port \(DM\)/);
+    assert.match(legend, /ns-port-legend-item[^>]*title="AT command port"[^>]*>[^<]*<span class="usb-ico is-at"/);
+    assert.match(legend, /ns-port-legend-item[^>]*title="Diagnostic port \(DM\)"[^>]*>[^<]*<span class="usb-ico is-diag"/);
+    assert.doesNotMatch(legend, />AT command port<\/span>|>Diagnostic port \(DM\)<\/span>/,
+      'role names live in the hover tooltip instead of taking visible space');
 
     const rendered = probe.read('nsModal.portList.children.map((c) => c.className + " " + c.innerHTML).join("\\n")');
     assert.match(rendered, /ns-port-group-head[^]*usb-ico is-module[^]*EC200A-CNAA @ USB 1-2[^]*2/);
