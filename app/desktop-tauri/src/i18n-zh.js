@@ -1149,6 +1149,12 @@ Object.assign(window.probexI18nZh, {
   "Alternative: register the MCP server yourself": "替代方式：自行注册 MCP 服务器",
   "Or start Claude Code here with the stdio command": "或者在此处用 stdio 命令启动 Claude Code",
   "Check the tunnel on Linux (optional)": "在 Linux 上检查隧道（可选）",
+  "Ports": "端口",
+  "Update ports": "更新端口",
+  "Add or remove serial ports; the agent keeps the same token and MCP link": "添加或移除串口；智能体保留相同的令牌和 MCP 链接",
+  "Tick the serial ports to share. You can add another port later with “Ports” on an authorised agent: the same agent keeps its token and MCP link. With several ports, add a note to each (e.g. which image it runs); the agent must name the port for every command. Dangerous commands still need your confirmation.": "勾选要共享的串口。以后可在已授权的智能体上点击“端口”添加其他端口：同一个智能体保留原令牌和 MCP 链接。使用多个端口时，请为每个端口添加备注（例如运行的镜像）；智能体每次操作都必须明确指定端口。危险命令仍需您确认。",
+  "That agent is no longer authorised. Refresh and try again.": "该智能体已不再处于授权状态，请刷新后重试。",
+  "Port editing cancelled. The existing authorisation was not changed.": "已取消端口编辑，原授权未改变。",
 });
 
 // Messages that embed runtime values. Matched against the whole
@@ -1175,6 +1181,11 @@ window.probexI18nZhPatterns = [
   [/^Markers (\d+)$/, '标记 $1'],
   [/^MCP info unavailable: (.*)$/, 'MCP 信息不可用：$1'],
   [/^Cannot refresh the setup text: (.*)$/, '无法刷新设置文本：$1'],
+  [/^Editing ports for (.+)\. The token, MCP URL, tunnel and expiry stay the same; the refreshed hand-over lists the new ports\.$/, '正在编辑 $1 的端口。令牌、MCP 地址、隧道和有效期保持不变；刷新后的交接文本会列出新增端口。'],
+  [/^Editing (.+); tick the ports it should be able to use\.$/, '正在编辑 $1；请勾选它应能使用的端口。'],
+  [/^Updating ports for (.+)…$/, '正在更新 $1 的端口…'],
+  [/^(.+) now uses (.+); the token and MCP link are unchanged and the hand-over has been refreshed\.$/, '$1 现在可使用 $2；令牌和 MCP 链接未变，交接文本已刷新。'],
+  [/^Cannot update ports: (.*)$/, '无法更新端口：$1'],
   [/^([\d,]+) lines$/, '$1 行'],
   [/^Read-only · first (\S+ \S+) of (\S+ \S+)(.*)$/, '只读 · 仅加载前 $1（共 $2）$3'],
   [/^Read-only · ([\d,]+) lines(.*)$/, '只读 · $1 行$2'],

@@ -1504,7 +1504,7 @@
           <section class="aa-section aa-disclosure" data-aa-disclosure>
             <h4 class="aa-title"><button class="aa-disclosure-toggle" type="button" aria-expanded="false" aria-controls="aa-authorise-body">Authorise an external agent<svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></button></h4>
             <div id="aa-authorise-body" class="aa-disclosure-body" hidden>
-              <p class="aa-hint">Only the ticked serial ports are shared; ports opened later are not added. With several ports, add a note to each (e.g. which image it runs): the agent sees it and must name the port for every command. Access can be changed or revoked at any time, and dangerous commands still need your confirmation.</p>
+              <p id="mcp-attach-hint" class="aa-hint">Tick the serial ports to share. You can add another port later with “Ports” on an authorised agent: the same agent keeps its token and MCP link. With several ports, add a note to each (e.g. which image it runs); the agent must name the port for every command. Dangerous commands still need your confirmation.</p>
               <div id="mcp-attach-session" class="aa-sessions" aria-label="Serial sessions to authorise"></div>
               <div class="aa-form">
                 <label class="aa-field">
@@ -1553,6 +1553,7 @@
               </div>
               <div class="aa-actions">
                 <button id="mcp-attach-create" class="action-btn action-small" type="button">Authorise and open tunnel</button>
+                <button id="mcp-attach-cancel-edit" class="action-btn action-small hidden" type="button">Cancel</button>
               </div>
             </div>
             <span id="mcp-attach-status" class="editor-test-status" role="status"></span>

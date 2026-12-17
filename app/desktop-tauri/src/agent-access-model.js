@@ -38,6 +38,7 @@
     agent_ended: 'task ended',
     stopped_by_user: 'task stopped',
     mode_changed: 'access changed to read-only',
+    scope_changed: 'port access changed',
   };
 
   const DETACH_REASONS = {
@@ -140,6 +141,16 @@
         row.detail = until && !Number.isNaN(until.getTime())
           ? `Until ${until.toLocaleString()} · same link, no new hand-over`
           : 'Same link, no new hand-over';
+        break;
+      }
+      case 'agent.scope_changed': {
+        const ports = Array.isArray(entry.ports) ? entry.ports.filter(Boolean).join(', ') : '';
+        const added = Array.isArray(entry.addedSessionIds) ? entry.addedSessionIds.length : 0;
+        const removed = Array.isArray(entry.removedSessionIds) ? entry.removedSessionIds.length : 0;
+        const change = [added ? `added ${added}` : '', removed ? `removed ${removed}` : '']
+          .filter(Boolean).join(', ');
+        row.title = 'Port access changed';
+        row.detail = `${ports || 'serial'}${change ? ` · ${change}` : ''} · same link`;
         break;
       }
       case 'agent.command': {
@@ -350,6 +361,20 @@
     return body;
   }
 
+  /** Request body for PATCH /api/mcp/attach/{id}: replace its port scope. */
+  function buildScopeUpdateRequest(form) {
+    const selected = (form.sessionIds || []).filter(Boolean);
+    const portNotes = {};
+    for (const id of selected) {
+      const note = String((form.notes || {})[id] || '').trim();
+      if (note) portNotes[id] = note;
+    }
+    const body = { sessionIds: selected, portNotes };
+    const label = String(form.label || '').trim();
+    if (label) body.label = label;
+    return body;
+  }
+
   /**
    * The copy-paste steps for a freshly generated attachment. The hand-over
    * text is the whole job on the agent's side: pasted into the agent, it has
@@ -418,6 +443,7 @@
     sessionChoices,
     sshChoices,
     buildAttachRequest,
+    buildScopeUpdateRequest,
     setupSteps,
     tunnelStatus,
   };

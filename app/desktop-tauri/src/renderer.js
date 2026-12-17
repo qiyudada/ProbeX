@@ -1054,6 +1054,7 @@ const state = {
   // shown once and is never re-derived from the attachment list.
   mcpAttachments: [],
   mcpAttachDraft: null,
+  mcpAttachEditId: '',
   // What agents did to ports: server entries (ordered by seq), the names the
   // panel has learnt for agent ids, and whether the log follows the newest row.
   agentLabels: {},
@@ -1370,6 +1371,8 @@ const els = {
   mcpAttachLabel: document.getElementById('mcp-attach-label'),
   mcpAttachTtl: document.getElementById('mcp-attach-ttl'),
   mcpAttachCreate: document.getElementById('mcp-attach-create'),
+  mcpAttachCancelEdit: document.getElementById('mcp-attach-cancel-edit'),
+  mcpAttachHint: document.getElementById('mcp-attach-hint'),
   mcpAttachStatus: document.getElementById('mcp-attach-status'),
   mcpAttachCopyHandover: document.getElementById('mcp-attach-copy-handover'),
   mcpAttachRefresh: document.getElementById('mcp-attach-refresh'),
@@ -3499,6 +3502,15 @@ function bindAssistantDisclosures() {
   });
 }
 
+/** Pin an Assistant disclosure open, for actions that need its controls. */
+function openAssistantDisclosure(bodyId) {
+  const body = document.getElementById(bodyId);
+  const toggle = body?.parentElement?.querySelector('.aa-disclosure-toggle');
+  if (body && toggle && toggle.getAttribute('aria-expanded') !== 'true') {
+    toggle.click();
+  }
+}
+
 function bindUi() {
   bindWindowControls();
   bindAppMenu();
@@ -3671,6 +3683,7 @@ function bindUi() {
   // Agent access: authorise ports for an outside agent and watch what it does.
   bindAssistantDisclosures();
   els.mcpAttachCreate?.addEventListener('click', () => void createMcpAttachment());
+  els.mcpAttachCancelEdit?.addEventListener('click', () => cancelMcpAttachmentPortEdit());
   els.mcpAttachRefresh?.addEventListener('click', () => void refreshAgentAccess());
   els.mcpAttachRevokeAll?.addEventListener('click', () => void revokeAllMcpAttachments());
   els.mcpAttachCopyHandover?.addEventListener('click', copyMcpAttachHandover);
@@ -3704,6 +3717,8 @@ function bindUi() {
     if (button.dataset.mcpAttachAction === 'mode') return;
     if (button.dataset.mcpAttachAction === 'detach') {
       void detachMcpAttachment(attachId);
+    } else if (button.dataset.mcpAttachAction === 'ports') {
+      beginMcpAttachmentPortEdit(attachId);
     } else if (button.dataset.mcpAttachAction === 'copy') {
       void copyMcpAttachmentHandover(attachId);
     } else if (button.dataset.mcpAttachAction === 'extend') {
@@ -6906,7 +6921,15 @@ async function disconnectSession(sessionId) {
     if (wasActive) cancelReconnect('manual disconnect');
     const session = getActiveSessionInfo(sessionId);
     const protocol = session && isRemoteSessionType(session.type) ? session.type : 'serial';
-    await requestJson(`/api/${protocol}/${encodeURIComponent(sessionId)}/disconnect`, { method: 'POST', body: {} });
+    const clientOnly = session?.clientOnly === true || terminalMap.get(sessionId)?.clientOnly === true;
+    if (clientOnly) {
+      // A failed serial open lives only in the renderer so its terminal can
+      // carry the error and retry. The backend never created this session, so
+      // asking it to disconnect would fail and leave the capsule stuck.
+      state.sessionsCache = (state.sessionsCache || []).filter((item) => item.sessionId !== sessionId);
+    } else {
+      await requestJson(`/api/${protocol}/${encodeURIComponent(sessionId)}/disconnect`, { method: 'POST', body: {} });
+    }
     appendTerminalForSession(`[app] disconnected ${sessionId}`, sessionId);
     const successor = destroySessionTerminal(sessionId);
     if (wasActive && !successor) {
@@ -7268,7 +7291,7 @@ function handleAgentEvent(payload) {
     ingestAgentActivity([payload]);
   }
   if (ProbexAgentAccess.isExternalAgentId(payload.agentId || payload.attachId)) {
-    if (['agent.attached', 'agent.detached', 'agent.mode_changed', 'agent.extended'].includes(payload.type)) {
+    if (['agent.attached', 'agent.detached', 'agent.mode_changed', 'agent.extended', 'agent.scope_changed'].includes(payload.type)) {
       void loadMcpAttachments();
     }
     if (handleExternalAgentEvent(payload)) {
@@ -7488,10 +7511,15 @@ function authorizableSessions() {
   return ProbexAgentAccess.sessionChoices(state.sessionsCache, state.sessionId);
 }
 
+/** A new grant starts on the current port; editing an existing grant starts from its ports only. */
+function agentSessionSelected(choice) {
+  return state.agentSelection.get(choice.sessionId) ?? (!state.mcpAttachEditId && choice.isCurrent);
+}
+
 /** The serial sessions ticked in the form, current one first. */
 function selectedAgentSessionIds() {
   return authorizableSessions()
-    .filter((choice) => state.agentSelection.get(choice.sessionId) ?? choice.isCurrent)
+    .filter(agentSessionSelected)
     .map((choice) => choice.sessionId);
 }
 
@@ -7520,7 +7548,7 @@ function renderMcpAttachSession() {
     const box = document.createElement('input');
     box.type = 'checkbox';
     box.value = choice.sessionId;
-    box.checked = state.agentSelection.get(choice.sessionId) ?? choice.isCurrent;
+    box.checked = agentSessionSelected(choice);
     box.addEventListener('change', () => {
       state.agentSelection.set(choice.sessionId, box.checked);
     });
@@ -7578,12 +7606,34 @@ function renderMcpAttachSsh() {
   return manual ? '' : select.value;
 }
 
+const MCP_ATTACH_AUTHORISE_HINT = 'Tick the serial ports to share. You can add another port later with “Ports” on an authorised agent: the same agent keeps its token and MCP link. With several ports, add a note to each (e.g. which image it runs); the agent must name the port for every command. Dangerous commands still need your confirmation.';
+
+function attachmentBeingEdited() {
+  return (state.mcpAttachments || []).find((item) => item.attachId === state.mcpAttachEditId) || null;
+}
+
 function renderMcpAttachForm() {
-  const remote = els.mcpAttachWhere?.value === 'remote';
+  const attachment = attachmentBeingEdited();
+  const editing = Boolean(attachment);
+  if (state.mcpAttachEditId && !attachment) state.mcpAttachEditId = '';
+  const remote = !editing && els.mcpAttachWhere?.value === 'remote';
   els.mcpAttachRemote?.classList.toggle('hidden', !remote);
   const viaSsh = remote ? renderMcpAttachSsh() : '';
   if (els.mcpAttachCreate) {
-    els.mcpAttachCreate.textContent = viaSsh ? 'Authorise and open tunnel' : 'Authorise';
+    els.mcpAttachCreate.textContent = editing
+      ? 'Update ports'
+      : viaSsh ? 'Authorise and open tunnel' : 'Authorise';
+  }
+  if (els.mcpAttachCancelEdit) {
+    els.mcpAttachCancelEdit.classList.toggle('hidden', !editing);
+  }
+  if (els.mcpAttachMode) els.mcpAttachMode.disabled = editing;
+  if (els.mcpAttachWhere) els.mcpAttachWhere.disabled = editing;
+  if (els.mcpAttachTtl) els.mcpAttachTtl.disabled = editing;
+  if (els.mcpAttachHint) {
+    els.mcpAttachHint.textContent = editing
+      ? `Editing ports for ${attachment.label || attachment.attachId}. The token, MCP URL, tunnel and expiry stay the same; the refreshed hand-over lists the new ports.`
+      : MCP_ATTACH_AUTHORISE_HINT;
   }
   if (els.mcpAttachRemotePort && state.agentServicePort) {
     els.mcpAttachRemotePort.placeholder = `Same as here (${state.agentServicePort})`;
@@ -7591,6 +7641,40 @@ function renderMcpAttachForm() {
   if (els.mcpAttachCreate) {
     els.mcpAttachCreate.disabled = selectedAgentSessionIds().length === 0;
   }
+}
+
+function beginMcpAttachmentPortEdit(attachId) {
+  const attachment = (state.mcpAttachments || []).find((item) => item.attachId === attachId);
+  if (!attachment) {
+    setMcpAttachStatus('That agent is no longer authorised. Refresh and try again.', 'error');
+    return;
+  }
+  state.mcpAttachEditId = attachId;
+  state.agentSelection.clear();
+  state.agentNotes.clear();
+  for (const sessionId of attachment.sessionIds || []) {
+    state.agentSelection.set(sessionId, true);
+  }
+  for (const [sessionId, note] of Object.entries(attachment.notes || {})) {
+    state.agentNotes.set(sessionId, note);
+  }
+  if (els.mcpAttachMode) els.mcpAttachMode.value = attachment.mode === 'write' ? 'write' : 'read';
+  if (els.mcpAttachWhere) els.mcpAttachWhere.value = attachment.remote ? 'remote' : 'local';
+  if (els.mcpAttachLabel) els.mcpAttachLabel.value = attachment.label || '';
+  renderMcpAttachSession();
+  renderMcpAttachForm();
+  openAssistantDisclosure('aa-authorise-body');
+  setMcpAttachStatus(`Editing ${attachment.label || attachment.attachId}; tick the ports it should be able to use.`, '');
+}
+
+function cancelMcpAttachmentPortEdit() {
+  state.mcpAttachEditId = '';
+  state.agentSelection.clear();
+  state.agentNotes.clear();
+  if (els.mcpAttachLabel) els.mcpAttachLabel.value = '';
+  renderMcpAttachSession();
+  renderMcpAttachForm();
+  setMcpAttachStatus('Port editing cancelled. The existing authorisation was not changed.', '');
 }
 
 async function refreshAgentAccess() {
@@ -7610,6 +7694,13 @@ async function refreshAgentAccess() {
   }
   await loadMcpAttachments();
   await loadAgentActivity();
+  if (state.mcpAttachDraft?.attachId) {
+    try {
+      await fetchMcpAttachmentConfig(state.mcpAttachDraft.attachId);
+    } catch (error) {
+      setMcpAttachStatus(`Cannot refresh the setup text: ${error.message}`, 'error');
+    }
+  }
   renderMcpAttachForm();
 }
 
@@ -7624,9 +7715,16 @@ async function loadMcpAttachments() {
     state.mcpAttachments = [];
     setMcpAttachStatus(`Cannot read authorised agents: ${error.message}`, 'error');
   }
+  if (state.mcpAttachEditId && !attachmentBeingEdited()) {
+    state.mcpAttachEditId = '';
+    state.agentSelection.clear();
+    state.agentNotes.clear();
+    renderMcpAttachSession();
+  }
   renderMcpAttachments();
   renderAgentStatus();
   renderHomeAssistantCard();
+  renderMcpAttachForm();
 }
 
 function renderAgentStatus() {
@@ -7717,6 +7815,13 @@ function renderMcpAttachments() {
 
     const actions = document.createElement('div');
     actions.className = 'mcp-attach-item-actions';
+    const portsButton = document.createElement('button');
+    portsButton.type = 'button';
+    portsButton.className = 'action-btn action-small';
+    portsButton.dataset.mcpAttachAction = 'ports';
+    portsButton.dataset.attachId = attachment.attachId;
+    portsButton.textContent = 'Ports';
+    portsButton.title = 'Add or remove serial ports; the agent keeps the same token and MCP link';
     const copy = document.createElement('button');
     copy.type = 'button';
     copy.className = 'action-btn action-small';
@@ -7737,7 +7842,7 @@ function renderMcpAttachments() {
     detach.dataset.mcpAttachAction = 'detach';
     detach.dataset.attachId = attachment.attachId;
     detach.textContent = 'Revoke';
-    actions.append(copy, extend, detach);
+    actions.append(portsButton, copy, extend, detach);
 
     item.append(main, actions);
     list.appendChild(item);
@@ -7812,8 +7917,41 @@ async function createMcpAttachment() {
     setMcpAttachStatus('Tick at least one connected serial port.', 'error');
     return;
   }
-  const mode = els.mcpAttachMode?.value === 'write' ? 'write' : 'read';
   const choices = new Map(authorizableSessions().map((choice) => [choice.sessionId, choice.port]));
+  const editing = attachmentBeingEdited();
+  if (editing) {
+    const body = ProbexAgentAccess.buildScopeUpdateRequest({
+      sessionIds,
+      notes: Object.fromEntries(state.agentNotes),
+      label: els.mcpAttachLabel?.value,
+    });
+    if (els.mcpAttachCreate) els.mcpAttachCreate.disabled = true;
+    setMcpAttachStatus(`Updating ports for ${editing.label || editing.attachId}…`, '');
+    try {
+      const result = await requestJson(`/api/mcp/attach/${encodeURIComponent(editing.attachId)}`, {
+        method: 'PATCH',
+        body,
+      });
+      state.mcpAttachEditId = '';
+      state.agentSelection.clear();
+      state.agentNotes.clear();
+      if (els.mcpAttachLabel) els.mcpAttachLabel.value = '';
+      await loadMcpAttachments();
+      await fetchMcpAttachmentConfig(editing.attachId);
+      const ports = (result.attachment?.sessionIds || sessionIds)
+        .map((id) => choices.get(id) || id);
+      const names = ports.join(', ');
+      const name = result.attachment?.label || editing.label || editing.attachId;
+      setMcpAttachStatus(`${name} now uses ${names}; the token and MCP link are unchanged and the hand-over has been refreshed.`, 'ok');
+      appendTerminal(`[app] ${name} port access updated: ${names}`);
+    } catch (error) {
+      setMcpAttachStatus(`Cannot update ports: ${error.message}`, 'error');
+    } finally {
+      renderMcpAttachForm();
+    }
+    return;
+  }
+  const mode = els.mcpAttachMode?.value === 'write' ? 'write' : 'read';
   if (mode === 'write') {
     const ports = sessionIds.map((id) => choices.get(id) || id);
     if (!confirm(`Read + write lets the external agent send bytes to: ${ports.join(', ')}. Dangerous commands still come back here for your confirmation. Continue?`)) {
@@ -7877,6 +8015,7 @@ async function detachMcpAttachment(attachId) {
     if (state.mcpAttachDraft?.attachId === attachId) {
       showMcpAttachDraft(null);
     }
+    if (state.mcpAttachEditId === attachId) cancelMcpAttachmentPortEdit();
     setMcpAttachStatus(`Revoked ${state.agentLabels[attachId] || attachId}; its token no longer works.`, 'ok');
     await loadMcpAttachments();
   } catch (error) {
@@ -7976,6 +8115,9 @@ function ingestAgentActivity(entries) {
       if (entry.label) state.agentLabels[entry.agentId] = entry.label;
       Object.assign(state.agentPortNotes, entry.notes || {});
     }
+    if (entry.type === 'agent.scope_changed') {
+      Object.assign(state.agentPortNotes, entry.notes || {});
+    }
     if (entry.type === 'agent.command') {
       appendAiTrace(ProbexAgentAccess.traceText(entry, agentActivityContext()));
     }
@@ -7989,6 +8131,13 @@ function handleExternalAgentEvent(payload) {
     case 'agent.attached':
     case 'agent.mode_changed':
     case 'agent.extended':
+      return true;
+    case 'agent.scope_changed':
+      if (state.mcpAttachDraft?.attachId === payload.attachId) {
+        void fetchMcpAttachmentConfig(payload.attachId).catch((error) => {
+          setMcpAttachStatus(`Cannot refresh the setup text: ${error.message}`, 'error');
+        });
+      }
       return true;
     case 'agent.detached':
       if (payload.reason === 'tunnel_closed') {
@@ -10338,9 +10487,9 @@ function autoReplyPendingReply(pending) {
 function autoReplyHintMarkup(pending) {
   const reply = autoReplyPendingReply(pending);
   const body = autoReplyHintText(reply?.response) || '(Enter)';
-  const count = Array.isArray(pending.replies) && pending.replies.length > 1
-    ? ` ${Math.max(0, Number(pending.selectedIndex) || 0) + 1}/${pending.replies.length}`
-    : '';
+  const total = Array.isArray(pending.replies) ? pending.replies.length : 0;
+  const selected = Math.max(0, Math.min(Math.max(0, total - 1), Number(pending.selectedIndex) || 0));
+  const count = total ? ` ${selected + 1}/${total}` : '';
   // `login:  [auto reply 2/3]----> root`. The line stays a prompt: the prompt is
   // still the leftmost thing on it and the offered reply sits where the caret
   // would be after typing it. The keys are not spelled out here -- a login
@@ -10462,14 +10611,15 @@ function autoReplyHandlePendingKey(data) {
   // xterm sends arrows in application-cursor mode as ESC O A/B and in normal
   // mode as ESC [ A/B. Both are local candidate changes while a hint is shown.
   if (text === '\x1b[A' || text === '\x1bOA') {
-    if (autoReplyCyclePending(-1)) { return true; }
-    autoReplyDismissPending();
-    return false;
+    // The hint owns the arrow while it is on screen. With one choice this is
+    // a no-op; forwarding it to the device would corrupt the prompt line and
+    // make the login look invalid.
+    autoReplyCyclePending(-1);
+    return true;
   }
   if (text === '\x1b[B' || text === '\x1bOB') {
-    if (autoReplyCyclePending(1)) { return true; }
-    autoReplyDismissPending();
-    return false;
+    autoReplyCyclePending(1);
+    return true;
   }
   if (text === '\r' || text === '\n') {
     void autoReplyConfirmPending();
@@ -10528,8 +10678,10 @@ function autoReplyRenderPending() {
     }
     el.classList.remove('hidden');
     const replies = Array.isArray(pending.replies) ? pending.replies : [];
-    const choice = replies.length > 1
-      ? ` ${Math.max(0, Number(pending.selectedIndex) || 0) + 1}/${replies.length} · Up/Down to switch`
+    const total = replies.length;
+    const selected = Math.max(0, Math.min(Math.max(0, total - 1), Number(pending.selectedIndex) || 0));
+    const choice = total
+      ? ` ${selected + 1}/${total}${total > 1 ? ' · Up/Down to switch' : ''}`
       : '';
     el.textContent = `[auto reply] ${pending.pattern}${choice} ----> Enter to send · Esc to cancel`;
   }

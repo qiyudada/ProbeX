@@ -60,6 +60,93 @@ async fn call(
 }
 
 #[tokio::test]
+async fn an_authorised_agent_can_gain_ports_without_a_new_token() {
+    use probex_runtime::session::SessionInfo;
+
+    let h = harness();
+    let make = |port: &str| {
+        let session = h.state.service.new_session(SessionInfo {
+            kind: "serial".into(),
+            state: "connected".into(),
+            port: Some(port.into()),
+            baudrate: Some(115200),
+            ..Default::default()
+        });
+        h.state.service.register_session(session.clone());
+        session
+    };
+    let first = make("COM3");
+    let second = make("COM5");
+    let (status, created, _) = call(
+        &h,
+        "POST",
+        "/api/mcp/attach",
+        Some(TOKEN),
+        Some(json!({"sessionId": first.id, "mode": "write", "label": "Claude"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let attach_id = created["attachment"]["attachId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let token = created["token"].as_str().unwrap().to_string();
+    let mcp_url = created["links"]["mcpUrl"].clone();
+
+    let (status, updated, _) = call(
+        &h,
+        "PATCH",
+        &format!("/api/mcp/attach/{attach_id}"),
+        Some(TOKEN),
+        Some(json!({
+            "sessionIds": [first.id, second.id],
+            "portNotes": {
+                first.id.clone(): "image A",
+                second.id.clone(): "image B",
+            },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["attachment"]["attachId"], attach_id);
+    assert_eq!(
+        updated["attachment"]["sessionIds"],
+        json!([first.id.clone(), second.id.clone()])
+    );
+    assert_eq!(updated["attachment"]["label"], "Claude");
+
+    let (status, list, _) = call(&h, "GET", "/api/mcp/attachments", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        list["attachments"][0]["sessions"].as_array().unwrap().len(),
+        2
+    );
+
+    let (status, _, guide) = call(&h, "GET", &format!("/agent/{token}?lang=en"), None, None).await;
+    assert_eq!(status, StatusCode::OK, "{guide}");
+    assert!(guide.contains("COM3"));
+    assert!(guide.contains("COM5"));
+    assert!(guide.contains(&first.id));
+    assert!(guide.contains(&second.id));
+
+    let (status, setup, _) = call(
+        &h,
+        "GET",
+        &format!("/api/mcp/attach/{attach_id}/config?language=en"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{setup}");
+    assert_eq!(setup["links"]["mcpUrl"], mcp_url);
+    assert!(setup["links"]["handover"]
+        .as_str()
+        .unwrap()
+        .contains("COM5"));
+}
+
+#[tokio::test]
 async fn serial_file_editor_round_trips_and_rejects_a_stale_save() {
     use probex_domain::ProbeXError;
     use probex_runtime::session::{BoxFuture, RemoteTransport, SessionInfo};

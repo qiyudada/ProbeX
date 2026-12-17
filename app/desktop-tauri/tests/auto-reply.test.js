@@ -654,7 +654,7 @@ test('an unarmed rule shows the reply and sends nothing', (t) => {
   assert.equal(sendCalls(calls).length, 0, 'nothing may reach the device before Enter');
 
   const hint = writes.join('');
-  assert.match(hint, /\[auto reply\]---->/);
+  assert.match(hint, /\[auto reply 1\/1\]---->/);
   assert.match(hint, /root/, 'the hint has to show what would be sent');
   assert.match(hint, /^ {3}\x1b\[2m/, 'the hint follows the prompt on its own line');
   assert.equal(probe.read('state.autoReply.pending.pattern'), 'login:');
@@ -822,6 +822,23 @@ test('an immediate repeat of an automatic prompt advances without a failure bann
   feed(probe, '\r\nPassword: ');
   await delay(10);
   assert.deepEqual(sentBytes(calls), ['first\r', 'second\r']);
+});
+
+test('arrow keys stay local when there is only one reply choice', async (t) => {
+  const { probe, calls } = bootWaiting([{ pattern: 'Password:', response: 'only\\n' }]);
+  t.after(() => probe.cleanup());
+  attachTerminal(probe);
+
+  feed(probe, 'Password: ');
+  assert.match(probe.read('state.autoReply.pending.response'), /only/);
+  assert.equal(pressKey(probe, '\x1b[B'), true, 'Down is consumed by the hint');
+  assert.equal(probe.read('state.autoReply.pending.selectedIndex'), 0);
+  assert.equal(probe.read('state.autoReply.pending.response'), 'only\\n');
+  assert.equal(pressKey(probe, '\x1b[A'), true, 'Up is consumed by the hint');
+  assert.notEqual(probe.read('state.autoReply.pending'), null,
+    'a single choice is not dismissed or forwarded');
+  await delay(10);
+  assert.equal(sendCalls(calls).length, 0);
 });
 
 test('Escape cancels the hint without sending, and the key is swallowed', async (t) => {

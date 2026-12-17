@@ -81,6 +81,10 @@ struct Inner {
     contexts: Mutex<Vec<(String, Value)>>,
     approvals: Approvals,
     attachments: Mutex<Vec<Attachment>>,
+    /// Serialises the check-and-take step for exclusive port writers between
+    /// external attachments and in-app agent tasks. The attachment list lock
+    /// alone cannot cover validation followed by insertion.
+    writer_admission: Mutex<()>,
     agents: AgentTasks,
     endpoint: RwLock<String>,
 }
@@ -112,6 +116,7 @@ impl ProbeXService {
                 contexts: Mutex::new(Vec::new()),
                 approvals: Approvals::default(),
                 attachments: Mutex::new(Vec::new()),
+                writer_admission: Mutex::new(()),
                 agents: AgentTasks::default(),
                 endpoint: RwLock::new(String::new()),
             }),
@@ -844,6 +849,12 @@ impl ProbeXService {
         }
     }
 
+    /// Serialises granting exclusive write access with checking that no other
+    /// writer already holds one of the target sessions.
+    pub(crate) fn lock_writer_admission(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.inner.writer_admission.lock().unwrap()
+    }
+
     pub fn write_attachment_holder(&self, session_ids: &[String]) -> Option<String> {
         self.inner
             .attachments
@@ -859,80 +870,7 @@ impl ProbeXService {
     /// follows the same exclusivity rules as attaching with it; taking it away
     /// also closes the agent's pending confirmations.
     pub fn set_attachment_mode(&self, attach_id: &str, mode: &str) -> Result<Value, ProbeXError> {
-        let mode = match mode {
-            "write" | "read" => mode,
-            _ => {
-                return Err(ProbeXError::bad_request(
-                    "mode must be \"read\" or \"write\"",
-                ))
-            }
-        };
-        self.prune_expired_attachments();
-        let current = self.attachment(attach_id).ok_or_else(|| {
-            ProbeXError::new(ErrorCode::AttachNotFound, "Unknown or expired attachment")
-        })?;
-        if current.mode == mode {
-            return Ok(current.public());
-        }
-        if mode == "write" {
-            if let Some((agent_id, held)) = self.inner.agents.holder_of(&current.session_ids) {
-                return Err(ProbeXError::new(
-                    ErrorCode::SessionBusy,
-                    format!("An internal agent task ({agent_id}) already holds session {held}; stop it before granting write access"),
-                ));
-            }
-            let other = self
-                .inner
-                .attachments
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|a| {
-                    a.attach_id != attach_id
-                        && a.mode == "write"
-                        && a.session_ids
-                            .iter()
-                            .any(|id| current.session_ids.contains(id))
-                })
-                .map(|a| a.attach_id.clone());
-            if let Some(existing) = other {
-                return Err(ProbeXError::new(
-                    ErrorCode::AttachExists,
-                    format!("Attachment {existing} already has write access to one or more of these serial sessions; make it read-only first"),
-                ));
-            }
-        }
-        let updated = {
-            let mut list = self.inner.attachments.lock().unwrap();
-            let entry = list
-                .iter_mut()
-                .find(|a| a.attach_id == attach_id)
-                .ok_or_else(|| {
-                    ProbeXError::new(ErrorCode::AttachNotFound, "Unknown or expired attachment")
-                })?;
-            entry.mode = mode.into();
-            entry.clone()
-        };
-        if mode == "read" {
-            self.inner
-                .approvals
-                .release(&self.inner.bus, attach_id, None, "mode_changed");
-        }
-        self.audit(
-            &Actor::Ui,
-            "mcp.mode",
-            Some(&updated.session_id),
-            json!({ "attachId": attach_id, "mode": mode }),
-            "ok",
-        );
-        self.inner.bus.publish(json!({
-            "type": "agent.mode_changed",
-            "attachId": attach_id,
-            "sessionId": updated.session_id,
-            "sessionIds": updated.session_ids,
-            "mode": mode,
-        }));
-        Ok(updated.public())
+        self.update_attachment(attach_id, &json!({ "mode": mode }))
     }
 
     /// Renews a live attachment for `minutes` from now. The token, links,
@@ -944,50 +882,320 @@ impl ProbeXService {
         attach_id: &str,
         minutes: &Value,
     ) -> Result<Value, ProbeXError> {
-        let minutes = agent::clamp_int(
-            minutes,
-            agent::ATTACH_MIN_TTL_MIN,
-            agent::ATTACH_MAX_TTL_MIN,
-            agent::ATTACH_DEFAULT_TTL_MIN,
-        );
+        self.update_attachment(attach_id, &json!({ "ttlMinutes": minutes }))
+    }
+
+    /// Updates a live attachment in place. `sessionIds` replaces the serial
+    /// port scope, `portNotes` replaces notes for that scope, and `label`,
+    /// `mode` and `ttlMinutes` are optional. Keeping the attachment id and
+    /// token means an agent already using the link can gain another port
+    /// without being detached or handed a second link.
+    pub fn update_attachment(&self, attach_id: &str, body: &Value) -> Result<Value, ProbeXError> {
+        let requested_mode = match body.get("mode") {
+            None => None,
+            Some(Value::String(mode)) if matches!(mode.as_str(), "read" | "write") => {
+                Some(mode.as_str())
+            }
+            Some(_) => {
+                return Err(ProbeXError::bad_request(
+                    "mode must be \"read\" or \"write\"",
+                ))
+            }
+        };
+        let requested_ttl = body.get("ttlMinutes");
+        let requested_ids = Self::requested_target_ids(body)?;
+        let requested_label = body.get("label").is_some();
+        if requested_mode.is_none()
+            && requested_ttl.is_none()
+            && requested_ids.is_none()
+            && !requested_label
+        {
+            return Err(ProbeXError::bad_request(
+                "expected \"sessionIds\", \"portNotes\", \"label\", \"mode\" or \"ttlMinutes\"",
+            ));
+        }
+        if body.get("portNotes").is_some() && requested_ids.is_none() {
+            return Err(ProbeXError::bad_request("portNotes requires sessionIds"));
+        }
+
+        let _writer_admission = self.lock_writer_admission();
         self.prune_expired_attachments();
-        let updated = {
+        let current = self.attachment(attach_id).ok_or_else(|| {
+            ProbeXError::new(ErrorCode::AttachNotFound, "Unknown or expired attachment")
+        })?;
+        let mut updated = current.clone();
+        let mut targets = None;
+        let mut scope_changed = false;
+        let mut config_changed = false;
+
+        if let Some(ids) = requested_ids {
+            targets = Some(self.serial_attach_targets(&ids)?);
+            scope_changed = ids != updated.session_ids;
+            updated.session_ids = ids;
+            if !updated.session_ids.contains(&updated.session_id) || updated.session_id.is_empty() {
+                updated.session_id = updated.session_ids[0].clone();
+            }
+            let notes = agent::parse_port_notes(body, &updated.session_ids);
+            if body.get("portNotes").is_some() {
+                scope_changed |= notes != updated.notes;
+                updated.notes = notes;
+            } else {
+                let before = updated.notes.len();
+                updated
+                    .notes
+                    .retain(|id, _| updated.session_ids.contains(id));
+                scope_changed |= updated.notes.len() != before;
+            }
+            config_changed = true;
+        }
+
+        if let Some(label) = body.get("label") {
+            let text = agent::value_string(label);
+            let trimmed: String = text.trim().chars().take(80).collect();
+            updated.label = if trimmed.is_empty() {
+                "external agent".to_string()
+            } else {
+                trimmed
+            };
+        }
+
+        if let Some(ttl) = requested_ttl {
+            let minutes = agent::clamp_int(
+                ttl,
+                agent::ATTACH_MIN_TTL_MIN,
+                agent::ATTACH_MAX_TTL_MIN,
+                agent::ATTACH_DEFAULT_TTL_MIN,
+            );
+            updated.expires_at = chrono::Utc::now() + chrono::Duration::minutes(minutes);
+        }
+
+        let mode_changed = requested_mode.is_some_and(|mode| mode != current.mode);
+        if let Some(mode) = requested_mode {
+            updated.mode = mode.to_string();
+        }
+        if updated.mode == "write" {
+            self.ensure_write_targets_available(attach_id, &updated.session_ids)?;
+        }
+
+        if config_changed {
+            let targets = targets.as_ref().ok_or_else(|| {
+                ProbeXError::app("Attachment scope changed without resolved session targets")
+            })?;
+            let (config_path, _) = self.write_routed_mcp_config_for(
+                &format!("attach_{attach_id}"),
+                attach_id,
+                targets,
+                &updated.session_id,
+                &updated.token,
+                updated.remote.as_ref(),
+                &updated.notes,
+            )?;
+            updated.config_path = config_path;
+        }
+
+        let removed_ids: Vec<String> = current
+            .session_ids
+            .iter()
+            .filter(|id| !updated.session_ids.contains(id))
+            .cloned()
+            .collect();
+        let stored = {
             let mut list = self.inner.attachments.lock().unwrap();
             let entry = list
                 .iter_mut()
                 .find(|a| a.attach_id == attach_id)
                 .ok_or_else(|| {
-                    ProbeXError::new(
-                        ErrorCode::AttachNotFound,
-                        "Unknown or expired attachment; authorise the agent again",
-                    )
+                    ProbeXError::new(ErrorCode::AttachNotFound, "Unknown or expired attachment")
                 })?;
-            entry.expires_at = chrono::Utc::now() + chrono::Duration::minutes(minutes);
-            entry.clone()
+            *entry = updated.clone();
+            updated
         };
-        let expires_at = updated.public()["expiresAt"].clone();
-        self.audit(
-            &Actor::Ui,
-            "mcp.extend",
-            Some(&updated.session_id),
-            json!({ "attachId": attach_id, "minutes": minutes, "expiresAt": expires_at }),
-            "ok",
-        );
-        self.inner.bus.publish(json!({
-            "type": "agent.extended",
-            "attachId": attach_id,
-            "sessionId": updated.session_id,
-            "sessionIds": updated.session_ids,
-            "expiresAt": expires_at,
-        }));
-        Ok(updated.public())
+
+        if stored.mode == "read" && mode_changed {
+            self.inner
+                .approvals
+                .release(&self.inner.bus, attach_id, None, "mode_changed");
+        }
+        for session_id in &removed_ids {
+            self.inner.approvals.release(
+                &self.inner.bus,
+                attach_id,
+                Some(session_id),
+                "scope_changed",
+            );
+        }
+
+        if mode_changed {
+            self.audit(
+                &Actor::Ui,
+                "mcp.mode",
+                Some(&stored.session_id),
+                json!({ "attachId": attach_id, "mode": stored.mode }),
+                "ok",
+            );
+            self.inner.bus.publish(json!({
+                "type": "agent.mode_changed",
+                "attachId": attach_id,
+                "sessionId": stored.session_id,
+                "sessionIds": stored.session_ids,
+                "mode": stored.mode,
+            }));
+        }
+        if requested_ttl.is_some() {
+            let expires_at = stored.public()["expiresAt"].clone();
+            self.audit(
+                &Actor::Ui,
+                "mcp.extend",
+                Some(&stored.session_id),
+                json!({ "attachId": attach_id, "expiresAt": expires_at }),
+                "ok",
+            );
+            self.inner.bus.publish(json!({
+                "type": "agent.extended",
+                "attachId": attach_id,
+                "sessionId": stored.session_id,
+                "sessionIds": stored.session_ids,
+                "expiresAt": expires_at,
+            }));
+        }
+        if scope_changed {
+            let added_ids: Vec<String> = stored
+                .session_ids
+                .iter()
+                .filter(|id| !current.session_ids.contains(id))
+                .cloned()
+                .collect();
+            let ports: Vec<String> = stored
+                .session_ids
+                .iter()
+                .filter_map(|id| self.session(id))
+                .filter_map(|session| session.info().port)
+                .collect();
+            self.audit(
+                &Actor::Ui,
+                "mcp.scope",
+                Some(&stored.session_id),
+                json!({
+                    "attachId": attach_id,
+                    "sessions": stored.session_ids,
+                    "added": added_ids,
+                    "removed": removed_ids,
+                }),
+                "ok",
+            );
+            self.inner.bus.publish(json!({
+                "type": "agent.scope_changed",
+                "attachId": attach_id,
+                "sessionId": stored.session_id,
+                "sessionIds": stored.session_ids,
+                "previousSessionIds": current.session_ids,
+                "addedSessionIds": added_ids,
+                "removedSessionIds": removed_ids,
+                "ports": ports,
+                "notes": stored.notes,
+            }));
+        }
+        Ok(stored.public())
+    }
+
+    fn requested_target_ids(body: &Value) -> Result<Option<Vec<String>>, ProbeXError> {
+        let Some(value) = body.get("sessionIds").or_else(|| body.get("sessionId")) else {
+            return Ok(None);
+        };
+        let values = match value {
+            Value::Array(items) => items.iter().map(agent::value_string).collect(),
+            Value::String(_) => vec![agent::value_string(value)],
+            _ => {
+                return Err(ProbeXError::bad_request(
+                    "sessionIds must be a non-empty array of session ids",
+                ))
+            }
+        };
+        let mut ids = Vec::new();
+        for id in values {
+            let id = id.trim().to_string();
+            if !id.is_empty() && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
+            return Err(ProbeXError::bad_request(
+                "sessionIds must include at least one connected serial session",
+            ));
+        }
+        Ok(Some(ids))
+    }
+
+    fn serial_attach_targets(
+        &self,
+        target_ids: &[String],
+    ) -> Result<Vec<Arc<Session>>, ProbeXError> {
+        if target_ids.is_empty() {
+            return Err(ProbeXError::bad_request(
+                "sessionIds must include at least one connected serial session",
+            ));
+        }
+        let mut targets = Vec::with_capacity(target_ids.len());
+        for id in target_ids {
+            let session = self.session_or_err(id)?;
+            if session.kind() != "serial" {
+                return Err(ProbeXError::new(
+                    ErrorCode::AttachUnsupportedSession,
+                    format!(
+                        "External MCP attach currently supports serial sessions only (session is \"{}\")",
+                        session.kind()
+                    ),
+                ));
+            }
+            if session.state() != "connected" {
+                return Err(ProbeXError::new(
+                    ErrorCode::SessionNotConnected,
+                    format!("Session {id} is not connected (state: {})", session.state()),
+                ));
+            }
+            targets.push(session);
+        }
+        Ok(targets)
+    }
+
+    fn ensure_write_targets_available(
+        &self,
+        attach_id: &str,
+        target_ids: &[String],
+    ) -> Result<(), ProbeXError> {
+        if let Some((agent_id, held)) = self.inner.agents.holder_of(target_ids) {
+            return Err(ProbeXError::new(
+                ErrorCode::SessionBusy,
+                format!("An internal agent task ({agent_id}) already holds session {held}; stop it before granting write access"),
+            ));
+        }
+        let other = self
+            .inner
+            .attachments
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|a| {
+                a.attach_id != attach_id
+                    && a.mode == "write"
+                    && a.session_ids.iter().any(|id| target_ids.contains(id))
+            })
+            .map(|a| a.attach_id.clone());
+        if let Some(existing) = other {
+            return Err(ProbeXError::new(
+                ErrorCode::AttachExists,
+                format!("Attachment {existing} already has write access to one or more of these serial sessions; make it read-only first"),
+            ));
+        }
+        Ok(())
     }
 
     /// `POST /api/mcp/attach` (master token only).
     ///
     /// The agent is authorized for `sessionId` plus any extra `sessionIds`
-    /// (all must be connected serial sessions). Nothing else is reachable, and
-    /// sessions opened later are not added.
+    /// (all must be connected serial sessions). Nothing else is reachable.
+    /// Sessions opened later can be added to the same scoped token with
+    /// [`Self::update_attachment`].
     pub fn attach(&self, body: &Value) -> Result<Value, ProbeXError> {
         self.attach_with_tunnel(body, None)
     }
@@ -1011,26 +1219,7 @@ impl ProbeXService {
                 }
             }
         }
-        let mut targets: Vec<Arc<Session>> = Vec::with_capacity(target_ids.len());
-        for id in &target_ids {
-            let session = self.session_or_err(id)?;
-            if session.kind() != "serial" {
-                return Err(ProbeXError::new(
-                    ErrorCode::AttachUnsupportedSession,
-                    format!(
-                        "External MCP attach currently supports serial sessions only (session is \"{}\")",
-                        session.kind()
-                    ),
-                ));
-            }
-            if session.state() != "connected" {
-                return Err(ProbeXError::new(
-                    ErrorCode::SessionNotConnected,
-                    format!("Session {id} is not connected (state: {})", session.state()),
-                ));
-            }
-            targets.push(session);
-        }
+        let targets = self.serial_attach_targets(&target_ids)?;
         let mut remote = agent::RemoteSpec::from_body(
             body.get("remote"),
             agent::endpoint_port(&self.endpoint()).unwrap_or(0),
@@ -1064,6 +1253,7 @@ impl ProbeXService {
             agent::ATTACH_MAX_TTL_MIN,
             agent::ATTACH_DEFAULT_TTL_MIN,
         );
+        let _writer_admission = self.lock_writer_admission();
         self.prune_expired_attachments();
         if mode == "write" {
             if let Some((agent_id, held)) = self.inner.agents.holder_of(&target_ids) {
@@ -1604,6 +1794,88 @@ mod tests {
             .attach(&json!({ "sessionId": current.id, "sessionIds": ["nope"] }))
             .unwrap_err();
         assert_eq!(missing.code, ErrorCode::SessionNotFound);
+    }
+
+    #[test]
+    fn attachment_gains_ports_without_replacing_its_token_or_link() {
+        let (svc, _dir) = service();
+        svc.set_endpoint("http://127.0.0.1:38471".into());
+        let first = serial_session(&svc, "COM3");
+        let second = serial_session(&svc, "COM5");
+        let created = svc
+            .attach(&json!({ "sessionId": first.id, "mode": "write" }))
+            .unwrap();
+        let attach_id = created["attachment"]["attachId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let token = created["token"].as_str().unwrap().to_string();
+        let mcp_url = created["links"]["mcpUrl"].clone();
+        let config_path = PathBuf::from(created["configPath"].as_str().unwrap());
+
+        let updated = svc
+            .update_attachment(
+                &attach_id,
+                &json!({
+                    "sessionIds": [first.id, second.id],
+                    "portNotes": {
+                        first.id.clone(): "image A",
+                        second.id.clone(): "image B",
+                    },
+                    "label": "Claude · bench",
+                }),
+            )
+            .unwrap();
+        assert_eq!(updated["label"], "Claude · bench");
+        assert_eq!(
+            updated["sessionIds"],
+            json!([first.id.clone(), second.id.clone()])
+        );
+        assert_eq!(
+            updated["notes"],
+            json!({first.id.clone(): "image A", second.id.clone(): "image B"})
+        );
+
+        let Caller::Attachment(access) = svc.authorize(Some(&token)) else {
+            panic!("the existing token stopped working")
+        };
+        assert_eq!(access.attach_id, attach_id);
+        assert_eq!(access.session_ids.len(), 2);
+        let attachment = svc.attachment(&attach_id).unwrap();
+        let links = svc.links(&attachment, agent::GuideLanguage::En);
+        assert_eq!(links["mcpUrl"], mcp_url);
+        let handover = links["handover"].as_str().unwrap();
+        assert!(handover.contains("COM3"));
+        assert!(handover.contains("COM5"));
+        assert!(handover.contains(&token));
+
+        let config: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let targets = config["mcpServers"]["probex"]["env"]["PROBEX_SESSION_TARGETS"]
+            .as_str()
+            .unwrap();
+        let targets: Value = serde_json::from_str(targets).unwrap();
+        assert_eq!(targets.as_array().unwrap().len(), 2);
+        assert_eq!(
+            config["mcpServers"]["probex"]["env"]["PROBEX_SESSION_TOKEN"],
+            token
+        );
+
+        let removed = svc
+            .update_attachment(
+                &attach_id,
+                &json!({
+                    "sessionIds": [second.id],
+                    "portNotes": {second.id.clone(): "image B"},
+                }),
+            )
+            .unwrap();
+        assert_eq!(removed["sessionId"], second.id);
+        assert_eq!(removed["notes"], json!({second.id.clone(): "image B"}));
+        assert!(
+            config_path.exists(),
+            "updating scope rewrites the same config path"
+        );
     }
 
     #[test]

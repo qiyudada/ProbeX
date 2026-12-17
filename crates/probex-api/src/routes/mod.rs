@@ -103,7 +103,7 @@ pub fn build(state: ApiState) -> Router {
         .route("/api/mcp/attach/{id}/config", get(agent::attach_config))
         .route(
             "/api/mcp/attach/{id}",
-            delete(agent::detach).patch(agent::set_mode),
+            delete(agent::detach).patch(agent::update_attachment),
         )
         // analysis
         .route("/api/analysis/scan-log", post(analysis::scan_log))

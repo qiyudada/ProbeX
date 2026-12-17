@@ -133,7 +133,9 @@ External agents can use probeX in two ways:
 
 1. Authorize them in the desktop **probeX Assistant** panel. Select the serial ports, read/write
    access, runtime location and expiry, then copy the generated hand-over text to the agent.
-   The token is scoped to the selected ports and can be renewed or revoked.
+   The token is scoped to the selected ports and can be renewed or revoked. Use **Ports** on a
+   live authorisation to add or remove ports in place; the token, MCP URL and hand-over link stay
+   the same.
 2. Run `probeX mcp` as a standalone stdio MCP server. The agent owns that process and its serial
    connections independently of the desktop UI.
 

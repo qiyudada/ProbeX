@@ -2255,6 +2255,29 @@ test('a prompt the server closes is retired by its own request id', async () => 
   }
 });
 
+test('editing an existing agent starts from its own ports, not the current tab', async () => {
+  const probe = bootRenderer();
+  try {
+    await delay(60);
+    probe.read(`
+      state.sessionsCache = [
+        { sessionId: 's1', type: 'serial', state: 'connected', port: 'COM3', baudrate: 115200 },
+        { sessionId: 's2', type: 'serial', state: 'connected', port: 'COM5', baudrate: 115200 },
+      ];
+      state.sessionId = 's2';
+      state.mcpAttachments = [{
+        attachId: 'atc_1', label: 'Claude', mode: 'write', sessionIds: ['s1'],
+        sessions: [{ sessionId: 's1', port: 'COM3' }], notes: {},
+      }];
+    `);
+    probe.call('beginMcpAttachmentPortEdit', 'atc_1');
+    assert.equal(probe.read("selectedAgentSessionIds().join(',')"), 's1');
+    assert.equal(probe.read('state.mcpAttachEditId'), 'atc_1');
+  } finally {
+    probe.cleanup();
+  }
+});
+
 test('an external agent\'s approval lands in the access view and opens the panel', async () => {
   const nodes = bootAccessRenderer();
   try {
@@ -2986,6 +3009,44 @@ test('a missing recent port reports its failure in its own terminal, not the act
     assert.match(probe.read('attemptWrites').join(''), /connect failed: Failed to open serial port COM316/);
     assert.deepEqual(Array.from(probe.read('activeWrites')), [],
       'COM7 must not receive another port\'s connection progress or failure');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('a failed serial open can be closed from its capsule without a backend disconnect', async () => {
+  const probe = bootRenderer();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const requests = [];
+    probe.sandbox.requestJson = async (url) => {
+      requests.push(url);
+      if (url === '/api/serial/connect') throw new Error('port is in use');
+      if (url.includes('/disconnect')) throw new Error('Session not found');
+      if (url === '/api/sessions') return { sessions: [] };
+      if (url === '/api/recent-sessions') return { recentSessions: [] };
+      return {};
+    };
+
+    await probe.call('connectPort', { portOverride: 'COM316', baudrate: 115200 });
+    const attemptId = probe.read(
+      `(state.sessionsCache.find((session) => session.port === 'COM316') || {}).sessionId || ''`
+    );
+    assert.match(attemptId, /^local_serial_attempt_/);
+    assert.equal(probe.read(`terminalMap.has(${JSON.stringify(attemptId)})`), true);
+    assert.match(probe.read('els.terminalSessionTabs.innerHTML'), /COM316/);
+
+    requests.length = 0;
+    await probe.call('disconnectSession', attemptId);
+
+    assert.deepEqual(requests.filter((url) => url.includes('/disconnect')), [],
+      'a renderer-only failed attempt must not ask the backend to disconnect it');
+    assert.equal(probe.read(
+      `state.sessionsCache.some((session) => session.sessionId === ${JSON.stringify(attemptId)})`
+    ), false);
+    assert.equal(probe.read(`terminalMap.has(${JSON.stringify(attemptId)})`), false);
+    assert.equal(probe.read('state.sessionId'), '');
+    assert.doesNotMatch(probe.read('els.terminalSessionTabs.innerHTML'), /COM316/);
   } finally {
     probe.cleanup();
   }

@@ -108,6 +108,7 @@ probeX version
 
 1. 在桌面工作台右侧的 **probeX Assistant** 中授权。选择要开放的串口、读写权限、运行位置
    和有效期后，复制生成的交接文本给 Agent。令牌只对已勾选的串口有效，可随时续期或撤销。
+   已授权的 Agent 可通过 **Ports** 原地增删串口；token、MCP URL 和交接链接保持不变。
 2. 使用 `probeX mcp` 启动 stdio MCP 服务，由 Agent 自行持有一个独立进程和串口会话。
 
 将鼠标停留在 Assistant 的目录标题上即可查看内容，点击标题可保持展开；也可使用键盘的

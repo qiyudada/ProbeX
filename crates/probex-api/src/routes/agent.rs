@@ -340,28 +340,15 @@ pub async fn attach_config(
     })))
 }
 
-/// `PATCH /api/mcp/attach/{id}` `{"mode": "read"|"write"}` and/or
-/// `{"ttlMinutes": n}`: change access or renew for `n` minutes from now,
-/// without handing the agent a new link.
-pub async fn set_mode(
+/// `PATCH /api/mcp/attach/{id}` updates a live attachment without replacing
+/// its token or links. Besides `mode` and `ttlMinutes`, `sessionIds` replaces
+/// the serial-port scope and `portNotes` replaces notes for those ports.
+pub async fn update_attachment(
     State(state): State<ApiState>,
     Path(id): Path<String>,
     JsonBody(body): JsonBody,
 ) -> ApiResult {
-    let mode = body.get("mode").and_then(Value::as_str);
-    let ttl = body.get("ttlMinutes");
-    if mode.is_none() && ttl.is_none() {
-        return Err(ApiError(ProbeXError::bad_request(
-            "expected \"mode\" or \"ttlMinutes\"",
-        )));
-    }
-    let mut attachment = Value::Null;
-    if let Some(ttl) = ttl {
-        attachment = state.service.extend_attachment(&id, ttl)?;
-    }
-    if let Some(mode) = mode {
-        attachment = state.service.set_attachment_mode(&id, mode)?;
-    }
+    let attachment = state.service.update_attachment(&id, &body)?;
     Ok(ok(json!({ "attachment": attachment })))
 }
 

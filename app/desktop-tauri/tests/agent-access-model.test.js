@@ -206,10 +206,38 @@ test('a live access change is logged with the new mode', () => {
   assert.equal(row.tone, 'info');
 });
 
+test('a port-scope change keeps the link and says which ports are now shared', () => {
+  const row = model.describeActivity({
+    seq: 2,
+    type: 'agent.scope_changed',
+    attachId: 'att_1',
+    ports: ['COM3', 'COM5'],
+    addedSessionIds: ['s5'],
+    removedSessionIds: [],
+  });
+  assert.equal(row.title, 'Port access changed');
+  assert.equal(row.detail, 'COM3, COM5 · added 1 · same link');
+  assert.equal(model.describeActivity({
+    type: 'agent.command_denied', reason: 'scope_changed', command: 'AT',
+  }).detail, 'port access changed');
+});
+
 test('a renewal is logged as needing no new hand-over', () => {
   const row = model.describeActivity({ seq: 3, type: 'agent.extended', attachId: 'att_1', expiresAt: '2026-12-07T10:00:00Z' });
   assert.equal(row.title, 'Access extended');
   assert.match(row.detail, /^Until .+ · same link, no new hand-over$/);
+});
+
+test('a port update sends the complete selected scope and can clear notes', () => {
+  const request = model.buildScopeUpdateRequest({
+    sessionIds: ['s1', 's2'], notes: { s1: ' image A ', s2: '', s9: 'not selected' }, label: ' Claude ',
+  });
+  assert.deepEqual(request, {
+    sessionIds: ['s1', 's2'], portNotes: { s1: 'image A' }, label: 'Claude',
+  });
+  assert.deepEqual(model.buildScopeUpdateRequest({ sessionIds: ['s1'] }), {
+    sessionIds: ['s1'], portNotes: {},
+  });
 });
 
 test('the hand-over text replaces the bare sentence as the one thing to paste', () => {

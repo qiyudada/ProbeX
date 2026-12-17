@@ -28,6 +28,7 @@ const ACTIVITY_TYPES: &[&str] = &[
     "agent.detached",
     "agent.mode_changed",
     "agent.extended",
+    "agent.scope_changed",
     "agent.command",
     "agent.command_result",
     "agent.command_denied",

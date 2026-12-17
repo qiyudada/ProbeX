@@ -292,6 +292,7 @@ pub fn start_agent_task(service: &ProbeXService, body: &Value) -> Result<Value, 
             ),
         ));
     }
+    let writer_admission = service.lock_writer_admission();
     let tasks = service.agents().clone();
     if let Some((other, _)) = tasks.holder_of(std::slice::from_ref(&session_id)) {
         return Err(ProbeXError::new(
@@ -375,6 +376,7 @@ pub fn start_agent_task(service: &ProbeXService, body: &Value) -> Result<Value, 
             stop: Some(stop_tx),
         },
     );
+    drop(writer_admission);
     bus.publish(json!({
         "type": "agent.started",
         "agentId": agent_id,
