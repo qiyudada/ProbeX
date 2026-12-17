@@ -731,3 +731,27 @@ test('a completed scan paints its detail immediately even when the next frame is
     probe.cleanup();
   }
 });
+
+
+test('the terminal header carries no scan summary while the dock keeps the count', async () => {
+  const fixture = dockFixture();
+  const summary = fakeElement({ innerHTML: '' });
+  fixture.elements['analysis-summary'] = () => summary;
+  const probe = bootRenderer(fixture);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.call('renderScanResult', {
+      scannedLines: 120,
+      events: Array.from({ length: 11 }, (_, i) => ({
+        name: 'Reboot Loop',
+        lineNumber: i + 1,
+      })),
+    });
+    assert.match(summary.innerHTML, /Scan/);
+    assert.match(summary.innerHTML, /11 events/);
+    assert.equal(probe.read('els.scanResult'), undefined,
+      'the terminal header no longer owns a scan-result slot');
+  } finally {
+    probe.cleanup();
+  }
+});

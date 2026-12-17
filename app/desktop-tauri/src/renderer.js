@@ -1470,7 +1470,6 @@ const els = {
   openDataDirBtn: document.getElementById('open-data-dir-btn'),
   openExportsDirBtn: document.getElementById('open-exports-dir-btn'),
   dataDirPath: document.getElementById('data-dir-path'),
-  scanResult: document.getElementById('scan-result'),
   exportTerminalLogBtn: document.getElementById('export-terminal-log'),
   copyTerminalLogBtn: document.getElementById('copy-terminal-log'),
   terminalSplitToggle: document.getElementById('terminal-split-toggle'),
@@ -2831,10 +2830,10 @@ function renderUpdateState() {
     els.aboutUpdateStatus.classList.toggle('is-error', tone === 'is-error');
   }
   if (els.aboutUpdateCheck) {
-    els.aboutUpdateCheck.disabled = checking || installing || !canCheckForUpdates();
-    els.aboutUpdateCheck.textContent = (checking || installing)
-      ? 'Checking…'
-      : ((error || installError) ? 'Try again' : 'Check for updates');
+    els.aboutUpdateCheck.disabled = checking || installing || installed || !canCheckForUpdates();
+    els.aboutUpdateCheck.textContent = (installing || installed)
+      ? 'Updating…'
+      : (checking ? 'Checking…' : ((error || installError) ? 'Try again' : 'Check for updates'));
   }
   const canInstall = canInstallUpdate(info);
   const canOpenRelease = Boolean(info?.available && info.releaseUrl);
@@ -8621,30 +8620,17 @@ async function scanCurrentLog() {
   }
 }
 
-// The scan result shares its header row with the log actions, so it ellipsizes
-// when it gets long; the tooltip carries the part that got cut.
-function setScanResultText(text) {
-  if (!els.scanResult) {
-    return;
-  }
-  els.scanResult.textContent = text;
-  els.scanResult.title = text;
-}
-
 function renderScanResult(payload) {
   const events = Array.isArray(payload?.events) ? payload.events : [];
-  if (!els.scanResult) {
-    return;
-  }
   if (!events.length) {
-    setScanResultText(`Scanned ${payload.scannedLines || 0} lines: no known failure.`);
-    updateSummary('Scan', 'No failure', `${payload.scannedLines || 0} lines`);
+    updateSummary('Scan', 'No failure');
     updateFooterMarkers();
     return;
   }
-  const head = events.slice(0, 3).map((event) => `${event.name}@L${event.lineNumber}`).join(' | ');
-  setScanResultText(`Matched ${events.length}: ${head}`);
-  updateSummary('Scan', `${events.length} events`, head);
+  const label = `${events.length} ${events.length === 1 ? 'event' : 'events'}`;
+  // The terminal header stays reserved for the live port and its actions. The
+  // count lives in the Analysis dock beside the result list.
+  updateSummary('Scan', label);
   appendAiTrace(`[ai] scan matched ${events.length} events`);
   updateFooterMarkers();
 }
@@ -21483,8 +21469,8 @@ function clearLineSelection() {
 
 // Reflect the current line selection into the chrome. Selections are already
 // visible in the line-number gutter, so the only thing to sync is whether the
-// clear-range affordances are offered. `#scan-result` stays reserved for scan
-// output and is deliberately left untouched here.
+// clear-range affordances are offered. Scan output lives in the Analysis dock,
+// so changing a terminal selection cannot alter that summary.
 function syncLineSelectionControls() {
   const ranges = getAllSelectedRanges();
   const pendingAnchor = Number(state.lineSelection.pendingAnchor || 0);

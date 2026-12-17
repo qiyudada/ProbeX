@@ -25,8 +25,9 @@ and authorization run in Rust. Python, Node.js and Electron are not required at 
   send to a port appear in **AI Trace**, while writes are also recorded in an audit log.
 - **Bilingual UI**: switch between English and Simplified Chinese immediately. Device output
   and terminal contents are never translated.
-- **Release notifications**: check GitHub Releases after startup, show a notice when a newer
-  version exists, and open the release page from the app.
+- **In-app updates**: Windows installers, Linux AppImages and `.deb` builds download a signed update,
+  verify it, install it and restart automatically. Older versions without the updater can
+  be upgraded from the release page once.
 
 ## Quick Start
 
@@ -278,6 +279,20 @@ sha256sum target/release/probeX
 ```
 
 On PowerShell, use `Get-FileHash target\release\probeX.exe -Algorithm SHA256`.
+
+### In-app update signing
+
+The updater public key is embedded in `tauri.conf.json`, so release builds must receive the
+matching private key through the GitHub Secret `TAURI_SIGNING_PRIVATE_KEY`:
+
+```bash
+gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/probex-updater.key
+```
+
+Back up the private key and keep it secret. Replacing it prevents already-published versions
+from verifying future updates. A tag release now publishes the NSIS installer, AppImage,
+their `.sig` files and `latest.json`. Windows, AppImage and `.deb` builds install updates in the app. The first build that
+contains the updater must be installed manually once before later releases can update in place.
 
 ## Data Locations
 

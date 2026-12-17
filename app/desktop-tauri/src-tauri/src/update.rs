@@ -8,8 +8,10 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 use tauri_plugin_updater::UpdaterExt;
 
 const RELEASES_ATOM_URL: &str = "https://github.com/qiyudada/ProbeX/releases.atom";
@@ -205,7 +207,7 @@ pub async fn desktop_check_for_app_update(app: AppHandle) -> Result<Value, Strin
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct UpdateProgress {
+pub(crate) struct UpdateProgress {
     phase: &'static str,
     downloaded: u64,
     content_length: Option<u64>,
@@ -225,29 +227,39 @@ pub async fn desktop_install_app_update(
         .map_err(|error| format!("Could not check the signed update manifest: {error}"))?
         .ok_or_else(|| "No signed update package is available.".to_string())?;
     let version = update.version.clone();
-    let mut downloaded = 0_u64;
-    let mut content_length = None;
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let content_length = Arc::new(AtomicU64::new(0));
     let _ = on_event.send(UpdateProgress {
         phase: "starting",
-        downloaded,
-        content_length,
+        downloaded: 0,
+        content_length: None,
     });
+    let progress_downloaded = downloaded.clone();
+    let progress_length = content_length.clone();
+    let finish_downloaded = downloaded.clone();
+    let finish_length = content_length.clone();
+    let progress_channel = on_event.clone();
     update
         .download_and_install(
-            |chunk_length, total| {
-                downloaded = downloaded.saturating_add(chunk_length as u64);
-                content_length = total;
-                let _ = on_event.send(UpdateProgress {
+            move |chunk_length, total| {
+                let downloaded = progress_downloaded
+                    .fetch_add(chunk_length as u64, Ordering::Relaxed)
+                    .saturating_add(chunk_length as u64);
+                let total = total.unwrap_or_else(|| progress_length.load(Ordering::Relaxed));
+                progress_length.store(total, Ordering::Relaxed);
+                let _ = progress_channel.send(UpdateProgress {
                     phase: "downloading",
                     downloaded,
-                    content_length,
+                    content_length: (total > 0).then_some(total),
                 });
             },
-            || {
+            move || {
+                let downloaded = finish_downloaded.load(Ordering::Relaxed);
+                let total = finish_length.load(Ordering::Relaxed);
                 let _ = on_event.send(UpdateProgress {
                     phase: "installing",
                     downloaded,
-                    content_length,
+                    content_length: (total > 0).then_some(total),
                 });
             },
         )
@@ -255,9 +267,15 @@ pub async fn desktop_install_app_update(
         .map_err(|error| format!("Could not install the update: {error}"))?;
     // Windows exits while the NSIS installer owns the update. On Linux the
     // installed AppImage has replaced the running file and needs a relaunch.
+    #[cfg(windows)]
+    {
+        Ok(serde_json::json!({ "installed": true, "version": version }))
+    }
     #[cfg(not(windows))]
-    app.restart();
-    Ok(serde_json::json!({ "installed": true, "version": version }))
+    {
+        let _ = version;
+        app.restart();
+    }
 }
 
 #[tauri::command]

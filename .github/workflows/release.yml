@@ -29,6 +29,9 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
       - name: Build desktop bundles
         working-directory: app/desktop-tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           npm ci
           npm run build
@@ -37,7 +40,9 @@ jobs:
           name: linux-bundles
           path: |
             target/release/bundle/appimage/*.AppImage
+            target/release/bundle/appimage/*.AppImage.sig
             target/release/bundle/deb/*.deb
+            target/release/bundle/deb/*.deb.sig
           if-no-files-found: error
 
   windows:
@@ -53,11 +58,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
-      - name: Build portable desktop app
+      - name: Build desktop app and installer
         working-directory: app/desktop-tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           npm ci
-          npm run build:portable
+          npm run build
       - name: Package portable app
         shell: pwsh
         run: |
@@ -68,8 +76,15 @@ jobs:
           Compress-Archive -Path dist/windows/* -DestinationPath probeX-windows-x64.zip -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-bundle
+          name: windows-portable
           path: probeX-windows-x64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: |
+            target/release/bundle/nsis/*-setup.exe
+            target/release/bundle/nsis/*-setup.exe.sig
           if-no-files-found: error
 
   release:
@@ -86,9 +101,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-upload
-          cp release-assets/linux-bundles/**/*.AppImage release-upload/
-          cp release-assets/linux-bundles/**/*.deb release-upload/
-          cp release-assets/windows-bundle/probeX-windows-x64.zip release-upload/
+          find release-assets/linux-bundles -type f \
+            \( -name '*.AppImage' -o -name '*.AppImage.sig' -o -name '*.deb' -o -name '*.deb.sig' \) \
+            -exec cp {} release-upload/ \;
+          find release-assets/windows-installer -type f \
+            \( -name '*-setup.exe' -o -name '*-setup.exe.sig' \) \
+            -exec cp {} release-upload/ \;
+          cp release-assets/windows-portable/probeX-windows-x64.zip release-upload/
+          python3 .github/scripts/generate-latest-json.py \
+            release-upload "$GITHUB_REF_NAME" \
+            ".github/release-notes/${GITHUB_REF_NAME}.md" "$GITHUB_REPOSITORY"
           cd release-upload
           sha256sum * > "probeX-${GITHUB_REF_NAME}-SHA256SUMS"
       - name: Create or update release

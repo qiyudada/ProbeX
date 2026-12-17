@@ -64,10 +64,27 @@ test('exposes the probexDesktop contract the renderer reads', () => {
   assert.equal(bridge.hasCustomTitleBar, true);
   assert.equal(bridge.versions.core, 'Rust core 9.9.9');
   for (const fn of ['showOpenDialog', 'showSaveDialog', 'readClipboardFiles', 'readClipboardText', 'startDrag',
-    'statPaths', 'openDeviceProperties', 'checkForUpdates', 'openRelease', 'minimizeWindow', 'toggleMaximizeWindow', 'closeWindow', 'isWindowMaximized', 'toggleFullScreen',
+    'statPaths', 'openDeviceProperties', 'checkForUpdates', 'checkForAppUpdate', 'installAppUpdate', 'openRelease', 'minimizeWindow', 'toggleMaximizeWindow', 'closeWindow', 'isWindowMaximized', 'toggleFullScreen',
     'toggleDevTools', 'quitApp', 'onWindowStateChange', 'getPathForFile', 'stageDroppedFiles']) {
     assert.equal(typeof bridge[fn], 'function', fn);
   }
+});
+
+test('signed update checks and installs use narrow native commands', async () => {
+  const { window, calls, channels } = loadBridge();
+  const progress = [];
+  const installed = window.probexDesktop.installAppUpdate((event) => progress.push(event));
+  const installCall = calls.find((item) => item.cmd === 'desktop_install_app_update');
+  assert.ok(installCall.args.onEvent instanceof Object);
+  channels.at(-1).onmessage({
+    phase: 'downloading', downloaded: 42, contentLength: 100,
+  });
+  assert.deepEqual(progress, [{
+    phase: 'downloading', downloaded: 42, contentLength: 100,
+  }]);
+  await installed;
+  await window.probexDesktop.checkForAppUpdate();
+  assert.ok(calls.some((item) => item.cmd === 'desktop_check_for_app_update'));
 });
 
 test('update checks and release pages use the narrow native commands', async () => {

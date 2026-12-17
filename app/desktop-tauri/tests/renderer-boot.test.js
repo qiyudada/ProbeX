@@ -273,8 +273,8 @@ const BOUND_CONTROLS = [
   'aa-open-trace',
   // Help dialogs opened from the title bar menu. The menu triggers are
   // collection-bound via [data-app-menu] and have no id to check here.
-  'shortcuts-modal-close', 'about-modal-close', 'about-update-check', 'about-update-open',
-  'update-notice-open', 'update-notice-dismiss',
+  'shortcuts-modal-close', 'about-modal-close', 'about-update-check', 'about-update-install', 'about-update-open',
+  'update-notice-install', 'update-notice-open', 'update-notice-dismiss',
   // The quick-navigation start view: its three cards, its two delegated lists
   // and its footer doors. A dead row on the view the app opens on is the first
   // thing every user would click into.

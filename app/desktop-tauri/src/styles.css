@@ -3424,17 +3424,6 @@ input[type="checkbox"] {
   display: inline-flex;
 }
 
-/* Scan results are the only elastic item in the terminal context: they take
-   their natural width and give it back first, so a long one ellipsizes instead
-   of pushing Copy/Export off the edge. */
-.header-context #scan-result {
-  flex: 0 20 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* Open sessions sit between the mode name and Copy/Export. Three pills at most
    are painted; the rest live in the +N menu. The strip may give width back
    before the action buttons, while each label ellipsizes inside its own pill. */

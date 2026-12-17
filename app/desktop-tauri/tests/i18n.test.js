@@ -46,6 +46,8 @@ test('messages with runtime values are translated through patterns, dialogs incl
   assert.equal(i18n.t('Alternative: register the MCP server yourself'), '替代方式：自行注册 MCP 服务器');
   assert.equal(i18n.t('probeX v0.6.0 is available. You are using v0.5.3.'), 'probeX v0.6.0 已发布，当前版本为 v0.5.3。');
   assert.equal(i18n.t('Could not check for updates: network offline'), '无法检查更新：network offline');
+  assert.equal(i18n.t('Update now'), '立即更新');
+  assert.equal(i18n.t('Downloading probeX v0.6.0… 40% (4.0 MB of 10.0 MB)'), '正在下载 probeX v0.6.0… 40%（4.0 MB / 10.0 MB）');
   window.confirm('Discard unsaved changes to /etc/hosts?');
   assert.deepEqual(asked, ['放弃对 /etc/hosts 的未保存更改？']);
 });
