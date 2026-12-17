@@ -9,6 +9,7 @@
 
 mod commands;
 mod ipc;
+mod update;
 
 use std::sync::Arc;
 
@@ -187,6 +188,8 @@ fn run_desktop() {
             commands::desktop_stage_file,
             commands::desktop_window,
             commands::desktop_quit,
+            update::desktop_check_for_updates,
+            update::desktop_open_release,
         ])
         .build(tauri::generate_context!())
         .expect("error while building probeX");

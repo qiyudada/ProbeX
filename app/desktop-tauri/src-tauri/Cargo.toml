@@ -34,6 +34,9 @@ bytes = "1"
 clipboard-rs = "0.3"
 drag = "2"
 percent-encoding = "2"
+quick-xml = "0.42"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+semver = "1"
 
 [target.'cfg(windows)'.dependencies]
 tauri-plugin-single-instance = "2"

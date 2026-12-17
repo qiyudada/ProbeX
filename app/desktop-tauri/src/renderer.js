@@ -594,6 +594,10 @@ const TOOL_RAIL_ACTIONS = new Set(['iperf', 'sms-pdu', 'file-xfer', 'usb-tree'])
 // makes "last tool" survive an app restart without widening the server profile
 // contract for a value that only the desktop shell uses.
 const LAST_TOOL_STORAGE_KEY = 'probex.tools.last';
+// Dismissing the update card suppresses that exact release only. A later
+// release is a new event and gets its own card.
+const UPDATE_DISMISSED_STORAGE_KEY = 'probex.update.dismissedVersion';
+const UPDATE_RELEASE_URL_PREFIX = 'https://github.com/qiyudada/ProbeX/releases/tag/';
 
 function normalizeToolTab(value) {
   const tab = String(value || '');
@@ -936,6 +940,14 @@ const state = {
   // script runs. Connecting a session or picking a mode leaves it, and the
   // rail's Home button (or Navigate → Home) returns.
   activeTab: 'home',
+  // The release summary is intentionally not part of the saved profile: it is
+  // network state with a short useful lifetime, while the dismissed version is
+  // a small desktop-only preference kept in local storage.
+  update: {
+    info: null,
+    checking: false,
+    error: '',
+  },
   // The last workspace picked from the Tools page. The rail reopens this tab;
   // the in-view All tools button opens the card list when another tool is
   // needed. Empty means no tool has been chosen yet, so the rail shows the list.
@@ -1331,6 +1343,14 @@ const els = {
   aboutPlatform: document.getElementById('about-platform'),
   aboutElectron: document.getElementById('about-electron'),
   aboutChromium: document.getElementById('about-chromium'),
+  aboutUpdateStatus: document.getElementById('about-update-status'),
+  aboutUpdateCheck: document.getElementById('about-update-check'),
+  aboutUpdateOpen: document.getElementById('about-update-open'),
+  updateNotice: document.getElementById('update-notice'),
+  updateNoticeTitle: document.getElementById('update-notice-title'),
+  updateNoticeText: document.getElementById('update-notice-text'),
+  updateNoticeOpen: document.getElementById('update-notice-open'),
+  updateNoticeDismiss: document.getElementById('update-notice-dismiss'),
   analysisSummary: document.getElementById('analysis-summary'),
   textMode: document.getElementById('at-text-mode'),
   hexMode: document.getElementById('at-hex-mode'),
@@ -1907,6 +1927,10 @@ async function boot() {
 
   // Populate the editor preference UI + context menu (non-blocking).
   void detectAvailableEditors(false);
+  // Keep startup responsive and leave the device views usable when GitHub is
+  // slow or blocked. A failed automatic check stays quiet; manual checks report
+  // the error in About.
+  setTimeout(() => { void checkForUpdates(); }, 1500);
 }
 
 function refreshSettingsElementRefs() {
@@ -2448,6 +2472,9 @@ function buildAppMenuModel() {
       items: [
         appMenuItem('help-shortcuts', 'Keyboard Shortcuts', openShortcutsModal),
         appMenuSeparator(),
+        appMenuItem('help-check-updates', 'Check for Updates…', openUpdateCheck, {
+          disabled: !window.probexDesktop?.checkForUpdates,
+        }),
         appMenuItem('help-about', 'About probeX', openAboutModal),
       ],
     },
@@ -2599,6 +2626,135 @@ function closeShortcutsModal() {
   els.shortcutsModal?.classList.add('hidden');
 }
 
+function updateDismissedVersion() {
+  try {
+    return String(window.localStorage?.getItem(UPDATE_DISMISSED_STORAGE_KEY) || '');
+  } catch {
+    return '';
+  }
+}
+
+function setUpdateNoticeDismissed(version) {
+  try {
+    window.localStorage?.setItem(UPDATE_DISMISSED_STORAGE_KEY, String(version || ''));
+  } catch {
+    // The current run still closes the card; only its persistence is unavailable.
+  }
+}
+
+function updateMessage(error) {
+  return String(error?.message || error || 'Unknown error').replace(/^Error:\s*/, '');
+}
+
+function updateAvailableMessage(info) {
+  return `probeX v${info.latestVersion} is available. You are using v${info.currentVersion}.`;
+}
+
+function updateCurrentMessage(info) {
+  return `probeX v${info.currentVersion} is up to date.`;
+}
+
+function renderUpdateState() {
+  const info = state.update.info;
+  const checking = state.update.checking;
+  const error = state.update.error;
+  let status = 'Updates are checked against GitHub Releases.';
+  let tone = '';
+  if (!window.probexDesktop?.checkForUpdates) {
+    status = 'Update checks are available in the desktop app.';
+  } else if (checking) {
+    status = 'Checking for updates…';
+  } else if (error) {
+    status = `Could not check for updates: ${error}`;
+    tone = 'is-error';
+  } else if (info?.available) {
+    status = updateAvailableMessage(info);
+    tone = 'is-available';
+  } else if (info) {
+    status = updateCurrentMessage(info);
+  }
+
+  if (els.aboutUpdateStatus) {
+    els.aboutUpdateStatus.textContent = status;
+    els.aboutUpdateStatus.classList.toggle('is-available', tone === 'is-available');
+    els.aboutUpdateStatus.classList.toggle('is-error', tone === 'is-error');
+  }
+  if (els.aboutUpdateCheck) {
+    els.aboutUpdateCheck.disabled = checking || !window.probexDesktop?.checkForUpdates;
+    els.aboutUpdateCheck.textContent = checking ? 'Checking…' : (error ? 'Try again' : 'Check for updates');
+  }
+  const canOpenRelease = Boolean(info?.available && info.releaseUrl);
+  els.aboutUpdateOpen?.classList.toggle('hidden', !canOpenRelease);
+}
+
+function showUpdateNotice(info) {
+  if (!info?.available || !info.releaseUrl) {
+    els.updateNotice?.classList.add('hidden');
+    return;
+  }
+  if (updateDismissedVersion() === String(info.latestVersion)) {
+    els.updateNotice?.classList.add('hidden');
+    return;
+  }
+  if (els.updateNoticeTitle) els.updateNoticeTitle.textContent = 'A new probeX version is available';
+  if (els.updateNoticeText) els.updateNoticeText.textContent = updateAvailableMessage(info);
+  els.updateNotice?.classList.remove('hidden');
+}
+
+function dismissUpdateNotice() {
+  const latest = state.update.info?.latestVersion;
+  if (latest) setUpdateNoticeDismissed(latest);
+  els.updateNotice?.classList.add('hidden');
+}
+
+async function openUpdateRelease() {
+  const url = String(state.update.info?.releaseUrl || '');
+  if (!url.startsWith(UPDATE_RELEASE_URL_PREFIX)) return;
+  const openRelease = window.probexDesktop?.openRelease;
+  if (typeof openRelease !== 'function') return;
+  try {
+    await openRelease(url);
+  } catch (error) {
+    state.update.error = updateMessage(error);
+    renderUpdateState();
+  }
+}
+
+async function checkForUpdates({ manual = false } = {}) {
+  if (state.update.checking) return state.update.info;
+  const request = window.probexDesktop?.checkForUpdates;
+  if (typeof request !== 'function') {
+    if (manual) {
+      state.update.error = 'This build cannot check for updates.';
+      renderUpdateState();
+    }
+    return null;
+  }
+
+  state.update.checking = true;
+  state.update.error = '';
+  renderUpdateState();
+  try {
+    const info = await request();
+    state.update.info = info && typeof info === 'object' ? info : null;
+    if (state.update.info?.available) showUpdateNotice(state.update.info);
+    else els.updateNotice?.classList.add('hidden');
+    return state.update.info;
+  } catch (error) {
+    state.update.error = updateMessage(error);
+    if (manual) els.updateNotice?.classList.add('hidden');
+    return null;
+  } finally {
+    state.update.checking = false;
+    renderUpdateState();
+  }
+}
+
+function openUpdateCheck() {
+  openAboutModal();
+  void checkForUpdates({ manual: true });
+}
+
 function syncAboutModal() {
   const bridge = window.probexDesktop || {};
   const versions = bridge.versions || {};
@@ -2608,6 +2764,7 @@ function syncAboutModal() {
   if (els.aboutPlatform) { els.aboutPlatform.textContent = platformName; }
   if (els.aboutElectron) { els.aboutElectron.textContent = versions.core || versions.electron || '—'; }
   if (els.aboutChromium) { els.aboutChromium.textContent = versions.webview || versions.chrome || '—'; }
+  renderUpdateState();
 }
 
 function openAboutModal() {
@@ -2760,6 +2917,10 @@ function bindAppMenu() {
   };
   els.shortcutsModalClose?.addEventListener('click', closeShortcutsModal);
   els.aboutModalClose?.addEventListener('click', closeAboutModal);
+  els.aboutUpdateCheck?.addEventListener('click', () => void checkForUpdates({ manual: true }));
+  els.aboutUpdateOpen?.addEventListener('click', () => void openUpdateRelease());
+  els.updateNoticeOpen?.addEventListener('click', () => void openUpdateRelease());
+  els.updateNoticeDismiss?.addEventListener('click', dismissUpdateNotice);
   dismiss(els.shortcutsModal, closeShortcutsModal);
   dismiss(els.aboutModal, closeAboutModal);
 }

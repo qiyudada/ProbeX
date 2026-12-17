@@ -64,10 +64,19 @@ test('exposes the probexDesktop contract the renderer reads', () => {
   assert.equal(bridge.hasCustomTitleBar, true);
   assert.equal(bridge.versions.core, 'Rust core 9.9.9');
   for (const fn of ['showOpenDialog', 'showSaveDialog', 'readClipboardFiles', 'readClipboardText', 'startDrag',
-    'statPaths', 'openDeviceProperties', 'minimizeWindow', 'toggleMaximizeWindow', 'closeWindow', 'isWindowMaximized', 'toggleFullScreen',
+    'statPaths', 'openDeviceProperties', 'checkForUpdates', 'openRelease', 'minimizeWindow', 'toggleMaximizeWindow', 'closeWindow', 'isWindowMaximized', 'toggleFullScreen',
     'toggleDevTools', 'quitApp', 'onWindowStateChange', 'getPathForFile', 'stageDroppedFiles']) {
     assert.equal(typeof bridge[fn], 'function', fn);
   }
+});
+
+test('update checks and release pages use the narrow native commands', async () => {
+  const { window, calls } = loadBridge();
+  await window.probexDesktop.checkForUpdates();
+  const url = 'https://github.com/qiyudada/ProbeX/releases/tag/v0.6.0';
+  await window.probexDesktop.openRelease(url);
+  assert.equal(calls.find((item) => item.cmd === 'desktop_check_for_updates')?.args, undefined);
+  assert.equal(calls.find((item) => item.cmd === 'desktop_open_release')?.args.url, url);
 });
 
 test('Windows device properties go through the narrow native command', async () => {

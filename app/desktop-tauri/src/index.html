@@ -1610,6 +1610,20 @@
       <span class="status-item" id="footer-version">v—</span>
     </footer>
 
+    <!-- A new GitHub release is announced here after the quiet startup check.
+         "Later" remembers this exact version so the app does not nag again. -->
+    <aside id="update-notice" class="update-notice hidden" role="status" aria-live="polite" aria-labelledby="update-notice-title">
+      <div class="update-notice-mark" aria-hidden="true"><svg class="icon"><use href="#i-import"/></svg></div>
+      <div class="update-notice-copy">
+        <div id="update-notice-title" class="update-notice-title">A new probeX version is available</div>
+        <div id="update-notice-text" class="update-notice-text"></div>
+      </div>
+      <div class="update-notice-actions">
+        <button id="update-notice-open" class="action-btn action-small" type="button">Release notes</button>
+        <button id="update-notice-dismiss" class="action-btn action-small action-neutral" type="button">Later</button>
+      </div>
+    </aside>
+
     <div id="command-palette" class="palette-shell hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
       <div class="palette-panel">
         <input id="palette-input" class="palette-input" type="text" placeholder="Type a command…">
@@ -2200,6 +2214,14 @@
             <div><dt>Core</dt><dd id="about-electron">—</dd></div>
             <div><dt>WebView</dt><dd id="about-chromium">—</dd></div>
           </dl>
+          <div class="about-update" aria-live="polite">
+            <div class="about-update-copy">
+              <div class="about-update-title">Updates</div>
+              <div id="about-update-status" class="about-update-status">Updates are checked against GitHub Releases.</div>
+            </div>
+            <button id="about-update-check" class="action-btn action-small" type="button">Check for updates</button>
+          </div>
+          <button id="about-update-open" class="action-btn action-small about-update-open hidden" type="button">Open release page</button>
         </div>
       </div>
     </div>

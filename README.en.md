@@ -25,6 +25,8 @@ and authorization run in Rust. Python, Node.js and Electron are not required at 
   send to a port appear in **AI Trace**, while writes are also recorded in an audit log.
 - **Bilingual UI**: switch between English and Simplified Chinese immediately. Device output
   and terminal contents are never translated.
+- **Release notifications**: check GitHub Releases after startup, show a notice when a newer
+  version exists, and open the release page from the app.
 
 ## Quick Start
 

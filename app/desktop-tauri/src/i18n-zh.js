@@ -1349,3 +1349,22 @@ window.probexI18nZhPatterns.push([/^Log Shield disabled: replayed (\d+) held bac
 window.probexI18nZhPatterns.push([/^Log Shield disabled: replayed (\d+) held background log line(?:s)?\.$/, '日志防护已关闭：已补回 $1 行暂存的后台日志。']);
 window.probexI18nZhPatterns.push([/^Full-screen app closed: replayed (\d+) held background log line(?:s)?\. Showing the most recent lines; the raw capture still has all bytes\.$/, '全屏程序已关闭：已补回最近 $1 行暂存的后台日志；原始捕获仍保留全部字节。']);
 window.probexI18nZhPatterns.push([/^Full-screen app closed: replayed (\d+) held background log line(?:s)?\.$/, '全屏程序已关闭：已补回 $1 行暂存的后台日志。']);
+
+Object.assign(window.probexI18nZh, {
+  "Updates": "版本更新",
+  "Updates are checked against GitHub Releases.": "将通过 GitHub Releases 检查更新。",
+  "Update checks are available in the desktop app.": "版本更新检查可在桌面应用中使用。",
+  "Check for updates": "检查更新",
+  "Check for Updates…": "检查更新…",
+  "Checking for updates…": "正在检查更新…",
+  "Checking…": "正在检查…",
+  "Try again": "重试",
+  "A new probeX version is available": "probeX 有新版本可用",
+  "Release notes": "版本说明",
+  "Later": "稍后",
+  "Open release page": "打开发布页",
+  "This build cannot check for updates.": "此版本无法检查更新。",
+});
+window.probexI18nZhPatterns.push([/^probeX v(.+) is available\. You are using v(.+)\.$/, 'probeX v$1 已发布，当前版本为 v$2。']);
+window.probexI18nZhPatterns.push([/^probeX v(.+) is up to date\.$/, 'probeX v$1 已是最新版本。']);
+window.probexI18nZhPatterns.push([/^Could not check for updates: (.*)$/, '无法检查更新：$1']);

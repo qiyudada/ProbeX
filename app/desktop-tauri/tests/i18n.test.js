@@ -44,6 +44,8 @@ test('messages with runtime values are translated through patterns, dialogs incl
     '删除 3 项？文件夹及其中的所有内容都将被删除。');
   assert.equal(i18n.t('Paste this into the agent; it connects itself'), '粘贴到智能体；它会自行连接');
   assert.equal(i18n.t('Alternative: register the MCP server yourself'), '替代方式：自行注册 MCP 服务器');
+  assert.equal(i18n.t('probeX v0.6.0 is available. You are using v0.5.3.'), 'probeX v0.6.0 已发布，当前版本为 v0.5.3。');
+  assert.equal(i18n.t('Could not check for updates: network offline'), '无法检查更新：network offline');
   window.confirm('Discard unsaved changes to /etc/hosts?');
   assert.deepEqual(asked, ['放弃对 /etc/hosts 的未保存更改？']);
 });
