@@ -8,6 +8,9 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use serde::Serialize;
 use serde_json::Value;
+use tauri::ipc::Channel;
+use tauri::{AppHandle, Manager};
+use tauri_plugin_updater::UpdaterExt;
 
 const RELEASES_ATOM_URL: &str = "https://github.com/qiyudada/ProbeX/releases.atom";
 const RELEASE_URL_PREFIX: &str = "https://github.com/qiyudada/ProbeX/releases/tag/";
@@ -158,6 +161,103 @@ fn update_result(latest: ReleaseSummary, current_version: &str) -> Result<Value,
         "releaseUrl": latest.release_url,
         "publishedAt": latest.published_at,
     }))
+}
+
+fn signed_update_result(update: &tauri_plugin_updater::Update) -> Value {
+    let version = update.version.trim_start_matches(['v', 'V']);
+    serde_json::json!({
+        "currentVersion": update.current_version,
+        "latestVersion": version,
+        "available": true,
+        "installable": true,
+        "title": format!("probeX v{version}"),
+        "releaseUrl": format!("{RELEASE_URL_PREFIX}v{version}"),
+        "publishedAt": update.date.map(|date| date.to_string()).unwrap_or_default(),
+        "notes": update.body.clone().unwrap_or_default(),
+    })
+}
+
+/// Check the signed updater manifest used by the installer. This is separate
+/// from the human-readable Atom feed so a missing or broken update manifest can
+/// fall back to a release-page notification instead of failing the whole check.
+#[tauri::command]
+pub async fn desktop_check_for_app_update(app: AppHandle) -> Result<Value, String> {
+    let updater = app
+        .updater()
+        .map_err(|error| format!("Could not prepare the updater: {error}"))?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|error| format!("Could not check the signed update manifest: {error}"))?;
+    Ok(match update {
+        Some(update) => signed_update_result(&update),
+        None => serde_json::json!({
+            "currentVersion": probex_domain::APP_VERSION,
+            "latestVersion": probex_domain::APP_VERSION,
+            "available": false,
+            "installable": false,
+            "releaseUrl": "",
+            "publishedAt": "",
+            "notes": "",
+        }),
+    })
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateProgress {
+    phase: &'static str,
+    downloaded: u64,
+    content_length: Option<u64>,
+}
+
+#[tauri::command]
+pub async fn desktop_install_app_update(
+    app: AppHandle,
+    on_event: Channel<UpdateProgress>,
+) -> Result<Value, String> {
+    let updater = app
+        .updater()
+        .map_err(|error| format!("Could not prepare the updater: {error}"))?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|error| format!("Could not check the signed update manifest: {error}"))?
+        .ok_or_else(|| "No signed update package is available.".to_string())?;
+    let version = update.version.clone();
+    let mut downloaded = 0_u64;
+    let mut content_length = None;
+    let _ = on_event.send(UpdateProgress {
+        phase: "starting",
+        downloaded,
+        content_length,
+    });
+    update
+        .download_and_install(
+            |chunk_length, total| {
+                downloaded = downloaded.saturating_add(chunk_length as u64);
+                content_length = total;
+                let _ = on_event.send(UpdateProgress {
+                    phase: "downloading",
+                    downloaded,
+                    content_length,
+                });
+            },
+            || {
+                let _ = on_event.send(UpdateProgress {
+                    phase: "installing",
+                    downloaded,
+                    content_length,
+                });
+            },
+        )
+        .await
+        .map_err(|error| format!("Could not install the update: {error}"))?;
+    // Windows exits while the NSIS installer owns the update. On Linux the
+    // installed AppImage has replaced the running file and needs a relaunch.
+    #[cfg(not(windows))]
+    app.restart();
+    Ok(serde_json::json!({ "installed": true, "version": version }))
 }
 
 #[tauri::command]

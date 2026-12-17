@@ -100,6 +100,7 @@ fn run_desktop() {
     }));
     let app = builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let api = probex_api::app::boot(probex_api::app::BootOptions::desktop())
                 .map_err(|e| format!("probeX core failed to start: {}", e.message))?;
@@ -189,6 +190,8 @@ fn run_desktop() {
             commands::desktop_window,
             commands::desktop_quit,
             update::desktop_check_for_updates,
+            update::desktop_check_for_app_update,
+            update::desktop_install_app_update,
             update::desktop_open_release,
         ])
         .build(tauri::generate_context!())

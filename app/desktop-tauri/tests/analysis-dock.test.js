@@ -666,3 +666,68 @@ test('a badge disappears at zero so a quiet log stays quiet', async () => {
     probe.cleanup();
   }
 });
+
+test('a scan event with missing detail fields still paints the rest of the dock', async () => {
+  const fixture = dockFixture();
+  const detail = fakeElement({ innerHTML: '' });
+  fixture.elements['analysis-detail'] = () => detail;
+  fixture.elements['analysis-console'] = () => fakeElement();
+  const probe = bootRenderer(fixture);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.read(`state.latestScan = {
+      scannedLines: 2,
+      events: [
+        { name: 'Reboot Loop', severity: 'High', lineNumber: 2, line: 'watchdog reset' },
+        { name: 'Partial event', severity: 'High', lineNumber: 2 }
+      ]
+    }`);
+    probe.call('renderScanTab');
+    assert.match(detail.innerHTML, /Reboot Loop/);
+    assert.match(detail.innerHTML, /Partial event/);
+    assert.match(detail.innerHTML, /@L2/);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('a malformed events payload does not leave the scan body empty', async () => {
+  const fixture = dockFixture();
+  const detail = fakeElement({ innerHTML: '' });
+  fixture.elements['analysis-detail'] = () => detail;
+  fixture.elements['analysis-console'] = () => fakeElement();
+  const probe = bootRenderer(fixture);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.read("state.latestScan = { scannedLines: 2, events: { unexpected: true } }");
+    probe.call('renderScanTab');
+    assert.match(detail.innerHTML, /No known failure patterns detected/);
+  } finally {
+    probe.cleanup();
+  }
+});
+
+
+test('a completed scan paints its detail immediately even when the next frame is delayed', async () => {
+  const fixture = dockFixture();
+  const detail = fakeElement({ innerHTML: '' });
+  fixture.elements['analysis-detail'] = () => detail;
+  fixture.elements['analysis-console'] = () => fakeElement();
+  const probe = bootRenderer(fixture);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    probe.sandbox.requestAnimationFrame = () => 1;
+    probe.sandbox.getEffectiveTerminalContext = () => ({ text: 'watchdog reset', range: null, ranges: [] });
+    probe.sandbox.requestJson = async () => ({
+      scannedLines: 1,
+      events: [{ name: 'Reboot Loop', severity: 'High', lineNumber: 2, line: 'watchdog reset' }],
+    });
+
+    await probe.call('scanCurrentLog');
+    assert.equal(probe.read('state.analysisDock.open'), true);
+    assert.match(detail.innerHTML, /Reboot Loop/,
+      'the scan body must not wait for a frame that may arrive late or never');
+  } finally {
+    probe.cleanup();
+  }
+});

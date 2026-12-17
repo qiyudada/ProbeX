@@ -7762,8 +7762,12 @@ input[type="checkbox"] {
   color: var(--danger);
 }
 
-.about-update-open {
-  justify-self: stretch;
+.about-update-actions {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 .update-notice {

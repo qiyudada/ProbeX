@@ -1259,6 +1259,56 @@ test('a terminal in a hidden panel is never fitted to the collapsed box', () => 
   }
 });
 
+test('a fit repaints the settled viewport so a resize cannot leave the lower half stale', () => {
+  const probe = bootRenderer();
+  try {
+    const frames = [];
+    probe.sandbox.requestAnimationFrame = (callback) => {
+      frames.push(callback);
+      return frames.length;
+    };
+    const term = fakeFitTerminal(true);
+    term.cols = 80;
+    term.refreshes = [];
+    term.refresh = (start, end) => { term.refreshes.push([start, end]); };
+
+    probe.call('fitAndSnapTerminal', term, term.fitAddon);
+    assert.equal(term.fitAddon.fitted, 1);
+    assert.deepEqual(term.refreshes, [[0, 44]],
+      'the visible rows are marked for repaint as soon as the grid is fitted');
+    assert.equal(frames.length, 1, 'a second paint follows xterm render work');
+    frames.shift()();
+    assert.deepEqual(term.refreshes, [[0, 44], [0, 44]],
+      'the second paint catches renderer work that landed on the next frame');
+  } finally {
+    probe.cleanup();
+  }
+});
+
+test('the dock refits once more after WebView layout has settled', () => {
+  const probe = bootRenderer();
+  try {
+    const frames = [];
+    let fits = 0;
+    probe.sandbox.requestAnimationFrame = (callback) => {
+      frames.push(callback);
+      return frames.length;
+    };
+    probe.sandbox.fitAllTerminals = () => { fits += 1; };
+
+    probe.call('scheduleAnalysisDockRefit');
+    assert.equal(frames.length, 1);
+    frames.shift()();
+    assert.equal(fits, 1);
+    assert.equal(frames.length, 1, 'a second frame measures the settled dock height');
+    frames.shift()();
+    assert.equal(fits, 2);
+    assert.equal(frames.length, 0);
+  } finally {
+    probe.cleanup();
+  }
+});
+
 test('a terminal that is not laid out yet is not fitted at creation', () => {
   // Session slots are created hidden and only get a box once the session is
   // activated, so creation must not fit — otherwise every new session starts on

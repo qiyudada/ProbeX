@@ -1374,3 +1374,18 @@ Object.assign(window.probexI18nZh, {
 window.probexI18nZhPatterns.push([/^probeX v(.+) is available\. You are using v(.+)\.$/, 'probeX v$1 已发布，当前版本为 v$2。']);
 window.probexI18nZhPatterns.push([/^probeX v(.+) is up to date\.$/, 'probeX v$1 已是最新版本。']);
 window.probexI18nZhPatterns.push([/^Could not check for updates: (.*)$/, '无法检查更新：$1']);
+
+Object.assign(window.probexI18nZh, {
+  "Update now": "立即更新",
+  "Updating…": "正在更新…",
+  "Updating probeX": "正在更新 probeX",
+  "probeX has been updated": "probeX 已更新",
+  "The update could not be installed": "无法安装更新",
+});
+window.probexI18nZhPatterns.push([/^Downloading probeX v(.+)… (\d+)% \((.+) of (.+)\)$/, '正在下载 probeX v$1… $2%（$3 / $4）']);
+window.probexI18nZhPatterns.push([/^Downloading probeX v(.+)… (.+)$/, '正在下载 probeX v$1… $2']);
+window.probexI18nZhPatterns.push([/^Preparing to download probeX v(.+)…$/, '正在准备下载 probeX v$1…']);
+window.probexI18nZhPatterns.push([/^Downloaded probeX v(.+)\. Installing now; the app will restart\.$/, '已下载 probeX v$1，正在安装，应用将自动重启。']);
+window.probexI18nZhPatterns.push([/^probeX v(.+) was installed\. Restarting…$/, 'probeX v$1 已安装，正在重启…']);
+window.probexI18nZhPatterns.push([/^Could not install the update: (.*)$/, '无法安装更新：$1']);
+window.probexI18nZhPatterns.push([/^Install probeX v(.+) now\? Open sessions and recordings will stop while probeX closes to install the update\.$/, '现在安装 probeX v$1 吗？probeX 关闭以安装更新时，打开的会话和录制将停止。']);

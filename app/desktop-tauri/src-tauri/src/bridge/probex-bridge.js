@@ -301,6 +301,13 @@
     statPaths: (paths) => invoke('desktop_stat_paths', { paths: paths || [] }),
     openDeviceProperties: (deviceId) => invoke('desktop_open_device_properties', { deviceId: String(deviceId || '') }),
     checkForUpdates: () => invoke('desktop_check_for_updates'),
+    checkForAppUpdate: () => invoke('desktop_check_for_app_update'),
+    installAppUpdate: (onProgress) => {
+      const channel = newChannel((message) => {
+        if (typeof onProgress === 'function') onProgress(message);
+      });
+      return invoke('desktop_install_app_update', { onEvent: channel });
+    },
     openRelease: (url) => invoke('desktop_open_release', { url: String(url || '') }),
     minimizeWindow: () => invoke('desktop_window', { op: 'minimize' }),
     toggleMaximizeWindow: () => invoke('desktop_window', { op: 'toggleMaximize' }),

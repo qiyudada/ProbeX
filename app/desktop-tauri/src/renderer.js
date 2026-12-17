@@ -993,7 +993,12 @@ const state = {
   update: {
     info: null,
     checking: false,
+    installing: false,
     error: '',
+    installError: '',
+    phase: '',
+    downloaded: 0,
+    contentLength: 0,
   },
   // The last workspace picked from the Tools page. The rail reopens this tab;
   // the in-view All tools button opens the card list when another tool is
@@ -1399,10 +1404,12 @@ const els = {
   aboutChromium: document.getElementById('about-chromium'),
   aboutUpdateStatus: document.getElementById('about-update-status'),
   aboutUpdateCheck: document.getElementById('about-update-check'),
+  aboutUpdateInstall: document.getElementById('about-update-install'),
   aboutUpdateOpen: document.getElementById('about-update-open'),
   updateNotice: document.getElementById('update-notice'),
   updateNoticeTitle: document.getElementById('update-notice-title'),
   updateNoticeText: document.getElementById('update-notice-text'),
+  updateNoticeInstall: document.getElementById('update-notice-install'),
   updateNoticeOpen: document.getElementById('update-notice-open'),
   updateNoticeDismiss: document.getElementById('update-notice-dismiss'),
   analysisSummary: document.getElementById('analysis-summary'),
@@ -2711,14 +2718,101 @@ function updateCurrentMessage(info) {
   return `probeX v${info.currentVersion} is up to date.`;
 }
 
+function canCheckForUpdates() {
+  return typeof window.probexDesktop?.checkForUpdates === 'function'
+    || typeof window.probexDesktop?.checkForAppUpdate === 'function';
+}
+
+function canInstallUpdate(info = state.update.info) {
+  return Boolean(info?.available && info.installable
+    && typeof window.probexDesktop?.installAppUpdate === 'function');
+}
+
+function formatUpdateBytes(bytes) {
+  const value = Math.max(0, Number(bytes) || 0);
+  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  if (value >= 1024) return `${Math.round(value / 1024)} KB`;
+  return `${value} B`;
+}
+
+function updateProgressMessage() {
+  const info = state.update.info;
+  const total = Number(state.update.contentLength) || 0;
+  const downloaded = Number(state.update.downloaded) || 0;
+  if (state.update.phase === 'installing') {
+    return `Downloaded probeX v${info?.latestVersion || ''}. Installing now; the app will restart.`;
+  }
+  if (state.update.phase === 'installed') {
+    return `probeX v${info?.latestVersion || ''} was installed. Restarting…`;
+  }
+  if (total > 0) {
+    const percent = Math.min(100, Math.round(downloaded * 100 / total));
+    return `Downloading probeX v${info?.latestVersion || ''}… ${percent}% (${formatUpdateBytes(downloaded)} of ${formatUpdateBytes(total)})`;
+  }
+  if (downloaded > 0) {
+    return `Downloading probeX v${info?.latestVersion || ''}… ${formatUpdateBytes(downloaded)}`;
+  }
+  return `Preparing to download probeX v${info?.latestVersion || ''}…`;
+}
+
+function renderUpdateNotice() {
+  const info = state.update.info;
+  const installing = state.update.installing;
+  const installError = state.update.installError;
+  const installed = state.update.phase === 'installed';
+  if (!info?.available) {
+    els.updateNotice?.classList.add('hidden');
+    return;
+  }
+  if (!installing && !installed && !installError
+    && updateDismissedVersion() === String(info.latestVersion)) {
+    els.updateNotice?.classList.add('hidden');
+    return;
+  }
+
+  let title = 'A new probeX version is available';
+  let text = updateAvailableMessage(info);
+  if (installing) {
+    title = 'Updating probeX';
+    text = updateProgressMessage();
+  } else if (installed) {
+    title = 'probeX has been updated';
+    text = updateProgressMessage();
+  } else if (installError) {
+    title = 'The update could not be installed';
+    text = `Could not install the update: ${installError}`;
+  }
+  if (els.updateNoticeTitle) els.updateNoticeTitle.textContent = title;
+  if (els.updateNoticeText) els.updateNoticeText.textContent = text;
+
+  const canInstall = canInstallUpdate(info);
+  els.updateNoticeInstall?.classList.toggle('hidden', !canInstall);
+  if (els.updateNoticeInstall) {
+    els.updateNoticeInstall.disabled = installing || installed;
+    els.updateNoticeInstall.textContent = installing ? 'Updating…' : (installError ? 'Try again' : 'Update now');
+  }
+  if (els.updateNoticeOpen) els.updateNoticeOpen.disabled = installing;
+  if (els.updateNoticeDismiss) els.updateNoticeDismiss.disabled = installing;
+  els.updateNotice?.classList.remove('hidden');
+}
+
 function renderUpdateState() {
   const info = state.update.info;
   const checking = state.update.checking;
+  const installing = state.update.installing;
+  const installed = state.update.phase === 'installed';
   const error = state.update.error;
+  const installError = state.update.installError;
   let status = 'Updates are checked against GitHub Releases.';
   let tone = '';
-  if (!window.probexDesktop?.checkForUpdates) {
+  if (!canCheckForUpdates()) {
     status = 'Update checks are available in the desktop app.';
+  } else if (installing || installed) {
+    status = updateProgressMessage();
+    tone = 'is-available';
+  } else if (installError) {
+    status = `Could not install the update: ${installError}`;
+    tone = 'is-error';
   } else if (checking) {
     status = 'Checking for updates…';
   } else if (error) {
@@ -2737,28 +2831,34 @@ function renderUpdateState() {
     els.aboutUpdateStatus.classList.toggle('is-error', tone === 'is-error');
   }
   if (els.aboutUpdateCheck) {
-    els.aboutUpdateCheck.disabled = checking || !window.probexDesktop?.checkForUpdates;
-    els.aboutUpdateCheck.textContent = checking ? 'Checking…' : (error ? 'Try again' : 'Check for updates');
+    els.aboutUpdateCheck.disabled = checking || installing || !canCheckForUpdates();
+    els.aboutUpdateCheck.textContent = (checking || installing)
+      ? 'Checking…'
+      : ((error || installError) ? 'Try again' : 'Check for updates');
   }
+  const canInstall = canInstallUpdate(info);
   const canOpenRelease = Boolean(info?.available && info.releaseUrl);
+  els.aboutUpdateInstall?.classList.toggle('hidden', !canInstall);
+  if (els.aboutUpdateInstall) {
+    els.aboutUpdateInstall.disabled = installing || installed;
+    els.aboutUpdateInstall.textContent = installing ? 'Updating…' : (installError ? 'Try again' : 'Update now');
+  }
   els.aboutUpdateOpen?.classList.toggle('hidden', !canOpenRelease);
+  if (els.aboutUpdateOpen) els.aboutUpdateOpen.disabled = installing;
+  renderUpdateNotice();
 }
 
 function showUpdateNotice(info) {
-  if (!info?.available || !info.releaseUrl) {
-    els.updateNotice?.classList.add('hidden');
-    return;
-  }
-  if (updateDismissedVersion() === String(info.latestVersion)) {
-    els.updateNotice?.classList.add('hidden');
-    return;
-  }
-  if (els.updateNoticeTitle) els.updateNoticeTitle.textContent = 'A new probeX version is available';
-  if (els.updateNoticeText) els.updateNoticeText.textContent = updateAvailableMessage(info);
-  els.updateNotice?.classList.remove('hidden');
+  state.update.info = info || null;
+  state.update.installError = '';
+  state.update.phase = '';
+  state.update.downloaded = 0;
+  state.update.contentLength = 0;
+  renderUpdateState();
 }
 
 function dismissUpdateNotice() {
+  if (state.update.installing) return;
   const latest = state.update.info?.latestVersion;
   if (latest) setUpdateNoticeDismissed(latest);
   els.updateNotice?.classList.add('hidden');
@@ -2777,10 +2877,62 @@ async function openUpdateRelease() {
   }
 }
 
+async function installUpdate() {
+  if (state.update.installing || !canInstallUpdate()) return;
+  const info = state.update.info;
+  const prompt = `Install probeX v${info.latestVersion} now? Open sessions and recordings will stop while probeX closes to install the update.`;
+  if (typeof window.confirm === 'function' && !window.confirm(prompt)) return;
+
+  state.update.installing = true;
+  state.update.installError = '';
+  state.update.phase = 'starting';
+  state.update.downloaded = 0;
+  state.update.contentLength = 0;
+  renderUpdateState();
+  let installed = false;
+  try {
+    await window.probexDesktop.installAppUpdate((progress) => {
+      if (!progress || typeof progress !== 'object') return;
+      state.update.phase = String(progress.phase || state.update.phase || 'downloading');
+      state.update.downloaded = Number(progress.downloaded) || state.update.downloaded;
+      state.update.contentLength = Number(progress.contentLength) || state.update.contentLength;
+      renderUpdateState();
+    });
+    installed = true;
+    state.update.phase = 'installed';
+  } catch (error) {
+    state.update.installError = updateMessage(error);
+  } finally {
+    state.update.installing = false;
+    renderUpdateState();
+  }
+  return installed;
+}
+
+async function requestUpdateInfo() {
+  const signedRequest = window.probexDesktop?.checkForAppUpdate;
+  const releaseRequest = window.probexDesktop?.checkForUpdates;
+  if (typeof signedRequest === 'function') {
+    try {
+      return await signedRequest();
+    } catch (signedError) {
+      if (typeof releaseRequest !== 'function') throw signedError;
+      try {
+        const release = await releaseRequest();
+        return release && typeof release === 'object'
+          ? { ...release, installable: false }
+          : release;
+      } catch (releaseError) {
+        throw releaseError;
+      }
+    }
+  }
+  return releaseRequest();
+}
+
 async function checkForUpdates({ manual = false } = {}) {
-  if (state.update.checking) return state.update.info;
-  const request = window.probexDesktop?.checkForUpdates;
-  if (typeof request !== 'function') {
+  if (state.update.checking || state.update.installing) return state.update.info;
+  if (!canCheckForUpdates()) {
     if (manual) {
       state.update.error = 'This build cannot check for updates.';
       renderUpdateState();
@@ -2790,12 +2942,16 @@ async function checkForUpdates({ manual = false } = {}) {
 
   state.update.checking = true;
   state.update.error = '';
+  state.update.installError = '';
+  state.update.phase = '';
+  state.update.downloaded = 0;
+  state.update.contentLength = 0;
   renderUpdateState();
   try {
-    const info = await request();
+    const info = await requestUpdateInfo();
     state.update.info = info && typeof info === 'object' ? info : null;
     if (state.update.info?.available) showUpdateNotice(state.update.info);
-    else els.updateNotice?.classList.add('hidden');
+    else renderUpdateState();
     return state.update.info;
   } catch (error) {
     state.update.error = updateMessage(error);
@@ -2975,7 +3131,9 @@ function bindAppMenu() {
   els.shortcutsModalClose?.addEventListener('click', closeShortcutsModal);
   els.aboutModalClose?.addEventListener('click', closeAboutModal);
   els.aboutUpdateCheck?.addEventListener('click', () => void checkForUpdates({ manual: true }));
+  els.aboutUpdateInstall?.addEventListener('click', () => void installUpdate());
   els.aboutUpdateOpen?.addEventListener('click', () => void openUpdateRelease());
+  els.updateNoticeInstall?.addEventListener('click', () => void installUpdate());
   els.updateNoticeOpen?.addEventListener('click', () => void openUpdateRelease());
   els.updateNoticeDismiss?.addEventListener('click', dismissUpdateNotice);
   dismiss(els.shortcutsModal, closeShortcutsModal);
@@ -4538,13 +4696,25 @@ function analysisDockHasFocus() {
 }
 
 let analysisDockFitFrame = 0;
+let analysisDockFitPasses = 0;
 
 function scheduleAnalysisDockRefit() {
+  // A grid-row change is applied to the DOM immediately, but WebView layout and
+  // xterm's own renderer can settle on different frames. Fitting only once can
+  // therefore leave rows painted for the previous, taller box until an
+  // unrelated resize happens. Run a second pass against the settled box; each
+  // pass also schedules a full viewport repaint for the terminals it fit.
+  analysisDockFitPasses = 2;
   if (analysisDockFitFrame) { return; }
-  analysisDockFitFrame = requestAnimationFrame(() => {
+  const fitNextPass = () => {
     analysisDockFitFrame = 0;
     fitAllTerminals();
-  });
+    analysisDockFitPasses -= 1;
+    if (analysisDockFitPasses > 0) {
+      analysisDockFitFrame = requestAnimationFrame(fitNextPass);
+    }
+  };
+  analysisDockFitFrame = requestAnimationFrame(fitNextPass);
 }
 
 /** Hide empty badges so a quiet log stays quiet. */
@@ -5022,12 +5192,41 @@ function terminalHasLayout(term) {
   return el.offsetWidth > 0 && el.offsetHeight > 0;
 }
 
+const terminalRepaintFrames = new WeakMap();
+
+/**
+ * xterm clears its renderer while FitAddon changes the grid. A resize that
+ * lands while rows are still being written can leave the old paint region in
+ * place, which appears as a blank lower half even though the buffer and row
+ * count are correct.
+ */
+function repaintTerminalViewport(term) {
+  if (!term || typeof term.refresh !== 'function' || !terminalHasLayout(term)) return;
+  try {
+    term.refresh(0, Math.max(1, Number(term.rows) || 1) - 1);
+  } catch (_) { /* terminal closed before the repaint */ }
+}
+
+/** Repaint now, then once more after xterm's render callback has run. */
+function scheduleTerminalViewportRepaint(term) {
+  if (!term || typeof term.refresh !== 'function') return;
+  repaintTerminalViewport(term);
+  const pending = terminalRepaintFrames.get(term);
+  if (pending) { cancelAnimationFrame(pending); }
+  const frame = requestAnimationFrame(() => {
+    terminalRepaintFrames.delete(term);
+    repaintTerminalViewport(term);
+  });
+  terminalRepaintFrames.set(term, frame);
+}
+
 function fitAndSnapTerminal(term, fitAddon) {
   if (!fitAddon || typeof fitAddon.fit !== 'function') return;
   if (!terminalHasLayout(term)) return;
   unsnapTerminalHeight(term);
   try { fitAddon.fit(); } catch (_) { /* ignore */ }
   snapTerminalHeight(term);
+  scheduleTerminalViewportRepaint(term);
 }
 
 // Module scope on purpose: the panel toggle calls this too. It used to live
@@ -8410,6 +8609,11 @@ async function scanCurrentLog() {
     // A scan is a question the user asked about the log; the answer belongs in
     // the panel that can hold it, not only in the one-line summary.
     openAnalysisDock('scan');
+    // Paint the result before yielding. Opening the dock may coincide with an
+    // AT-panel resize or a busy echo/output stream; deferring the first body
+    // render to the shared animation-frame queue can leave the lower half
+    // visibly empty until some later repaint happens to arrive.
+    renderConsole();
     updateAnalysisBadges();
   } catch (error) {
     appendTerminal(`[app] scan log failed: ${error.message}`);
@@ -21853,10 +22057,12 @@ function renderScanTab() {
   els.analysisDetail.classList.remove('hidden');
 
   const scan = state.latestScan;
-  const query = state.analysis.query.trim().toLowerCase();
-  const filteredEvents = (scan?.events || []).filter((event) => (
-    (!state.analysis.severity || event.severity === state.analysis.severity)
-    && (!query || `${event.name} ${event.line}`.toLowerCase().includes(query))
+  const events = Array.isArray(scan?.events) ? scan.events : [];
+  const query = String(state.analysis.query || '').trim().toLowerCase();
+  const fieldText = (value) => String(value ?? '');
+  const filteredEvents = events.filter((event) => (
+    (!state.analysis.severity || event?.severity === state.analysis.severity)
+    && (!query || `${fieldText(event?.name)} ${fieldText(event?.line)}`.toLowerCase().includes(query))
   ));
   let html = '<div class="monitor-tab">';
 
@@ -21864,7 +22070,7 @@ function renderScanTab() {
     html += '<div class="empty-note" style="margin-top:16px;">No scan results. Run "Scan Log for Failures" (' + terminalShortcutLabel('S') + ') to analyze the current log.</div>';
   } else if (!filteredEvents.length) {
     html += `<div class="monitor-stats-bar"><span class="monitor-stat">Scanned: <strong>${scan.scannedLines || 0}</strong> lines</span></div>`;
-    html += `<div class="empty-note" style="margin-top:16px;">${scan.events?.length ? 'No scan results match the current search.' : 'No known failure patterns detected.'}</div>`;
+    html += `<div class="empty-note" style="margin-top:16px;">${events.length ? 'No scan results match the current search.' : 'No known failure patterns detected.'}</div>`;
   } else {
     // Group by severity
     const groups = { Critical: [], High: [], Medium: [], Low: [] };
@@ -21886,11 +22092,14 @@ function renderScanTab() {
       html += `<div class="scan-severity-group">`;
       html += `<div class="scan-severity-head scan-sev-${sevClass}">${severity} (${events.length})</div>`;
       for (const ev of events) {
+        const eventName = fieldText(ev?.name) || 'Unknown event';
+        const eventLine = fieldText(ev?.line);
+        const lineNumber = ev?.lineNumber ?? '?';
         html += `<div class="scan-event-card">`;
-        html += `<div class="scan-event-name">${escapeHtml(ev.name)} <span class="scan-event-ln">@L${ev.lineNumber}</span></div>`;
-        html += `<div class="scan-event-line"><code>${escapeHtml(ev.line.length > 120 ? ev.line.slice(0, 120) + '…' : ev.line)}</code></div>`;
-        if (ev.hint) {
-          html += `<div class="scan-event-hint">${iconMarkup('message')}<span>${escapeHtml(ev.hint)}</span></div>`;
+        html += `<div class="scan-event-name">${escapeHtml(eventName)} <span class="scan-event-ln">@L${escapeHtml(String(lineNumber))}</span></div>`;
+        html += `<div class="scan-event-line"><code>${escapeHtml(eventLine.length > 120 ? eventLine.slice(0, 120) + '…' : eventLine)}</code></div>`;
+        if (ev?.hint) {
+          html += `<div class="scan-event-hint">${iconMarkup('message')}<span>${escapeHtml(String(ev.hint))}</span></div>`;
         }
         html += '</div>';
       }
