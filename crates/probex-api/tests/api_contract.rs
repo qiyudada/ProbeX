@@ -725,7 +725,20 @@ async fn serial_session_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{capture}");
-    let saved = std::fs::read_to_string(capture["outputPath"].as_str().unwrap()).unwrap();
+    let capture_path = std::path::Path::new(capture["outputPath"].as_str().unwrap());
+    let port_name = std::path::Path::new(&pty.a)
+        .file_name()
+        .unwrap()
+        .to_string_lossy();
+    assert!(
+        capture_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(&format!("{port_name}-")),
+        "{capture}"
+    );
+    let saved = std::fs::read_to_string(capture_path).unwrap();
     assert!(saved.contains("Kernel panic"));
 
     let (status, _, _) = call(

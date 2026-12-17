@@ -20,7 +20,9 @@ pub struct BootOptions {
     pub explicit_token: Option<String>,
     /// Copy profile/recent/token from the Electron build on first start.
     pub migrate_legacy: bool,
-    /// Keep a lossless on-disk capture of every session.
+    /// Keep a lossless on-disk capture of every session. The desktop keeps
+    /// this off: the user-facing Start Capture control is the explicit opt-in,
+    /// so merely opening a port does not leave capture bundles behind.
     pub capture_sessions: bool,
     pub open_path: Option<OpenPathFn>,
 }
@@ -31,13 +33,16 @@ impl BootOptions {
             paths: None,
             explicit_token: None,
             migrate_legacy: true,
-            capture_sessions: true,
+            capture_sessions: false,
             open_path: None,
         }
     }
 
     pub fn headless() -> Self {
-        Self::desktop()
+        Self {
+            capture_sessions: true,
+            ..Self::desktop()
+        }
     }
 
     /// Everything under one directory; nothing migrated or opened.
@@ -88,6 +93,23 @@ impl CaptureBackend for StorageCapture {
 
 fn to_io(err: ProbeXError) -> std::io::Error {
     std::io::Error::other(err.message)
+}
+
+fn capture_label<'a>(kind: &'a str, meta: &'a Value, session_id: &'a str) -> &'a str {
+    ["port", "host", "serial"]
+        .iter()
+        .find_map(|key| meta.get(*key).and_then(Value::as_str))
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| (!session_id.is_empty()).then_some(session_id))
+        .unwrap_or(kind)
+}
+
+fn capture_id_for(kind: &str, meta: &Value, session_id: &str) -> String {
+    format!(
+        "{}-{}",
+        probex_runtime::recording::file_token(capture_label(kind, meta, session_id)),
+        probex_storage::provenance::new_capture_id()
+    )
 }
 
 fn source_for(kind: &str, meta: &Value) -> CaptureSource {
@@ -157,9 +179,10 @@ pub fn boot(options: BootOptions) -> Result<ApiState, ProbeXError> {
         capture_factory: capture_sessions.then(|| {
             let store = store.clone();
             let factory: probex_runtime::CaptureFactory =
-                Arc::new(move |_session_id: &str, kind: &str, meta: &Value| {
+                Arc::new(move |session_id: &str, kind: &str, meta: &Value| {
                     let writer = store
                         .begin(CaptureOptions {
+                            capture_id: Some(capture_id_for(kind, meta, session_id)),
                             source: source_for(kind, meta),
                             ..CaptureOptions::default()
                         })
@@ -205,4 +228,29 @@ pub fn boot(options: BootOptions) -> Result<ApiState, ProbeXError> {
         paths.workspace_dir.clone(),
         open_path,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{capture_id_for, BootOptions};
+    use serde_json::json;
+
+    #[test]
+    fn desktop_sessions_do_not_capture_until_the_user_starts_recording() {
+        assert!(!BootOptions::desktop().capture_sessions);
+        assert!(BootOptions::headless().capture_sessions);
+        assert!(
+            BootOptions::isolated(std::path::Path::new("/tmp/probex-test"), "test-token")
+                .capture_sessions
+        );
+    }
+
+    #[test]
+    fn capture_ids_start_with_the_endpoint_name() {
+        let serial = capture_id_for("serial", &json!({ "port": "/dev/ttyUSB0" }), "sess_1");
+        assert!(serial.starts_with("ttyUSB0-"), "{serial}");
+
+        let ssh = capture_id_for("ssh", &json!({ "host": "10.0.0.8" }), "sess_2");
+        assert!(ssh.starts_with("10.0.0.8-"), "{ssh}");
+    }
 }

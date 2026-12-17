@@ -1339,6 +1339,7 @@ const els = {
   qcManageBtn: document.getElementById('qc-manage-btn'),
   qcAddNewBtn: document.getElementById('qc-add-new-btn'),
   recentPortsRow: document.getElementById('recent-ports-row'),
+  openCapturesDirBtn: document.getElementById('open-captures-dir'),
   sessionCtrlCards: document.getElementById('session-ctrl-cards'),
   scriptLines: document.getElementById('script-lines'),
   scriptDelay: document.getElementById('script-delay'),
@@ -3212,6 +3213,7 @@ function bindUi() {
   els.mcpWriteBtn?.addEventListener('click', () => void writeMcpConfig());
   els.openDataDirBtn?.addEventListener('click', () => void openAppPath('data'));
   els.openExportsDirBtn?.addEventListener('click', () => void openAppPath('exports'));
+  els.openCapturesDirBtn?.addEventListener('click', () => void openAppPath('captures'));
   void loadMcpInfo();
   els.logMonitorContextWindow?.addEventListener('change', () => {
     const value = clampTrackWindowSize(els.logMonitorContextWindow.value);

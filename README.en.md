@@ -49,27 +49,32 @@ avoid sending a control byte to the device.
 Ports identified as AT open the AT command panel on connection; automatic opening can be
 disabled in Settings. The terminal's **Timestamp** button adds local receive times to new
 serial lines. It is off by default and remembers your choice; SSH/Telnet output, transmitted
-data and raw captures are unchanged.
+data and an active session recording are unchanged.
 
 When a debug UART also carries kernel logs, **Log Shield** is on by default. While a
 full-screen program such as `vi` or `less` owns the alternate screen, lines with Linux
 kernel timestamps, syslog markers or wireless-driver telemetry fields are held out of the
 display so they cannot paint over
 the editor. The most recent held lines are replayed when the program exits. The shield affects display only;
-session captures and raw data remain complete. Ordinary shell output is left untouched,
+an active session recording and the raw data remain complete. Ordinary shell output is left untouched,
 and clicking Log Shield turns the behavior off when live interference needs to be seen.
 
-**Session Controls** lists every open session with its own **Start Capture**. A capture
-writes each received byte directly to one `.bin` until **Stop Capture**; it does not read
+**Session Controls** lists every open session with its own **Start Capture**. Opening a
+session does not create a capture by itself; recording starts only after you choose
+**Start Capture**. A capture writes each received byte directly to one `.bin` until
+**Stop Capture**; it does not read
 the terminal buffer, so clearing the terminal, trimming scrollback or renumbering lines
 cannot interrupt or truncate it. The card shows live line, byte and duration counts. If a
 serial port drops while recording (for example the module reboots), the capture waits and
 resumes into the same file when that port reconnects. **Settings → Capture Recording**
 sets the per-file ceiling (512 MB by default, 16 MB–4 GB); reaching it stops and seals the
 file automatically so unattended recordings cannot grow without bound. Files are written
-to `captures/recordings/` in the output directory; stopping also writes a `.json` beside
-the `.bin` with start/stop times, totals, the stop reason and every disconnect/reconnect.
-**Open Log** opens that folder.
+to `captures/recordings/` in the output directory, named `<port>-<timestamp>.bin` so
+the device is visible before opening the file; stopping also writes a matching `.json`
+beside the `.bin` with start/stop times, totals, the stop reason and every
+disconnect/reconnect. Lossless capture bundle directories use the same port-first prefix.
+**Open Log** opens that folder, and **Open Captures Folder** opens the parent
+`captures/` root.
 
 Settings and other text fields keep native copy, cut, paste and select-all shortcuts;
 these editing actions are not forwarded to the terminal.
@@ -85,7 +90,7 @@ transfer can leave an incomplete destination; check it before retrying. FTP is u
 exit `vi`, then enter an absolute path such as `/etc/config/wireless`. probeX reads the file
 with random framing and SHA-256, edits it locally, checks for device-side changes, writes a
 verified temporary file in the same directory, and atomically replaces the target. Serial
-commands, markers and upload data stay out of the terminal display, while the raw capture
+commands, markers and upload data stay out of the terminal display, while an active session recording
 keeps receiving data. The limit is 128 KiB; the device must provide `sha256sum` and
 BusyBox-compatible `base64 -d`.
 

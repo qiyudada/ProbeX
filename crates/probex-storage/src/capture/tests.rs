@@ -535,6 +535,17 @@ fn export_and_save_write_files() {
         .starts_with("capture_s-1_"));
     assert_eq!(saved["lineCount"], 3);
 
+    let port_saved =
+        save_session_capture_for_port("S-2", Some("/dev/ttyUSB0"), "x", None, &data).unwrap();
+    let port_path = PathBuf::from(port_saved["outputPath"].as_str().unwrap());
+    assert!(port_path.starts_with(data.join("captures")));
+    assert!(port_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("ttyUSB0-"));
+
     let file = dir.path().join("nested").join("f.log");
     let r = save_log_file(&json!({ "filePath": file.to_str().unwrap(), "content": "é" })).unwrap();
     assert_eq!(r["bytes"], 2);

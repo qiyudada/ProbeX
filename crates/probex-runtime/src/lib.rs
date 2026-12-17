@@ -416,11 +416,7 @@ impl ProbeXService {
             .output_dir
             .join("captures")
             .join("recordings");
-        let stem = format!(
-            "{}-{}",
-            recording::file_token(&port),
-            chrono::Local::now().format("%Y%m%d-%H%M%S")
-        );
+        let stem = recording::default_file_stem(&port, &chrono::Local::now().naive_local());
         let mut path = dir.join(format!("{stem}.bin"));
         let mut n = 2;
         while path.exists() {

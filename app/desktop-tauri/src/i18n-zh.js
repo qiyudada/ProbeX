@@ -1225,6 +1225,8 @@ Object.assign(window.probexI18nZh, {
   "Start Capture": "开始捕获",
   "Stop Capture": "停止捕获",
   "Open Log": "打开日志",
+  "Open Captures Folder": "打开捕获文件夹",
+  "Open the folder where session captures and recordings are saved": "打开会话捕获与录制文件的保存目录",
   "Log Lines": "日志行数",
   "Received": "已接收",
   "Duration": "时长",

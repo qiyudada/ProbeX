@@ -235,10 +235,12 @@ pub async fn capture(
     let session = state.service.session_or_err(&id)?;
     let bytes = session.full_log();
     let text = String::from_utf8_lossy(&bytes).into_owned();
-    let output = probex_storage::capture::resolve_capture_output_path(
+    let port = session.info().port;
+    let output = probex_storage::capture::resolve_capture_output_path_for_port(
         body.get("outputPath"),
         &state.ctx.user_data_dir,
         &id,
+        port.as_deref(),
     );
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;

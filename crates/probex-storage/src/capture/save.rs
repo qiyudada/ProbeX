@@ -53,7 +53,18 @@ pub fn save_session_capture(
     output_path: Option<&Value>,
     user_data_dir: &Path,
 ) -> Result<Value> {
-    let path = resolve_capture_output_path(output_path, user_data_dir, session_id);
+    save_session_capture_for_port(session_id, None, log_text, output_path, user_data_dir)
+}
+
+/// Save a session log under a port-led default name when the port is known.
+pub fn save_session_capture_for_port(
+    session_id: &str,
+    port: Option<&str>,
+    log_text: &str,
+    output_path: Option<&Value>,
+    user_data_dir: &Path,
+) -> Result<Value> {
+    let path = resolve_capture_output_path_for_port(output_path, user_data_dir, session_id, port);
     write_text(&path, log_text)?;
     Ok(json!({
         "ok": true,
@@ -222,17 +233,31 @@ pub fn resolve_capture_output_path(
     user_data_dir: &Path,
     session_id: &str,
 ) -> PathBuf {
+    resolve_capture_output_path_for_port(output_path, user_data_dir, session_id, None)
+}
+
+/// Like [`resolve_capture_output_path`], but prefers a readable
+/// `<port>-<YYYYmmdd-HHMMSS>.log` name when the session port is known.
+pub fn resolve_capture_output_path_for_port(
+    output_path: Option<&Value>,
+    user_data_dir: &Path,
+    session_id: &str,
+    port: Option<&str>,
+) -> PathBuf {
     if truthy(output_path) {
         let text = to_js_string(output_path);
         if !trim(&text).is_empty() {
             return resolve_path(Path::new(&text));
         }
     }
-    let file = format!(
-        "capture_{}_{}.log",
-        sanitize_context_kind(session_id),
-        chrono::Utc::now().timestamp_millis()
-    );
+    let file = match port.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(port) => default_export_log_file_name(port),
+        None => format!(
+            "capture_{}_{}.log",
+            sanitize_context_kind(session_id),
+            chrono::Utc::now().timestamp_millis()
+        ),
+    };
     user_data_dir.join("captures").join(file)
 }
 

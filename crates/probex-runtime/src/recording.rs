@@ -219,6 +219,11 @@ impl Recording {
     }
 }
 
+/// `<port token>-<YYYYmmdd-HHMMSS>` for user-started recording files.
+pub fn default_file_stem(port: &str, at: &chrono::NaiveDateTime) -> String {
+    format!("{}-{}", file_token(port), at.format("%Y%m%d-%H%M%S"))
+}
+
 /// `COM3` / `/dev/ttyUSB0` / `host:22` → a file-name-safe token.
 pub fn file_token(port: &str) -> String {
     let base = port.rsplit(['/', '\\']).next().unwrap_or(port);
@@ -325,5 +330,11 @@ mod tests {
         assert_eq!(file_token("/dev/ttyUSB0"), "ttyUSB0");
         assert_eq!(file_token("COM299"), "COM299");
         assert_eq!(file_token("10.0.0.1:22"), "10.0.0.1_22");
+        let at = chrono::NaiveDateTime::parse_from_str("2026-12-17T15:30:00", "%Y-%m-%dT%H:%M:%S")
+            .unwrap();
+        assert_eq!(
+            default_file_stem("/dev/ttyUSB0", &at),
+            "ttyUSB0-20261217-153000"
+        );
     }
 }

@@ -173,3 +173,26 @@ test('an automatic size-limit stop is shown as a saved result with Start availab
     probe.cleanup();
   }
 });
+
+test('Session Controls exposes the capture root folder directly', async () => {
+  const html = fs.readFileSync(path.join(appRoot, 'index.html'), 'utf8');
+  assert.match(html, /id="open-captures-dir"[^>]*title="Open the folder where session captures and recordings are saved"/);
+  assert.match(html, /Open Captures Folder/);
+
+  const { probe } = bootCards();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const calls = [];
+    probe.sandbox.requestJson = async (url, options) => {
+      calls.push({ url, options });
+      return { path: '/out/captures' };
+    };
+    await probe.call('openAppPath', 'captures');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, '/api/system/open-path');
+    assert.equal(calls[0].options.method, 'POST');
+    assert.equal(calls[0].options.body.kind, 'captures');
+  } finally {
+    probe.cleanup();
+  }
+});

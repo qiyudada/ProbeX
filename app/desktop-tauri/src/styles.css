@@ -2026,6 +2026,38 @@ input[type="checkbox"] {
   margin-bottom: 6px;
 }
 
+.session-captures-row {
+  margin-bottom: 6px;
+}
+
+.session-captures-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 27px;
+  padding: 3px 8px;
+  border: 1px solid rgba(var(--accent-blue-rgb), 0.22);
+  border-radius: var(--radius-sm);
+  background: rgba(var(--accent-blue-rgb), 0.06);
+  color: var(--theme-accent-text, var(--info));
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.session-captures-btn:hover {
+  border-color: rgba(var(--accent-blue-rgb), 0.44);
+  background: rgba(var(--accent-blue-rgb), 0.12);
+  color: var(--theme-accent-text-strong, #b8e4f7);
+}
+
+.session-captures-btn .icon {
+  width: 13px;
+  height: 13px;
+}
+
 .recent-port-chip {
   border-radius: var(--radius-pill);
   min-height: 24px;
