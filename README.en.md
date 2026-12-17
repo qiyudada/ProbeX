@@ -26,8 +26,7 @@ and authorization run in Rust. Python, Node.js and Electron are not required at 
 - **Bilingual UI**: switch between English and Simplified Chinese immediately. Device output
   and terminal contents are never translated.
 - **In-app updates**: Windows installers, Linux AppImages and `.deb` builds download a signed update,
-  verify it, install it and restart automatically. Older versions without the updater can
-  be upgraded from the release page once.
+  verify it, install it and restart automatically.
 
 ## Quick Start
 
@@ -290,9 +289,8 @@ gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/probex-updater.key
 ```
 
 Back up the private key and keep it secret. Replacing it prevents already-published versions
-from verifying future updates. A tag release now publishes the NSIS installer, AppImage,
-their `.sig` files and `latest.json`. Windows, AppImage and `.deb` builds install updates in the app. The first build that
-contains the updater must be installed manually once before later releases can update in place.
+from verifying future updates. A tag release publishes the NSIS installer, AppImage, `.deb`, their `.sig` files and
+`latest.json`. v1.0.0 already contains the updater, so later releases can update directly in the app.
 
 ## Data Locations
 

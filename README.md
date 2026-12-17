@@ -20,7 +20,7 @@ Rust 中执行；运行时不需要 Python、Node.js 或 Electron。
 - **AI Agent 接入**：通过作用域令牌、有效期和人工确认控制外部 Agent；发送到端口的
   命令显示在 **AI Trace** 中，写入另记入审计日志。
 - **中英文界面**：可在设置中即时切换，设备输出和终端内容保持原文。
-- **应用内更新**：Windows 安装版、Linux AppImage 和 `.deb` 可下载并校验签名更新包，安装后自动重启；不含更新器的旧版本可从发布页手动升级一次。
+- **应用内更新**：Windows 安装版、Linux AppImage 和 `.deb` 可下载并校验签名更新包，安装后自动重启。
 
 ## 快速开始
 
@@ -252,9 +252,8 @@ gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/probex-updater.key
 ```
 
 私钥必须备份并严格保密；更换密钥会导致已发布版本无法验证新更新。标签发布会生成
-NSIS 安装包、AppImage、对应 `.sig` 文件和 `latest.json`。Windows、AppImage 和 `.deb` 用户均可由应用
-下载并安装更新。首个包含更新器的版本需要手动安装一次，
-之后才具备应用内更新能力。
+NSIS 安装包、AppImage、`.deb`、对应 `.sig` 文件和 `latest.json`。v1.0.0 已包含更新器，
+后续版本可直接由应用下载并安装。
 
 ## 数据目录
 
