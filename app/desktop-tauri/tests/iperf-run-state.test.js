@@ -59,17 +59,53 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 test('Live output sits above the result and its report preview', () => {
   const html = fs.readFileSync(path.join(appRoot, 'index.html'), 'utf8');
   const live = html.indexOf('id="iperf-live-output-card"');
+  const chart = html.indexOf('id="iperf-chart-block"');
   const result = html.indexOf('class="iperf-card iperf-result-card"');
   const report = html.indexOf('<summary>Report preview (Markdown)</summary>');
-  assert.ok(live >= 0 && result >= 0 && report >= 0, 'the iPerf output elements must exist');
-  assert.ok(live < result && result < report,
-    'Live output must be read before the Result card and its Report preview');
+  assert.ok(live >= 0 && chart >= 0 && result >= 0 && report >= 0, 'the iPerf output elements must exist');
+  assert.ok(live < chart && chart < result && result < report,
+    'Live throughput must sit inside Live output and before the final Result card');
+});
+
+test('a successful iperf3 probe collapses to a compact ready line', () => {
+  const { probe, el } = bootIperf();
+  try {
+    probe.call('renderIperfEnvironment', {
+      available: true,
+      source: 'managed',
+      executable: 'C:\\tools\\iperf3.exe',
+      versionInfo: { text: 'iperf 3.22.1 (cJSON 1.7.15)', recommended: true },
+      helpers: { ssh: true, sshpass: false, adb: true },
+      localAddresses: [],
+    });
+    assert.equal(el('iperf-env').classList.contains('is-collapsed'), true);
+    assert.equal(el('iperf-env-summary').textContent, 'iperf 3.22.1 · Ready · managed');
+    assert.equal(el('iperf-env-toggle').classList.contains('hidden'), false);
+
+    probe.call('setIperfEnvExpanded', true, true, true);
+    assert.equal(el('iperf-env').classList.contains('is-collapsed'), false);
+    assert.equal(el('iperf-env-toggle').textContent, 'Hide details');
+
+    // A warning needs the full explanation; only a clean successful probe folds.
+    probe.call('renderIperfEnvironment', {
+      available: true,
+      source: 'local',
+      executable: 'iperf3',
+      versionInfo: { text: 'iperf 3.1.3', recommended: false },
+      helpers: {},
+      localAddresses: [],
+    });
+    assert.equal(el('iperf-env').classList.contains('is-collapsed'), false);
+    assert.equal(el('iperf-env-toggle').classList.contains('hidden'), true);
+  } finally { probe.cleanup(); }
 });
 
 function bootIperf() {
   const ids = [
     'iperf-run-btn', 'iperf-stop-btn', 'iperf-run-status', 'iperf-result-meta', 'iperf-summary',
-    'iperf-status', 'iperf-head-status', 'iperf-console', 'iperf-progress', 'iperf-progress-label',
+    'iperf-result-card', 'iperf-live-summary', 'iperf-chart-title',
+    'iperf-env', 'iperf-env-summary', 'iperf-env-detail', 'iperf-env-helpers', 'iperf-env-toggle',
+    'iperf-status', 'iperf-head-status', 'iperf-console', 'iperf-console-meta', 'iperf-progress', 'iperf-progress-label',
     'iperf-chart-block', 'iperf-chart', 'iperf-interval-table', 'iperf-stage',
     'iperf-setup-column', 'iperf-output-column', 'iperf-setup-toggle',
     'iperf-runbar-state', 'iperf-runbar-path', 'iperf-runbar-throughput', 'iperf-runbar-cpu',
@@ -197,11 +233,13 @@ test('intervals paint the KPIs and a growing live chart while the test runs', as
     stream.emit('interval', { index: 2, series: point(1, 110e6) });
     await new Promise((resolve) => setTimeout(resolve, 350));
     assert.equal(el('iperf-run-status').textContent, 'Running · live');
-    const summary = el('iperf-summary').innerHTML;
+    const summary = el('iperf-live-summary').innerHTML;
     assert.match(summary, /Now/);
     assert.match(summary, /Average/);
     assert.match(summary, /Peak/);
     assert.match(summary, /2 intervals/);
+    assert.equal(el('iperf-summary').textContent, '');
+    assert.equal(el('iperf-result-card').classList.contains('is-live'), true);
     assert.equal(el('iperf-chart-block').classList.contains('hidden'), false);
     const chart = el('iperf-chart').innerHTML;
     assert.match(chart, /LIVE/);
@@ -234,7 +272,7 @@ test('the duration clock starts only after iperf3 confirms the peer connection',
     await settle();
     assert.equal(probe.read('state.iperf.progressTimer'), 101);
     assert.equal(el('iperf-run-status').textContent, 'Peer connected · running');
-    assert.equal(el('iperf-result-meta').textContent, 'Connected to 10.0.0.2 · TCP');
+    assert.equal(el('iperf-console-meta').textContent, 'Connected to 10.0.0.2 · TCP');
 
     stream.end();
     await settle();

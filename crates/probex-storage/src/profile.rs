@@ -39,6 +39,8 @@ pub const DEFAULT_ANALYSIS_DOCK_HEIGHT: i64 = 280;
 pub const MIN_ANALYSIS_DOCK_HEIGHT: i64 = 140;
 pub const MAX_ANALYSIS_DOCK_HEIGHT: i64 = 900;
 pub const AUTO_REPLY_MAX_RULES: usize = 50;
+pub const AUTO_REPLY_MAX_REPLIES: usize = 20;
+pub const AUTO_REPLY_MAX_MEMORY_ENTRIES: usize = 200;
 pub const AUTO_REPLY_MAX_DELAY_MS: f64 = 60000.0;
 pub const HIGHLIGHT_MAX_RULES: usize = 50;
 pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
@@ -462,6 +464,11 @@ pub fn sanitize_profile(value: &Value) -> Result<Value> {
         "autoReplyRules".into(),
         sanitize_auto_reply_rules(s("autoReplyRules")?),
     );
+    // The choice memory is absent on older profiles. Omitting it until the
+    // feature records its first choice keeps old snapshots byte-identical.
+    if let Some(memory) = s("autoReplyMemory")?.filter(|value| value.is_object()) {
+        settings_out.insert("autoReplyMemory".into(), sanitize_auto_reply_memory(memory));
+    }
 
     Ok(json!({
         "serial": serial_out,
@@ -641,31 +648,146 @@ pub fn sanitize_number(value: Option<&Value>, fallback: f64) -> f64 {
     }
 }
 
-/// Auto Reply rules. `response` keeps its escapes (`\n` stays two characters).
+/// Auto Reply rules. `response` keeps its escapes (`\n` stays two characters)
+/// and remains the first choice for compatibility. New profiles also carry
+/// `replies`, each with an id the per-device choice memory can name.
 pub fn sanitize_auto_reply_rules(value: Option<&Value>) -> Value {
     let Some(Value::Array(items)) = value else {
         return json!([]);
     };
-    Value::Array(
-        items
-            .iter()
-            .filter(|item| is_object(Some(item)))
-            .map(|item| {
-                let g = |key: &str| get(Some(item), key);
-                json!({
-                    "pattern": match g("pattern") { Some(Value::String(s)) => trim(s).to_string(), _ => String::new() },
-                    "response": match g("response") { Some(Value::String(s)) => s.clone(), _ => String::new() },
-                    "isRegex": is_true(g("isRegex")),
-                    "caseSensitive": is_true(g("caseSensitive")),
-                    "delayMs": number_value(sanitize_bounded_number(g("delayMs"), 0.0, 0.0, AUTO_REPLY_MAX_DELAY_MS)),
-                    "enabled": !is_false(g("enabled")),
-                    "autoSend": is_true(g("autoSend")),
-                })
-            })
-            .filter(|rule| rule["pattern"].as_str().is_some_and(|p| !p.is_empty()))
-            .take(AUTO_REPLY_MAX_RULES)
-            .collect(),
-    )
+    let rules: Vec<Value> = items
+        .iter()
+        .filter(|item| is_object(Some(item)))
+        .filter_map(|item| sanitize_auto_reply_rule(item))
+        .filter(|rule| rule["pattern"].as_str().is_some_and(|p| !p.is_empty()))
+        .take(AUTO_REPLY_MAX_RULES)
+        .collect();
+    Value::Array(rules)
+}
+
+fn sanitize_auto_reply_rule(item: &Value) -> Option<Value> {
+    let g = |key: &str| get(Some(item), key);
+    let pattern = match g("pattern") {
+        Some(Value::String(s)) => trim(s).to_string(),
+        _ => String::new(),
+    };
+    if pattern.is_empty() {
+        return None;
+    }
+
+    let mut replies = Vec::new();
+    if let Some(Value::Array(items)) = g("replies") {
+        for reply in items.iter().take(AUTO_REPLY_MAX_REPLIES) {
+            if !is_object(Some(reply)) {
+                continue;
+            }
+            let response = match get(Some(reply), "response") {
+                Some(Value::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            if response.is_empty() {
+                continue;
+            }
+            let mut out = Map::new();
+            if let Some(Value::String(id)) = get(Some(reply), "id") {
+                let id = trim(id);
+                if !id.is_empty() {
+                    out.insert("id".into(), json!(id.chars().take(80).collect::<String>()));
+                }
+            }
+            out.insert("response".into(), json!(response));
+            replies.push(Value::Object(out));
+        }
+    }
+    let response = match g("response") {
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        _ => replies
+            .first()
+            .and_then(|reply| reply.get("response"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    };
+
+    let mut rule = Map::new();
+    if let Some(Value::String(id)) = g("id") {
+        let id = trim(id);
+        if !id.is_empty() {
+            rule.insert("id".into(), json!(id.chars().take(80).collect::<String>()));
+        }
+    }
+    rule.insert("pattern".into(), json!(pattern));
+    rule.insert("response".into(), json!(response));
+    if g("replies").is_some() {
+        rule.insert("replies".into(), Value::Array(replies));
+    }
+    rule.insert("isRegex".into(), json!(is_true(g("isRegex"))));
+    rule.insert("caseSensitive".into(), json!(is_true(g("caseSensitive"))));
+    rule.insert(
+        "delayMs".into(),
+        number_value(sanitize_bounded_number(
+            g("delayMs"),
+            0.0,
+            0.0,
+            AUTO_REPLY_MAX_DELAY_MS,
+        )),
+    );
+    rule.insert("enabled".into(), json!(!is_false(g("enabled"))));
+    rule.insert("autoSend".into(), json!(is_true(g("autoSend"))));
+    Some(Value::Object(rule))
+}
+
+/// `{ deviceKey: { ruleId: { replyId, updatedAt } } }`. The profile stores the
+/// option id only; the reply text remains solely in the rule.
+pub fn sanitize_auto_reply_memory(value: &Value) -> Value {
+    let Some(scopes) = value.as_object() else {
+        return json!({});
+    };
+    let mut out = Map::new();
+    let mut count = 0usize;
+    for (raw_key, raw_scope) in scopes {
+        let key = trim(raw_key).chars().take(240).collect::<String>();
+        let Some(scope) = raw_scope.as_object() else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        let mut clean_scope = Map::new();
+        for (raw_rule_id, raw_entry) in scope {
+            let rule_id = trim(raw_rule_id).chars().take(80).collect::<String>();
+            let Some(entry) = raw_entry.as_object() else {
+                continue;
+            };
+            let reply_id = match entry.get("replyId") {
+                Some(Value::String(value)) => trim(value).chars().take(80).collect::<String>(),
+                _ => String::new(),
+            };
+            if rule_id.is_empty() || reply_id.is_empty() {
+                continue;
+            }
+            let updated_at = entry
+                .get("updatedAt")
+                .map(|value| to_number(Some(value)))
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .unwrap_or(0.0);
+            clean_scope.insert(
+                rule_id,
+                json!({ "replyId": reply_id, "updatedAt": number_value(updated_at) }),
+            );
+            count += 1;
+            if count >= AUTO_REPLY_MAX_MEMORY_ENTRIES {
+                break;
+            }
+        }
+        if !clean_scope.is_empty() {
+            out.insert(key, Value::Object(clean_scope));
+        }
+        if count >= AUTO_REPLY_MAX_MEMORY_ENTRIES {
+            break;
+        }
+    }
+    Value::Object(out)
 }
 
 pub fn sanitize_highlight_rules(value: Option<&Value>) -> Value {

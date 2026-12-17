@@ -474,7 +474,6 @@
                 <button id="header-clear-terminal" class="menu-item">Clear Terminal</button>
                 <button id="header-clear-range" class="menu-item hidden" data-menu-clear-range>Clear Range</button>
                 <button id="header-export-log" class="menu-item">Export Log</button>
-                <button id="header-export-ai-prompt" class="menu-item">Export AI Prompt</button>
                 <button id="header-focus-analysis" class="menu-item">Focus Analysis</button>
                 <button id="header-toggle-analysis" class="menu-item">Toggle Analysis Panel</button>
                 <button id="header-toggle-ai-panel" class="menu-item">Toggle AI Panel</button>
@@ -711,9 +710,11 @@
                 <span id="iperf-env-dot" class="iperf-env-dot"></span>
                 <div class="iperf-env-text">
                   <span class="iperf-env-title">iperf3</span>
+                  <span id="iperf-env-summary" class="iperf-env-summary"></span>
                   <span id="iperf-env-detail" class="iperf-env-detail">Checking…</span>
                 </div>
                 <span id="iperf-env-helpers" class="iperf-env-helpers"></span>
+                <button id="iperf-env-toggle" class="action-btn action-small action-neutral hidden" type="button" aria-expanded="false">Details</button>
                 <button id="iperf-status-btn" class="action-btn action-small action-neutral" type="button">Recheck</button>
               </div>
               <!-- Windows has no packaged iperf3; probeX fetches a pinned
@@ -946,10 +947,9 @@
                 </div>
 
                 <div id="iperf-output-column" class="iperf-column iperf-output-column">
-                  <!-- iperf3's own console, mirrored: everything it prints on
-                       stdout and stderr, as it arrives. It leads the output
-                       column so the run can be watched before reading the
-                       finished report below. -->
+                  <!-- iperf3's own console and live measurements, mirrored as
+                       they arrive. The live curve belongs beside the stream so
+                       the page can be watched before the final report exists. -->
                   <div id="iperf-live-output-card" class="iperf-card">
                     <div class="file-xfer-card-head">
                       <span class="section-label">Live output</span>
@@ -962,23 +962,10 @@
                     </div>
                     <div class="file-xfer-card-body">
                       <pre id="iperf-console" class="iperf-console" tabindex="0">Output of the next run appears here.</pre>
-                    </div>
-                  </div>
-
-                  <!-- Result: KPI tiles, both flows, the interval chart, the
-                       findings. One card, read top to bottom, because the
-                       numbers and what they mean belong together. -->
-                  <div class="iperf-card iperf-result-card">
-                    <div class="file-xfer-card-head">
-                      <span class="section-label">Result</span>
-                      <span id="iperf-result-meta" class="info-copy info-copy-sm">No test yet</span>
-                    </div>
-                    <div class="file-xfer-card-body">
-                      <div class="summary-card iperf-summary" id="iperf-summary">Run a test, or import iperf3 JSON below, to see the measurement.</div>
-                      <div id="iperf-flows" class="iperf-flows hidden"></div>
+                      <div id="iperf-live-summary" class="summary-card iperf-summary iperf-live-summary hidden"></div>
                       <div id="iperf-chart-block" class="iperf-chart-block hidden">
                         <div class="iperf-chart-head">
-                          <span class="iperf-chart-title">Throughput per interval</span>
+                          <span id="iperf-chart-title" class="iperf-chart-title">Throughput per interval</span>
                           <span id="iperf-chart-legend" class="iperf-chart-legend"></span>
                           <span class="iperf-chart-hint" title="Mouse wheel zooms at the pointer. Drag left or right to pan. Double-click resets.">Wheel: zoom · drag: pan · double-click: reset</span>
                           <button id="iperf-chart-reset" class="action-btn action-small action-neutral" type="button" disabled>Reset zoom</button>
@@ -990,6 +977,20 @@
                           <table id="iperf-interval-table" class="iperf-interval-table"></table>
                         </div>
                       </div>
+                    </div>
+                  </div>
+
+                  <!-- Result: final KPI tiles, both flows and the findings. One
+                       card, read top to bottom, because the final numbers and
+                       what they mean belong together. -->
+                  <div id="iperf-result-card" class="iperf-card iperf-result-card">
+                    <div class="file-xfer-card-head">
+                      <span class="section-label">Result</span>
+                      <span id="iperf-result-meta" class="info-copy info-copy-sm">No test yet</span>
+                    </div>
+                    <div class="file-xfer-card-body">
+                      <div class="summary-card iperf-summary" id="iperf-summary">Run a test, or import iperf3 JSON below, to see the measurement.</div>
+                      <div id="iperf-flows" class="iperf-flows hidden"></div>
                       <div id="iperf-findings" class="iperf-finding-list"></div>
                       <div class="iperf-actions-row iperf-report-actions">
                         <button id="iperf-copy-report" class="action-btn action-small action-neutral" type="button" disabled>Copy report</button>
@@ -1744,7 +1745,7 @@
                   </div>
                   <div class="settings-block auto-reply-editor">
                     <div class="settings-row-title">Custom prompt responses</div>
-                    <div class="settings-row-desc">For example, match <code>login:</code> and send your username, then match <code>Password:</code> and send your password. Tick Press Enter to submit the text, or leave the response empty to press Enter only. Plain text matching ignores case by default. Rules and responses are saved in your local profile, including passwords.</div>
+                    <div class="settings-row-desc">For example, match <code>login:</code> and send your username, then match <code>Password:</code> and offer one or more passwords. Put one reply option per line. While a reply is offered, use <code>Up</code>/<code>Down</code> to choose and <code>Enter</code> to send. Tick Press Enter to submit each option, or leave the text empty to press Enter only. Plain text matching ignores case by default. Rules and replies are saved in your local profile, including passwords.</div>
                     <div id="setting-auto-reply-status" class="auto-reply-note" role="status"></div>
                     <div id="auto-reply-pending" class="auto-reply-pending hidden" role="status"></div>
                     <div id="auto-reply-rule-list" class="auto-reply-rule-list">
@@ -1755,10 +1756,10 @@
                       <input id="auto-reply-pattern-input" class="compact-input auto-reply-input" type="text" placeholder="e.g. login:" autocomplete="off" spellcheck="false">
                     </label>
                     <label class="auto-reply-field" for="auto-reply-response-input">
-                      <span>Send text</span>
-                      <input id="auto-reply-response-input" class="compact-input auto-reply-input" type="text" placeholder="Your text, or empty for Enter only" autocomplete="off" spellcheck="false" aria-describedby="auto-reply-response-help">
+                      <span>Reply choices</span>
+                      <textarea id="auto-reply-response-input" class="compact-input auto-reply-input" rows="3" placeholder="One reply per line; empty means Enter only" autocomplete="off" spellcheck="false" aria-describedby="auto-reply-response-help"></textarea>
                     </label>
-                    <div id="auto-reply-response-help" class="settings-row-desc">Escapes: <code>\n</code> or <code>\r</code> = Enter, <code>\t</code> = Tab, <code>\\</code> = backslash.</div>
+                    <div id="auto-reply-response-help" class="settings-row-desc">Escapes: <code>\n</code> or <code>\r</code> = Enter, <code>\t</code> = Tab, <code>\\</code> = backslash. The same prompt offers these choices in order; automatic replies remember the choice used for this device.</div>
                     <div class="auto-reply-options-row">
                       <label class="auto-reply-opt"><input id="auto-reply-press-enter" type="checkbox" checked> Press Enter</label>
                       <label class="auto-reply-opt" title="Treat the pattern as a regular expression"><input id="auto-reply-is-regex" type="checkbox"> Regex</label>

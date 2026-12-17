@@ -1,4 +1,4 @@
-//! Log analysis, prompt export, observe and SMS PDU routes.
+//! Log analysis, observe and SMS PDU routes.
 
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -20,15 +20,6 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|e| ApiError(ProbeXError::app(e.to_string())))?
         .map_err(ApiError)
-}
-
-pub async fn build_prompt(State(state): State<ApiState>, JsonBody(body): JsonBody) -> ApiResult {
-    let out = state.ctx.user_data_dir.clone();
-    let workspace = vec![state.ctx.project_dir.clone()];
-    Ok(ok(blocking(move || {
-        probex_analysis::api::build_prompt(&body, &out, &workspace)
-    })
-    .await?))
 }
 
 pub async fn scan_log(State(state): State<ApiState>, JsonBody(body): JsonBody) -> Response {

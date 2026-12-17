@@ -202,11 +202,8 @@ fn parse_cli_int(text: &str) -> Option<i64> {
     plain.parse::<i64>().ok().map(|v| sign * v)
 }
 
-/// `POST /api/analysis/build-prompt` (`buildPrompt` → `probex export-to-ai`).
-///
 /// Writes `<session>_<ms>.log` and `<session>_<ms>_prompt.md` into
-/// `output_dir` (upstream: the user-data directory). `workspace_paths` is what
-/// the CLI listed as SDK source paths (its working directory upstream).
+/// `output_dir`. `workspace_paths` lists the SDK source paths included in the prompt.
 pub fn build_prompt(
     body: &Value,
     output_dir: &Path,

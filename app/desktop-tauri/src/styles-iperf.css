@@ -1,8 +1,8 @@
 /* ── iPerf3 ───────────────────────────────────────────────────────────
    A measurement workflow, read top to bottom: environment strip → data path
-   and settings on the left, result on the right. The page leans on the
-   shared card/field/button styles; only what is specific to iPerf3 lives
-   here. Colours: the two flow series use the validated categorical slots
+   and settings on the left, live stream and final result on the right. The
+   page leans on the shared card/field/button styles; only what is specific to
+   iPerf3 lives here. Colours: the two flow series use the validated categorical slots
    (blue for client → server, orange for server → client), everything else
    stays on text tokens. */
 
@@ -84,6 +84,34 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.iperf-env-summary {
+  display: none;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-dim);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A successful probe becomes one quiet line. The executable path and helper
+   inventory are useful when diagnosing a problem, so keep them one click away
+   rather than deleting the evidence. */
+.iperf-env.is-collapsed {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.iperf-env.is-collapsed .iperf-env-title,
+.iperf-env.is-collapsed .iperf-env-detail,
+.iperf-env.is-collapsed .iperf-env-helpers {
+  display: none;
+}
+
+.iperf-env.is-collapsed .iperf-env-summary {
+  display: block;
 }
 
 /* An error is the one thing the user must read in full, so it wraps. */
@@ -580,7 +608,20 @@
 }
 
 .iperf-summary {
-  min-height: 96px;
+  min-height: 0;
+}
+
+/* While traffic is running, final numbers do not exist yet. Keep the Result
+   heading as a state marker and give the measurement itself to Live output,
+   instead of leaving an empty result skeleton on screen. */
+.iperf-result-card.is-live .file-xfer-card-body {
+  display: none;
+}
+
+.iperf-live-summary {
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 
 .iperf-kpi-row {
@@ -728,8 +769,8 @@
 
 .iperf-chart {
   position: relative;
-  height: 190px;
-  min-height: 150px;
+  height: 174px;
+  min-height: 140px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
   background: var(--terminal-bg);
@@ -996,8 +1037,8 @@
 
 .iperf-console {
   margin: 0;
-  min-height: 120px;
-  max-height: 260px;
+  min-height: 84px;
+  max-height: 220px;
   overflow: auto;
   padding: 7px 9px;
   border: 1px solid var(--border-soft);

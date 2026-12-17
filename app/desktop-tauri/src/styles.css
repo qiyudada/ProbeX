@@ -9201,7 +9201,11 @@ input[type="checkbox"] {
 .auto-reply-input {
   flex: 1;
   min-width: 0;
-  padding: 4px 8px;
+  padding: 6px 8px;
+  min-height: 62px;
+  resize: vertical;
+  font-family: var(--mono);
+  line-height: 1.45;
 }
 
 .auto-reply-options-row {

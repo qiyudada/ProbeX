@@ -762,12 +762,22 @@ const DEFAULT_HIGHLIGHT_RULES = [
 // its temporal dead zone when the initialiser runs and take the whole script
 // down before bindUi() ever registers a listener.
 const AUTO_REPLY_MAX_RULES = 50;
+const AUTO_REPLY_MAX_REPLIES = 20;
+const AUTO_REPLY_MAX_MEMORY_ENTRIES = 200;
 const AUTO_REPLY_MAX_DELAY_MS = 60000;
 // How long after a send a line identical to the response is treated as the
 // device echoing it rather than as fresh output. Short enough that a login
 // prompt printed a moment later still matches.
 const AUTO_REPLY_ECHO_WINDOW_MS = 2000;
+// A failed login usually prints its error and the prompt again in one burst.
+// Keep the retry state long enough to catch that exchange, but expire it before
+// an unrelated password prompt (such as sudo) much later in the session.
+const AUTO_REPLY_RETRY_WINDOW_MS = 15000;
+const AUTO_REPLY_REPEAT_PROMPT_WINDOW_MS = 5000;
+const AUTO_REPLY_FAILURE_PATTERN = /\b(?:authentication failure|incorrect|invalid|denied|failed|failure|try again|retry|re-?enter|wrong password|permission denied)\b/i;
+const AUTO_REPLY_SUCCESS_PATTERN = /(?:^|\s)(?:login successful|authentication succeeded|welcome to|last login:|\$\s*$|#\s*$|>\s*$)/i;
 let autoReplyRuleIdCounter = 0;
+let autoReplyReplyIdCounter = 0;
 
 const AUTO_REPLY_DEFAULT_RULES = [
   { pattern: 'Hit any key to stop', isRegex: false, response: ' ', delayMs: 0, enabled: true },
@@ -787,22 +797,59 @@ function autoReplyClampDelay(value) {
 
 // Seeds one rule from a default or from a profile entry. Never reads `state`,
 // which is what makes it safe to call from the state initialiser.
+function autoReplySeedReply(definition) {
+  const source = definition && typeof definition === 'object' ? definition : {};
+  const sourceId = String(source.id || '').trim();
+  return {
+    id: sourceId || `arr_${++autoReplyReplyIdCounter}`,
+    response: String(source.response == null ? '' : source.response),
+  };
+}
+
+// `response` is retained as the first choice for older profiles and older
+// tests. New profiles read and write `replies`, each with a stable id so the
+// remembered choice survives a restart even when the device's port name moves.
 function autoReplySeedRule(definition) {
   const source = definition && typeof definition === 'object' ? definition : {};
+  const replies = [];
+  if (Array.isArray(source.replies)) {
+    for (const reply of source.replies) {
+      const seeded = autoReplySeedReply(reply);
+      if (seeded.response) { replies.push(seeded); }
+      if (replies.length >= AUTO_REPLY_MAX_REPLIES) { break; }
+    }
+  }
+  if (!replies.length && source.response != null && String(source.response) !== '') {
+    replies.push(autoReplySeedReply({ response: source.response }));
+  }
+  const id = String(source.id || '').trim();
   return {
-    id: `ar_${++autoReplyRuleIdCounter}`,
+    id: id || `ar_${++autoReplyRuleIdCounter}`,
     pattern: String(source.pattern || ''),
     isRegex: source.isRegex === true,
     caseSensitive: source.caseSensitive === true,
-    response: String(source.response == null ? '' : source.response),
+    replies,
+    response: replies[0]?.response || '',
     delayMs: autoReplyClampDelay(source.delayMs),
     enabled: source.enabled !== false,
-    // Opt-in. A rule that matches only shows an inline hint and waits for
-    // Enter; autoSend is for the rules a user has deliberately armed to type
-    // into the device with nobody watching.
     autoSend: source.autoSend === true,
     sends: 0,
   };
+}
+
+function autoReplyRuleReplies(rule) {
+  if (!rule) { return []; }
+  const out = [];
+  if (Array.isArray(rule.replies)) {
+    for (const reply of rule.replies) {
+      const normalized = autoReplySeedReply(reply);
+      if (autoReplyDecodeResponse(normalized.response)) { out.push(normalized); }
+    }
+  }
+  if (!out.length && autoReplyDecodeResponse(rule.response)) {
+    out.push(autoReplySeedReply({ id: rule.replies?.[0]?.id, response: rule.response }));
+  }
+  return out.slice(0, AUTO_REPLY_MAX_REPLIES);
 }
 
 const MATERIAL_FILE_ICON_COLORS = {
@@ -1186,11 +1233,18 @@ const state = {
     // Responses sent recently, and when. The device echoes what is typed, and
     // without this the echo would match the rule again and loop forever.
     echoes: new Map(),
-    // The match waiting for the user: { ruleId, pattern, line, response,
-    // sessionId, hint, rendered }. A rule without autoSend only records the
-    // match and draws an inline hint; Enter in the terminal sends it, Esc (or
-    // any other key, or the next device line) dismisses it. One at a time --
-    // the newest prompt is the one on screen.
+    // Stable device/session key -> rule id -> last reply id. USB serial numbers
+    // are preferred; a port name is only the final fallback.
+    memory: {},
+    // The last automatic attempt and the short-lived candidate rotation built
+    // from a failure or an immediate repeat of the same prompt.
+    lastAttempt: null,
+    retries: new Map(),
+    // The match waiting for the user: { ruleId, pattern, line, replies,
+    // selectedIndex, sessionId, rendered }. A rule without autoSend only
+    // records the match and draws an inline hint; Up/Down choose a reply and
+    // Enter sends it. Esc (or any other key, or the next device line) dismisses
+    // it. One at a time -- the newest prompt is the one on screen.
     pending: null,
   },
   // AI Assistant conversation history
@@ -1483,7 +1537,6 @@ const els = {
   headerClearTerminalBtn: document.getElementById('header-clear-terminal'),
   headerClearRangeBtn: document.getElementById('header-clear-range'),
   headerExportLogBtn: document.getElementById('header-export-log'),
-  headerExportAiPromptBtn: document.getElementById('header-export-ai-prompt'),
   headerFocusAnalysisBtn: document.getElementById('header-focus-analysis'),
   headerToggleAnalysisBtn: document.getElementById('header-toggle-analysis'),
   headerToggleAiPanelBtn: document.getElementById('header-toggle-ai-panel'),
@@ -1555,8 +1608,10 @@ const els = {
   iperfStatus: document.getElementById('iperf-status'),
   iperfStatusBtn: document.getElementById('iperf-status-btn'),
   iperfEnv: document.getElementById('iperf-env'),
+  iperfEnvSummary: document.getElementById('iperf-env-summary'),
   iperfEnvDetail: document.getElementById('iperf-env-detail'),
   iperfEnvHelpers: document.getElementById('iperf-env-helpers'),
+  iperfEnvToggle: document.getElementById('iperf-env-toggle'),
   iperfStage: document.getElementById('iperf-stage'),
   iperfRunbarState: document.getElementById('iperf-runbar-state'),
   iperfRunbarPath: document.getElementById('iperf-runbar-path'),
@@ -1607,12 +1662,15 @@ const els = {
   iperfPeerCommand: document.getElementById('iperf-peer-command'),
   iperfCopyCommand: document.getElementById('iperf-copy-command'),
   iperfCopyPeer: document.getElementById('iperf-copy-peer'),
+  iperfResultCard: document.getElementById('iperf-result-card'),
   iperfResultMeta: document.getElementById('iperf-result-meta'),
   iperfSummary: document.getElementById('iperf-summary'),
+  iperfLiveSummary: document.getElementById('iperf-live-summary'),
   iperfFlows: document.getElementById('iperf-flows'),
   iperfFindings: document.getElementById('iperf-findings'),
   iperfChartBlock: document.getElementById('iperf-chart-block'),
   iperfChart: document.getElementById('iperf-chart'),
+  iperfChartTitle: document.getElementById('iperf-chart-title'),
   iperfChartLegend: document.getElementById('iperf-chart-legend'),
   iperfChartTooltip: document.getElementById('iperf-chart-tooltip'),
   iperfChartTableToggle: document.getElementById('iperf-chart-table-toggle'),
@@ -2303,7 +2361,6 @@ function buildAppMenuModel() {
         }),
         appMenuSeparator(),
         appMenuItem('file-export-log', 'Export Terminal Log…', () => void exportTerminalLog()),
-        appMenuItem('file-export-prompt', 'Export AI Prompt…', () => void exportAiPrompt()),
         appMenuItem('file-export-config', 'Export Configuration…', () => void exportConfigBundle()),
         appMenuItem('file-import-config', 'Import Configuration…', () => els.configFileInput?.click()),
         appMenuSeparator(),
@@ -3605,7 +3662,9 @@ function bindUi() {
     }
   });
   els.autoReplyResponseInput?.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') {
+    // A reply is one line, so Enter adds another choice. Ctrl/Cmd+Enter saves
+    // the rule without making the textarea impossible to edit.
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
       autoReplyAddRule();
     }
@@ -4088,11 +4147,6 @@ function bindHeaderToolbar() {
 
   els.headerExportLogBtn?.addEventListener('click', () => {
     void exportTerminalLog();
-    els.headerOverflowMenu?.classList.add('hidden');
-  });
-
-  els.headerExportAiPromptBtn?.addEventListener('click', () => {
-    void exportAiPrompt();
     els.headerOverflowMenu?.classList.add('hidden');
   });
 
@@ -9630,8 +9684,135 @@ function autoReplyHasUsableRules() {
   return state.autoReply.rules.some((rule) => (
     rule.enabled !== false
     && String(rule.pattern || '').trim().length > 0
-    && autoReplyDecodeResponse(rule.response).length > 0
+    && autoReplyRuleReplies(rule).length > 0
   ));
+}
+
+function autoReplyMemoryPart(value) {
+  return String(value == null ? '' : value).trim().replace(/\s+/g, ' ');
+}
+
+// A COM/tty name is a route, not an identity. Prefer the USB serial number;
+// when the device has none, a unique VID/PID/model/role can survive a rename.
+// Duplicate indistinguishable devices fall back to the current port so their
+// choices cannot silently overwrite one another.
+function autoReplyMemoryKey(sessionId = state.sessionId) {
+  const session = getActiveSessionInfo(sessionId);
+  if (!session) { return sessionId ? `session:${autoReplyMemoryPart(sessionId)}` : ''; }
+  const type = String(session.type || 'serial').toLowerCase();
+  if (type !== 'serial') {
+    const host = autoReplyMemoryPart(session.host);
+    if (!host) { return `${type}:${autoReplyMemoryPart(sessionId)}`; }
+    const port = Number(session.sshPort || session.telnetPort || session.port || 0) || '';
+    return `${type}:${host}:${port}:${autoReplyMemoryPart(session.username)}`;
+  }
+
+  const port = autoReplyMemoryPart(session.port);
+  if (!port) { return `serial-session:${autoReplyMemoryPart(sessionId)}`; }
+  const meta = state.portCatalog?.get(port) || state.portCatalog?.get(port.toUpperCase()) || {};
+  const usb = meta.usb && typeof meta.usb === 'object' ? meta.usb : {};
+  const vid = autoReplyMemoryPart(meta.vid || usb.vid);
+  const pid = autoReplyMemoryPart(meta.pid || usb.pid);
+  const serialNumber = autoReplyMemoryPart(meta.serial_number || usb.serial);
+  const iface = autoReplyMemoryPart(
+    usb.interface_number ?? usb.interface ?? meta.interface ?? meta.role
+  );
+  if (serialNumber) {
+    return `serial-usb:${vid}:${pid}:${serialNumber}:${iface}`;
+  }
+
+  const model = autoReplyMemoryPart(
+    meta.friendly_name || meta.product || meta.displayName || meta.description
+  );
+  const role = autoReplyMemoryPart(meta.role || usb.role);
+  if (vid || pid || model) {
+    const sameModel = Array.from(state.portCatalog?.values?.() || []).filter((candidate) => {
+      const candidateUsb = candidate?.usb && typeof candidate.usb === 'object' ? candidate.usb : {};
+      return autoReplyMemoryPart(candidate?.vid || candidateUsb.vid) === vid
+        && autoReplyMemoryPart(candidate?.pid || candidateUsb.pid) === pid
+        && autoReplyMemoryPart(candidate?.friendly_name || candidate?.product || candidate?.displayName || candidate?.description) === model
+        && autoReplyMemoryPart(candidate?.role || candidateUsb.role) === role;
+    }).length;
+    if (sameModel <= 1) {
+      return `serial-model:${vid}:${pid}:${model}:${role}`;
+    }
+  }
+  return `serial-port:${port}`;
+}
+
+function autoReplySanitizeMemory(value) {
+  const out = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) { return out; }
+  let count = 0;
+  for (const [rawKey, rawScope] of Object.entries(value)) {
+    const key = String(rawKey || '').trim().slice(0, 240);
+    if (!key || !rawScope || typeof rawScope !== 'object' || Array.isArray(rawScope)) { continue; }
+    const scope = {};
+    for (const [rawRuleId, rawEntry] of Object.entries(rawScope)) {
+      const ruleId = String(rawRuleId || '').trim().slice(0, 80);
+      if (!ruleId || !rawEntry || typeof rawEntry !== 'object') { continue; }
+      const replyId = String(rawEntry.replyId || '').trim().slice(0, 80);
+      if (!replyId) { continue; }
+      scope[ruleId] = {
+        replyId,
+        updatedAt: Math.max(0, Number(rawEntry.updatedAt) || 0),
+      };
+      count += 1;
+      if (count >= AUTO_REPLY_MAX_MEMORY_ENTRIES) { break; }
+    }
+    if (Object.keys(scope).length) { out[key] = scope; }
+    if (count >= AUTO_REPLY_MAX_MEMORY_ENTRIES) { break; }
+  }
+  return out;
+}
+
+function autoReplyPruneMemory() {
+  const entries = [];
+  for (const [key, scope] of Object.entries(state.autoReply.memory || {})) {
+    for (const [ruleId, entry] of Object.entries(scope || {})) {
+      entries.push({ key, ruleId, entry });
+    }
+  }
+  if (entries.length <= AUTO_REPLY_MAX_MEMORY_ENTRIES) { return; }
+  entries.sort((a, b) => Number(b.entry.updatedAt || 0) - Number(a.entry.updatedAt || 0));
+  const next = {};
+  for (const { key, ruleId, entry } of entries.slice(0, AUTO_REPLY_MAX_MEMORY_ENTRIES)) {
+    if (!next[key]) { next[key] = {}; }
+    next[key][ruleId] = entry;
+  }
+  state.autoReply.memory = next;
+}
+
+function autoReplyRememberChoice(sessionId, rule, reply) {
+  if (!rule || !reply) { return; }
+  const key = autoReplyMemoryKey(sessionId);
+  if (!key) { return; }
+  if (!state.autoReply.memory[key]) { state.autoReply.memory[key] = {}; }
+  state.autoReply.memory[key][rule.id] = {
+    replyId: reply.id,
+    updatedAt: Date.now(),
+  };
+  autoReplyPruneMemory();
+  void saveProfile();
+}
+
+function autoReplyRememberedIndex(sessionId, rule, replies) {
+  const key = autoReplyMemoryKey(sessionId);
+  const remembered = key ? state.autoReply.memory?.[key]?.[rule.id]?.replyId : '';
+  if (!remembered) { return 0; }
+  const index = replies.findIndex((reply) => reply.id === remembered);
+  return index >= 0 ? index : 0;
+}
+
+function autoReplyForgetRuleMemory(ruleId) {
+  let changed = false;
+  for (const [key, scope] of Object.entries(state.autoReply.memory || {})) {
+    if (!scope || !Object.prototype.hasOwnProperty.call(scope, ruleId)) { continue; }
+    delete scope[ruleId];
+    changed = true;
+    if (!Object.keys(scope).length) { delete state.autoReply.memory[key]; }
+  }
+  return changed;
 }
 
 function autoReplyWantsFeed() {
@@ -9701,12 +9882,18 @@ function autoReplyResetLine() {
   state.autoReply.fired = new Set();
 }
 
+function autoReplyResetRetryState() {
+  state.autoReply.lastAttempt = null;
+  state.autoReply.retries.clear();
+}
+
 function autoReplyResetStream(sessionId = '') {
   autoReplyCancelTimers();
   // A hint belongs to the stream it was drawn on. Clearing it here also covers
   // the switch-off and rule-change paths, which both reset the stream.
   autoReplyDismissPending();
   autoReplyResetLine();
+  autoReplyResetRetryState();
   state.autoReply.echoes.clear();
   state.autoReply.feedSession = sessionId;
 }
@@ -9768,34 +9955,130 @@ function autoReplyFeedRaw(rawText) {
 
 // Scans one line, top rule first. One response per line: two rules answering
 // the same prompt would interleave their keystrokes at the device.
+function autoReplyRetryKey(memoryKey, ruleId) {
+  return `${memoryKey}\u0000${ruleId}`;
+}
+
+function autoReplyObserveAttempt(line) {
+  const attempt = state.autoReply.lastAttempt;
+  if (!attempt) { return; }
+  const now = Date.now();
+  if (now - attempt.at > AUTO_REPLY_RETRY_WINDOW_MS) {
+    state.autoReply.lastAttempt = null;
+    state.autoReply.retries.clear();
+    return;
+  }
+  if (AUTO_REPLY_SUCCESS_PATTERN.test(line)) {
+    state.autoReply.retries.delete(autoReplyRetryKey(attempt.memoryKey, attempt.ruleId));
+    state.autoReply.lastAttempt = null;
+    return;
+  }
+  if (!AUTO_REPLY_FAILURE_PATTERN.test(line)) { return; }
+  const retryKey = autoReplyRetryKey(attempt.memoryKey, attempt.ruleId);
+  let retry = state.autoReply.retries.get(retryKey);
+  if (!retry) {
+    retry = { triedIds: new Set(), failedAt: now };
+    state.autoReply.retries.set(retryKey, retry);
+  }
+  retry.triedIds.add(attempt.reply.id);
+  retry.failedAt = now;
+}
+
+function autoReplyRetryFor(rule, replies, line, sessionId) {
+  // A single reply has no alternative to rotate to; repeated prompts keep
+  // using it, including for devices that ask the same password more than once.
+  if (replies.length < 2) { return null; }
+  const memoryKey = autoReplyMemoryKey(sessionId);
+  if (!memoryKey) { return null; }
+  const retryKey = autoReplyRetryKey(memoryKey, rule.id);
+  let retry = state.autoReply.retries.get(retryKey);
+  const now = Date.now();
+  if (retry && now - retry.failedAt > AUTO_REPLY_RETRY_WINDOW_MS) {
+    state.autoReply.retries.delete(retryKey);
+    retry = null;
+  }
+  const attempt = state.autoReply.lastAttempt;
+  if (!retry && attempt
+      && attempt.memoryKey === memoryKey
+      && attempt.ruleId === rule.id
+      && now - attempt.at <= AUTO_REPLY_REPEAT_PROMPT_WINDOW_MS
+      && String(attempt.line || '').trim() === String(line || '').trim()) {
+    retry = { triedIds: new Set([attempt.reply.id]), failedAt: now };
+    state.autoReply.retries.set(retryKey, retry);
+  }
+  return retry ? { key: retryKey, state: retry, memoryKey } : null;
+}
+
+// Chooses the reply for an armed rule. The remembered choice wins. After a
+// failure, or an immediate repeat of the same prompt, the next untried choice
+// is used. Once every choice has failed, automatic sending stops rather than
+// cycling forever.
+function autoReplyAutoChoice(rule, replies, line, sessionId) {
+  let retry = autoReplyRetryFor(rule, replies, line, sessionId);
+  let index = autoReplyRememberedIndex(sessionId, rule, replies);
+  if (retry) {
+    const tried = retry.state.triedIds;
+    let found = -1;
+    for (let offset = 1; offset <= replies.length; offset += 1) {
+      const candidate = (index + offset) % replies.length;
+      if (!tried.has(replies[candidate].id)) { found = candidate; break; }
+    }
+    if (found < 0) {
+      state.autoReply.retries.delete(retry.key);
+      state.autoReply.lastAttempt = null;
+      appendTerminal(`[auto-reply] Every reply choice failed for "${rule.pattern}". Automatic sending stopped.`);
+      return null;
+    }
+    index = found;
+    retry.state.triedIds.add(replies[index].id);
+    retry.state.failedAt = Date.now();
+  } else {
+    const memoryKey = autoReplyMemoryKey(sessionId);
+    if (!memoryKey) { return null; }
+    retry = { key: autoReplyRetryKey(memoryKey, rule.id), state: { triedIds: new Set(), failedAt: 0 }, memoryKey };
+  }
+  const reply = replies[index];
+  state.autoReply.lastAttempt = {
+    memoryKey: retry.memoryKey,
+    ruleId: rule.id,
+    reply,
+    line: String(line || ''),
+    at: Date.now(),
+  };
+  return reply;
+}
+
 function autoReplyConsiderLine(line, fired) {
   if (!line) { return; }
   if (autoReplyIsEcho(line)) { return; }
+  autoReplyObserveAttempt(line);
   for (const rule of state.autoReply.rules) {
     if (rule.enabled === false) { continue; }
     if (!String(rule.pattern || '').trim()) { continue; }
     if (fired.has(rule.id)) { continue; }
     if (!autoReplyRuleMatches(rule, line)) { continue; }
-    const response = autoReplyDecodeResponse(rule.response);
-    if (!response) { continue; }
+    const replies = autoReplyRuleReplies(rule);
+    if (!replies.length) { continue; }
     fired.add(rule.id);
-    autoReplyDispatch(rule, response, line);
+    autoReplyDispatch(rule, replies, line);
     return;
   }
 }
 
-function autoReplyDispatch(rule, response, line) {
+function autoReplyDispatch(rule, replies, line) {
   const sessionId = state.sessionId || '';
   // The default: show what would be sent and wait. Nothing reaches the device
   // until the user presses Enter in the terminal. A rule armed with autoSend
   // skips the confirmation and is the only path that types unreviewed.
   if (rule.autoSend !== true) {
-    autoReplyWaitForEnter(rule, response, line, sessionId);
+    autoReplyWaitForEnter(rule, replies, line, sessionId);
     return;
   }
+  const reply = autoReplyAutoChoice(rule, replies, line, sessionId);
+  if (!reply) { return; }
   const delay = autoReplyClampDelay(rule.delayMs);
   if (delay <= 0) {
-    void autoReplySend(rule, response, sessionId);
+    void autoReplySend(rule, reply, sessionId);
     return;
   }
   const timer = setTimeout(() => {
@@ -9806,13 +10089,15 @@ function autoReplyDispatch(rule, response, line) {
     // belongs to the stream that matched it.
     if (!state.autoReply.enabled) { return; }
     if ((state.sessionId || '') !== sessionId) { return; }
-    void autoReplySend(rule, response, sessionId);
+    void autoReplySend(rule, reply, sessionId);
   }, delay);
   state.autoReply.timers.add(timer);
 }
 
-async function autoReplySend(rule, response, sessionId) {
+async function autoReplySend(rule, reply, sessionId) {
+  const response = autoReplyDecodeResponse(reply?.response);
   if (!response) { return; }
+  autoReplyRememberChoice(sessionId, rule, reply);
   rule.sends = (rule.sends || 0) + 1;
   state.autoReply.sent += 1;
   state.autoReply.lastFire = {
@@ -9848,14 +10133,30 @@ function autoReplyHintText(response) {
     .replace(/[\x00-\x1f\x7f]/g, '');
 }
 
+function autoReplyPendingReply(pending) {
+  if (!pending) { return null; }
+  const replies = Array.isArray(pending.replies) ? pending.replies : [];
+  if (replies.length) {
+    const index = Math.max(0, Math.min(replies.length - 1, Number(pending.selectedIndex) || 0));
+    return replies[index] || null;
+  }
+  return pending.response
+    ? autoReplySeedReply({ id: pending.replyId, response: pending.response })
+    : null;
+}
+
 function autoReplyHintMarkup(pending) {
-  const body = autoReplyHintText(pending.response) || '(Enter)';
-  // `login:  [auto reply]----> root`. The line stays a prompt: the prompt is
+  const reply = autoReplyPendingReply(pending);
+  const body = autoReplyHintText(reply?.response) || '(Enter)';
+  const count = Array.isArray(pending.replies) && pending.replies.length > 1
+    ? ` ${Math.max(0, Number(pending.selectedIndex) || 0) + 1}/${pending.replies.length}`
+    : '';
+  // `login:  [auto reply 2/3]----> root`. The line stays a prompt: the prompt is
   // still the leftmost thing on it and the offered reply sits where the caret
   // would be after typing it. The keys are not spelled out here -- a login
   // prompt already shares this line, and the notice in the panel beside the
   // terminal names them.
-  return `\x1b[2m[auto reply]---->\x1b[0m \x1b[36m${body}\x1b[0m`;
+  return `\x1b[2m[auto reply${count}]---->\x1b[0m \x1b[36m${body}\x1b[0m`;
 }
 
 // Draws the hint after the unfinished prompt. The terminal's raw write is used
@@ -9907,22 +10208,40 @@ function autoReplyRedrawLineOn(term, line, timestampPrefix = '') {
   autoReplyTerminalWrite(term, `\x1b[2m${timestampPrefix}${visible}\x1b[0m`);
 }
 
-function autoReplyWaitForEnter(rule, response, line, sessionId) {
-  if (!sessionId) { return; }
+function autoReplyWaitForEnter(rule, replies, line, sessionId) {
+  if (!sessionId || !replies.length) { return; }
   // Replacing a hint erases the old one first, or the terminal accumulates one
   // stale line per prompt.
   autoReplyDismissPending();
+  const selectedIndex = autoReplyRememberedIndex(sessionId, rule, replies);
   const pending = {
     ruleId: rule.id,
     pattern: rule.pattern,
     line: String(line || ''),
-    response,
+    replies: replies.map((reply) => ({ ...reply })),
+    selectedIndex,
+    response: replies[selectedIndex].response,
+    replyId: replies[selectedIndex].id,
     sessionId,
     rendered: false,
   };
   state.autoReply.pending = pending;
   autoReplyDrawHint(pending);
   autoReplyRenderPending();
+}
+
+function autoReplyCyclePending(delta) {
+  const pending = state.autoReply.pending;
+  const replies = Array.isArray(pending?.replies) ? pending.replies : [];
+  if (!pending || replies.length < 2) { return false; }
+  const current = Math.max(0, Math.min(replies.length - 1, Number(pending.selectedIndex) || 0));
+  pending.selectedIndex = (current + delta + replies.length) % replies.length;
+  pending.response = replies[pending.selectedIndex].response;
+  pending.replyId = replies[pending.selectedIndex].id;
+  autoReplyEraseHint(pending);
+  autoReplyDrawHint(pending);
+  autoReplyRenderPending();
+  return true;
 }
 
 // Only printable text is redrawn: a stray escape or control byte in a device
@@ -9950,6 +10269,18 @@ function autoReplyHandlePendingKey(data) {
   if (!pending) { return false; }
   const text = String(data || '');
   if (!text) { return false; }
+  // xterm sends arrows in application-cursor mode as ESC O A/B and in normal
+  // mode as ESC [ A/B. Both are local candidate changes while a hint is shown.
+  if (text === '\x1b[A' || text === '\x1bOA') {
+    if (autoReplyCyclePending(-1)) { return true; }
+    autoReplyDismissPending();
+    return false;
+  }
+  if (text === '\x1b[B' || text === '\x1bOB') {
+    if (autoReplyCyclePending(1)) { return true; }
+    autoReplyDismissPending();
+    return false;
+  }
   if (text === '\r' || text === '\n') {
     void autoReplyConfirmPending();
     return true;
@@ -9966,28 +10297,29 @@ async function autoReplyConfirmPending() {
   const pending = state.autoReply.pending;
   if (!pending) { return; }
   const rule = state.autoReply.rules.find((item) => item.id === pending.ruleId);
+  const reply = autoReplyPendingReply(pending);
   const sessionId = state.sessionId || '';
   state.autoReply.pending = null;
   autoReplyEraseHint(pending);
   autoReplyRenderPending();
-  if (!rule || rule.enabled === false) { return; }
+  if (!rule || rule.enabled === false || !reply) { return; }
   if (sessionId !== pending.sessionId) { return; }
   // The delay belongs to the rule, not to the confirmation: a user who armed a
   // rule with a delay gets the same pause before the bytes go out.
-  autoReplyDispatchConfirmed(rule, pending.response, sessionId);
+  autoReplyDispatchConfirmed(rule, reply, sessionId);
 }
 
-function autoReplyDispatchConfirmed(rule, response, sessionId) {
+function autoReplyDispatchConfirmed(rule, reply, sessionId) {
   const delay = autoReplyClampDelay(rule.delayMs);
   if (delay <= 0) {
-    void autoReplySend(rule, response, sessionId);
+    void autoReplySend(rule, reply, sessionId);
     return;
   }
   const timer = setTimeout(() => {
     if (!state.autoReply.timers.has(timer)) { return; }
     state.autoReply.timers.delete(timer);
     if ((state.sessionId || '') !== sessionId) { return; }
-    void autoReplySend(rule, response, sessionId);
+    void autoReplySend(rule, reply, sessionId);
   }, delay);
   state.autoReply.timers.add(timer);
 }
@@ -10005,7 +10337,11 @@ function autoReplyRenderPending() {
       continue;
     }
     el.classList.remove('hidden');
-    el.textContent = `[auto reply] ${pending.pattern} ----> Enter to send · Esc to cancel`;
+    const replies = Array.isArray(pending.replies) ? pending.replies : [];
+    const choice = replies.length > 1
+      ? ` ${Math.max(0, Number(pending.selectedIndex) || 0) + 1}/${replies.length} · Up/Down to switch`
+      : '';
+    el.textContent = `[auto reply] ${pending.pattern}${choice} ----> Enter to send · Esc to cancel`;
   }
 }
 
@@ -10061,17 +10397,22 @@ function autoReplyResetEditor() {
   els.autoReplyEditorError?.classList.add('hidden');
 }
 
+function autoReplyEditorReplyValue(response) {
+  const text = String(response == null ? '' : response);
+  if (!autoReplyDecodeResponse(text).endsWith('\r')) { return text; }
+  return /\\[nr]$/.test(text) ? text.slice(0, -2) : text.slice(0, -1);
+}
+
 function autoReplyEditRule(id) {
   const rule = state.autoReply.rules.find((item) => item.id === id);
   if (!rule) { return; }
   autoReplyOpenSettings();
   autoReplyResetEditor();
   state.autoReply.editingRuleId = id;
-  let response = rule.response;
-  const pressEnter = autoReplyDecodeResponse(response).endsWith('\r');
-  if (pressEnter) {
-    response = /\\[nr]$/.test(response) ? response.slice(0, -2) : response.slice(0, -1);
-  }
+  const replies = autoReplyRuleReplies(rule);
+  const pressEnter = replies.length > 0
+    && replies.every((reply) => autoReplyDecodeResponse(reply.response).endsWith('\r'));
+  const response = replies.map((reply) => autoReplyEditorReplyValue(reply.response)).join('\n');
   if (els.autoReplyPatternInput) { els.autoReplyPatternInput.value = rule.pattern; }
   if (els.autoReplyResponseInput) { els.autoReplyResponseInput.value = response; }
   if (els.autoReplyPressEnter) { els.autoReplyPressEnter.checked = pressEnter; }
@@ -10093,16 +10434,20 @@ function autoReplyEditorError(message) {
 
 function autoReplyAddRule() {
   const pattern = String(els.autoReplyPatternInput?.value || '').trim();
-  let response = String(els.autoReplyResponseInput?.value || '');
-  if (els.autoReplyPressEnter?.checked === true && !autoReplyDecodeResponse(response).endsWith('\r')) {
-    response += '\\n';
-  }
+  const pressEnter = els.autoReplyPressEnter?.checked === true;
+  const responseValue = String(els.autoReplyResponseInput?.value || '');
+  const choices = responseValue.split(/\r?\n/).filter((response) => response.length > 0);
+  if (!choices.length && pressEnter) { choices.push(''); }
   if (!pattern) {
     autoReplyEditorError('A rule needs a pattern.');
     return;
   }
-  if (!autoReplyDecodeResponse(response)) {
-    autoReplyEditorError('An empty response needs Press Enter enabled, or text to send.');
+  if (!choices.length) {
+    autoReplyEditorError('An empty response needs Press Enter enabled, or at least one reply choice.');
+    return;
+  }
+  if (choices.length > AUTO_REPLY_MAX_REPLIES) {
+    autoReplyEditorError(`Reply limit reached (${AUTO_REPLY_MAX_REPLIES}).`);
     return;
   }
   const isRegex = els.autoReplyIsRegex?.checked === true;
@@ -10119,18 +10464,36 @@ function autoReplyAddRule() {
     autoReplyEditorError(`Rule limit reached (${AUTO_REPLY_MAX_RULES}).`);
     return;
   }
+  const prior = existing ? autoReplyRuleReplies(existing) : [];
+  const priorByValue = new Map();
+  for (const reply of prior) {
+    const value = autoReplyEditorReplyValue(reply.response);
+    if (!priorByValue.has(value)) { priorByValue.set(value, []); }
+    priorByValue.get(value).push(reply.id);
+  }
+  const replies = choices.map((choice) => {
+    let response = choice;
+    if (pressEnter && !autoReplyDecodeResponse(response).endsWith('\r')) {
+      response += '\\n';
+    }
+    const previousId = priorByValue.get(choice)?.shift();
+    return autoReplySeedReply({ id: previousId, response });
+  });
   const definition = {
+    id: existing?.id || undefined,
     pattern,
-    response,
+    replies,
+    response: replies[0]?.response || '',
     isRegex,
     caseSensitive: els.autoReplyCaseSensitive?.checked === true,
     delayMs: autoReplyClampDelay(els.autoReplyDelayInput?.value),
+    enabled: existing ? existing.enabled !== false : true,
     // Off unless ticked: a new rule waits for Enter, and only a rule the user
     // has deliberately armed types into the device on its own.
     autoSend: els.autoReplyAutoSend?.checked === true,
   };
   if (existing) {
-    Object.assign(existing, definition);
+    Object.assign(existing, autoReplySeedRule(definition));
   } else {
     state.autoReply.rules.push(autoReplySeedRule(definition));
   }
@@ -10145,6 +10508,7 @@ function autoReplyRemoveRule(id) {
   const before = state.autoReply.rules.length;
   state.autoReply.rules = state.autoReply.rules.filter((rule) => rule.id !== id);
   if (state.autoReply.rules.length === before) { return; }
+  autoReplyForgetRuleMemory(id);
   autoReplyResetStream(state.sessionId || '');
   if (state.autoReply.editingRuleId === id) { autoReplyResetEditor(); }
   autoReplyRenderRules();
@@ -10163,13 +10527,14 @@ function autoReplySetRuleEnabled(id, enabled) {
 }
 
 function autoReplyClearAll() {
-  if (!state.autoReply.rules.length) { return; }
+  if (!state.autoReply.rules.length && !Object.keys(state.autoReply.memory || {}).length) { return; }
   autoReplyResetStream(state.sessionId || '');
   autoReplyResetEditor();
   state.autoReply.rules = [];
   state.autoReply.sent = 0;
   state.autoReply.lastFire = null;
   state.autoReply.echoes.clear();
+  state.autoReply.memory = {};
   autoReplyRenderRules();
   autoReplyRenderStats();
   autoReplyRenderLast();
@@ -10179,6 +10544,7 @@ function autoReplyClearAll() {
 function autoReplyLoadDefaults() {
   autoReplyResetStream(state.sessionId || '');
   autoReplyResetEditor();
+  state.autoReply.memory = {};
   state.autoReply.rules = AUTO_REPLY_DEFAULT_RULES.map(autoReplySeedRule);
   autoReplyRenderRules();
   autoReplyRenderStats();
@@ -10187,18 +10553,19 @@ function autoReplyLoadDefaults() {
 }
 
 function autoReplyEscapedResponse(rule) {
-  const response = autoReplyDecodeResponse(rule.response);
-  if (!response) { return '(not set)'; }
-  return response
+  const values = autoReplyRuleReplies(rule).map((reply) => autoReplyDecodeResponse(reply.response)
     .replace(/\r/g, '\\n')
-    .replace(/\t/g, '\\t');
+    .replace(/\t/g, '\\t'));
+  if (!values.length) { return '(not set)'; }
+  return values.join(' | ');
 }
 
 function autoReplyRenderRules() {
   const rules = state.autoReply.rules;
   const markup = rules.length ? rules.map((rule) => {
     const response = autoReplyEscapedResponse(rule);
-    const meta = [rule.autoSend === true ? 'auto' : 'ask', rule.delayMs > 0 ? `${rule.delayMs}ms` : '', `${rule.sends || 0}`]
+    const replyCount = autoReplyRuleReplies(rule).length;
+    const meta = [replyCount > 1 ? `${replyCount} replies` : '', rule.autoSend === true ? 'auto' : 'ask', rule.delayMs > 0 ? `${rule.delayMs}ms` : '', `${rule.sends || 0}`]
       .filter(Boolean).join(' · ');
     return `<div class="auto-reply-rule${rule.enabled === false ? ' is-off' : ''}" data-rule-id="${escapeHtml(rule.id)}">
       <input type="checkbox" class="auto-reply-rule-toggle" data-rule-id="${escapeHtml(rule.id)}"${rule.enabled === false ? '' : ' checked'} title="Enable this rule">
@@ -10471,6 +10838,7 @@ function applyAppSettings(settingsProfile) {
   }
   autoReplyResetStream(state.sessionId || '');
   autoReplyResetEditor();
+  state.autoReply.memory = autoReplySanitizeMemory(settingsProfile?.autoReplyMemory);
   if (Array.isArray(settingsProfile?.autoReplyRules)) {
     state.autoReply.rules = settingsProfile.autoReplyRules.map(autoReplySeedRule);
   }
@@ -10553,15 +10921,23 @@ function readAppSettings() {
       caseSensitive: kw.caseSensitive,
     })),
     autoReplyEnabled: state.autoReply.enabled,
-    autoReplyRules: state.autoReply.rules.map(rule => ({
-      pattern: rule.pattern,
-      response: rule.response,
-      isRegex: rule.isRegex === true,
-      caseSensitive: rule.caseSensitive === true,
-      delayMs: autoReplyClampDelay(rule.delayMs),
-      enabled: rule.enabled !== false,
-      autoSend: rule.autoSend === true,
-    })),
+    autoReplyRules: state.autoReply.rules.map(rule => {
+      const replies = autoReplyRuleReplies(rule);
+      return {
+        id: rule.id,
+        pattern: rule.pattern,
+        response: replies[0]?.response || '',
+        replies: replies.map(reply => ({ id: reply.id, response: reply.response })),
+        isRegex: rule.isRegex === true,
+        caseSensitive: rule.caseSensitive === true,
+        delayMs: autoReplyClampDelay(rule.delayMs),
+        enabled: rule.enabled !== false,
+        autoSend: rule.autoSend === true,
+      };
+    }),
+    ...(Object.keys(state.autoReply.memory || {}).length
+      ? { autoReplyMemory: autoReplySanitizeMemory(state.autoReply.memory) }
+      : {}),
   };
 }
 
@@ -12326,32 +12702,6 @@ async function exportVisibleConsole() {
     appendTerminal(`[app] export ${tab} log failed: ${error.message}`);
     downloadTextFile(exportedContent, `probex-${tab}-${timeStampForFile()}.log`, 'text/plain;charset=utf-8');
     appendTerminal(`[app] fallback export completed via browser download.`);
-  }
-}
-
-async function exportAiPrompt() {
-  setBusy(true, 'Exporting AI prompt');
-  const context = getEffectiveTerminalContext();
-  try {
-    const payload = await requestJson('/api/analysis/build-prompt', {
-      method: 'POST',
-      body: {
-        sessionId: state.sessionId || 'adhoc',
-        logText: context.text,
-        metadata: {
-          port: resolveSerialNameForExport(),
-          baudrate: state.serialConfig.baudrate,
-          range: context.range || undefined,
-          ranges: context.ranges || undefined,
-        },
-      },
-    });
-    downloadTextFile(payload.prompt || '', `probex-prompt-${timeStampForFile()}.md`, 'text/markdown;charset=utf-8');
-    appendAiTrace(`[ai] prompt exported (${payload.lineCount} lines)`);
-  } catch (error) {
-    appendTerminal(`[app] export prompt failed: ${error.message}`);
-  } finally {
-    setBusy(false);
   }
 }
 
@@ -15384,6 +15734,10 @@ function iperfElements() {
 
 function bindIperfUi() {
   els.iperfStatusBtn?.addEventListener('click', () => void refreshIperfStatus());
+  els.iperfEnvToggle?.addEventListener('click', () => {
+    const iperf = iperfState();
+    setIperfEnvExpanded(!iperf.envExpanded, true, true);
+  });
   els.iperfSetupToggle?.addEventListener('click', () => setIperfSetupCollapsed(!iperfState().setupCollapsed));
   els.iperfRunbarStop?.addEventListener('click', () => stopIperfTest());
   els.iperfGetBtn?.addEventListener('click', () => void startIperfInstall(''));
@@ -15463,6 +15817,8 @@ function iperfState() {
     statusChecked: false,
     available: false,
     status: null,
+    envExpanded: true,
+    envUserExpanded: false,
     running: false,
     controller: null,
     lastAnalysis: null,
@@ -15563,6 +15919,7 @@ function clearIperfRunbarVitals() {
 async function refreshIperfStatus() {
   const iperf = iperfState();
   setIperfStatus('Checking iperf3…', 'muted');
+  setIperfEnvExpanded(true, false);
   setIperfEnv('pending', 'Checking iperf3…');
   try {
     const status = await requestJson('/api/iperf/status');
@@ -15601,9 +15958,23 @@ function setIperfEnv(level, detail, tone) {
     els.iperfEnv.classList.toggle('is-warn', level === 'warn' || tone === 'warn');
     els.iperfEnv.classList.toggle('is-error', level === 'error');
   }
+  if (level !== 'ok' || tone === 'warn') setIperfEnvExpanded(true, false);
   if (els.iperfEnvDetail) {
     els.iperfEnvDetail.textContent = String(detail || '');
     els.iperfEnvDetail.title = String(detail || '');
+  }
+}
+
+function setIperfEnvExpanded(expanded, canToggle = true, userInitiated = false) {
+  const iperf = iperfState();
+  const on = Boolean(expanded);
+  iperf.envExpanded = on;
+  if (userInitiated) iperf.envUserExpanded = on;
+  els.iperfEnv?.classList.toggle('is-collapsed', !on);
+  if (els.iperfEnvToggle) {
+    els.iperfEnvToggle.classList.toggle('hidden', !canToggle);
+    els.iperfEnvToggle.setAttribute('aria-expanded', String(on));
+    els.iperfEnvToggle.textContent = on ? 'Hide details' : 'Details';
   }
 }
 
@@ -15652,6 +16023,20 @@ function restoreIperfForm() {
 
 function renderIperfEnvironment(status) {
   const iperf = iperfState();
+  const versionText = status.versionInfo?.text || status.version || '';
+  const versionShort = versionText.split(/\s+\(/)[0];
+  const source = {
+    managed: ' · managed',
+    local: ' · local',
+    env: ' · environment',
+  }[status.source] || '';
+  if (els.iperfEnvSummary) {
+    els.iperfEnvSummary.textContent = status.available
+      ? `${versionShort || 'iperf3'} · Ready${source}`
+      : 'iperf3 · unavailable';
+  }
+  const collapsible = status.available === true && status.versionInfo?.recommended !== false;
+  setIperfEnvExpanded(collapsible ? Boolean(iperf.envUserExpanded) : true, collapsible);
   // The helper tools are what the endpoint choices depend on: ssh for a remote
   // endpoint, adb for a device endpoint. Saying which is missing is more useful
   // than disabling the control with no explanation.
@@ -16034,7 +16419,7 @@ function startIperfRun(body) {
   setIperfRunbarPath(body);
   setIperfSetupCollapsed(true);
   setIperfPhase('starting', body.mode === 'server' ? 'Starting server…' : `Connecting to ${body.host}:${body.port}…`);
-  renderIperfEmptyResult('Test running…');
+  renderIperfEmptyResult('', { live: true });
   if (els.iperfResultMeta) els.iperfResultMeta.textContent = 'Starting…';
   showIperfProgress(0, body.mode === 'server' ? 'Waiting for the peer…' : 'Connecting…');
   clearIperfConsole('');
@@ -16095,8 +16480,8 @@ function startIperfRun(body) {
         return;
       }
       if (event === 'peer') {
-        if (data?.remoteHost && els.iperfResultMeta) {
-          els.iperfResultMeta.textContent = `Connected to ${data.remoteHost}${data.protocol ? ` · ${data.protocol}` : ''}`;
+        if (data?.remoteHost && els.iperfConsoleMeta) {
+          els.iperfConsoleMeta.textContent = `Connected to ${data.remoteHost}${data.protocol ? ` · ${data.protocol}` : ''}`;
         }
         // `peer` comes from iperf3's test_start record: both ends completed the
         // control handshake. That is the point where traffic can be counted.
@@ -16176,8 +16561,12 @@ function finishIperfRun(token, kind, data, message) {
   if (kind === 'stopped') {
     if (!partial) {
       // Keep the live chart if intervals arrived; otherwise say plainly.
-      if (iperf.liveSeries.length) setIperfChartData(iperf.liveSeries, { live: false });
-      else renderIperfEmptyResult('Stopped before iperf3 reported a result.');
+      if (iperf.liveSeries.length) {
+        if (els.iperfChartTitle) els.iperfChartTitle.textContent = 'Throughput per interval · stopped';
+        setIperfChartData(iperf.liveSeries, { live: false });
+      } else {
+        renderIperfEmptyResult('Stopped before iperf3 reported a result.');
+      }
     }
     if (els.iperfResultMeta) els.iperfResultMeta.textContent = partial ? 'Stopped · partial result' : 'Stopped';
     setIperfPhase('idle', partial ? 'Stopped · partial result kept' : 'Stopped', '');
@@ -16284,11 +16673,20 @@ function iperfLiveStats(points) {
 
 // ── result rendering ─────────────────────────────────────────────────
 
-function renderIperfEmptyResult(message) {
+function setIperfResultLive(live) {
+  const on = Boolean(live);
+  els.iperfResultCard?.classList.toggle('is-live', on);
+  if (els.iperfLiveSummary) els.iperfLiveSummary.classList.toggle('hidden', !on || !state.iperf?.liveSeries?.length);
+}
+
+function renderIperfEmptyResult(message, options = {}) {
+  setIperfResultLive(options.live);
   if (els.iperfSummary) els.iperfSummary.textContent = message;
   if (els.iperfFlows) els.iperfFlows.classList.add('hidden');
   if (els.iperfFindings) els.iperfFindings.innerHTML = '';
   if (els.iperfChartBlock) els.iperfChartBlock.classList.add('hidden');
+  if (els.iperfLiveSummary) els.iperfLiveSummary.classList.add('hidden');
+  if (els.iperfChartTitle) els.iperfChartTitle.textContent = 'Throughput per interval';
   if (els.iperfResultMeta) els.iperfResultMeta.textContent = 'No test yet';
   setIperfReportActions(false);
 }
@@ -16300,8 +16698,10 @@ function renderIperfLiveSummary(series, count) {
   const dataPath = iperf.lastPath || iperfDataPathFromForm();
   const stats = iperfLiveStats(iperf.liveSeries || [series]);
   const bidirectional = !last.combined && (stats.avgForward > 0 && stats.avgBackward > 0);
-  if (els.iperfSummary) {
-    els.iperfSummary.innerHTML = [
+  setIperfResultLive(true);
+  if (els.iperfLiveSummary) {
+    els.iperfLiveSummary.classList.remove('hidden');
+    els.iperfLiveSummary.innerHTML = [
       '<div class="iperf-kpi-row">',
       iperfKpi('Now', formatIperfBits(total), { headline: true, sub: `${formatIperfSeconds(stats.elapsed)} · ${count} interval${count === 1 ? '' : 's'}` }),
       iperfKpi('Average', formatIperfBits(stats.avg), {
@@ -16317,9 +16717,12 @@ function renderIperfLiveSummary(series, count) {
   if (els.iperfFlows) {
     els.iperfFlows.classList.add('hidden');
   }
+  if (els.iperfChartTitle) {
+    els.iperfChartTitle.textContent = `Live throughput · ${count} interval${count === 1 ? '' : 's'}`;
+  }
   if (els.iperfResultMeta) {
     const link = dataPath?.link ? ` · ${dataPath.link}` : '';
-    els.iperfResultMeta.textContent = `Running${link}`;
+    els.iperfResultMeta.textContent = `Final result after the test${link}`;
   }
 }
 
@@ -16330,6 +16733,9 @@ function renderIperfResult(payload) {
   iperf.lastReport = String(payload.report || '');
   iperf.lastPath = payload.path || iperf.lastPath || iperfDataPathFromForm();
   iperf.liveSeries = [];
+  setIperfResultLive(false);
+  if (els.iperfLiveSummary) els.iperfLiveSummary.classList.add('hidden');
+  if (els.iperfChartTitle) els.iperfChartTitle.textContent = 'Throughput per interval';
   const primary = analysis.primary || {};
   setIperfRunbarThroughput(primary.bitsPerSecond);
   const flows = analysis.directions || {};
@@ -16458,6 +16864,8 @@ function renderIperfFindings(findings) {
 
 function renderIperfError(message) {
   const iperf = iperfState();
+  setIperfResultLive(false);
+  if (els.iperfLiveSummary) els.iperfLiveSummary.classList.add('hidden');
   if (els.iperfSummary) {
     els.iperfSummary.innerHTML = `<div class="iperf-error">${escapeHtml(message)}</div>`;
   }
@@ -20725,7 +21133,7 @@ function hideLineContextMenu() {
 
 // Commits a one-line range, replacing whatever was selected: this is the way to
 // start a fresh selection (shift-click then extends it) and to hand a single
-// line to Copy / Export AI Prompt.
+// line to Copy or Export.
 function selectSingleLine(lineNo) {
   const max = terminalLineCount();
   if (!max) {
@@ -21661,7 +22069,6 @@ function getPaletteCommands() {
     // ── Data / Analysis ───────────────────────────────────────────────────
     { id: 'capture', title: 'Start / Stop Capture', description: 'Record everything the active session receives to a .bin until stopped', action: () => void toggleActiveRecording() },
     { id: 'export-log', title: 'Export Terminal Log', description: 'Export terminal log to file', action: () => void exportTerminalLog() },
-    { id: 'export-ai', title: 'Export AI Prompt File', description: 'Download markdown prompt for external AI', action: () => void exportAiPrompt() },
     { id: 'scan', title: 'Scan Log for Failures', description: 'Run pattern matching analysis', shortcut: 'Ctrl+Shift+S', action: () => void scanCurrentLog() },
     { id: 'monitor-toggle', title: 'Toggle Log Monitor', description: 'Start/stop keyword monitoring', shortcut: 'Ctrl+Shift+M', action: () => logMonitorToggle() },
     { id: 'monitor-export', title: 'Export Monitor Report', description: 'Save monitor results as markdown', action: () => void logMonitorExport() },

@@ -101,9 +101,9 @@ test('a prompt with no trailing newline is answered, not waited on', (t) => {
   t.after(() => probe.cleanup());
 
   feed(probe, 'UniHALO login: ');
-  assert.equal(calls.length, 1, 'the unfinished tail must be matched');
-  assert.match(calls[0].url, /\/api\/serial\/sess_1\/send-raw$/);
-  assert.equal(Buffer.from(calls[0].body.base64, 'base64').toString('utf8'), 'root\r');
+  assert.equal(sendCalls(calls).length, 1, 'the unfinished tail must be matched');
+  assert.match(sendCalls(calls)[0].url, /\/api\/serial\/sess_1\/send-raw$/);
+  assert.equal(Buffer.from(sendCalls(calls)[0].body.base64, 'base64').toString('utf8'), 'root\r');
 });
 
 test('a prompt that arrives in pieces fires once', async (t) => {
@@ -114,11 +114,11 @@ test('a prompt that arrives in pieces fires once', async (t) => {
   t.after(() => probe.cleanup());
 
   feed(probe, 'UniHALO log');
-  assert.equal(calls.length, 0, 'half a pattern must not match');
+  assert.equal(sendCalls(calls).length, 0, 'half a pattern must not match');
   feed(probe, 'in: ');
-  assert.equal(calls.length, 1, 'the completing piece fires the rule');
+  assert.equal(sendCalls(calls).length, 1, 'the completing piece fires the rule');
   feed(probe, ' ');
-  assert.equal(calls.length, 1, 'growing the same line must not fire again');
+  assert.equal(sendCalls(calls).length, 1, 'growing the same line must not fire again');
   await delay(10);
 });
 
@@ -127,9 +127,9 @@ test('a line that completes later does not fire a second time', async (t) => {
   t.after(() => probe.cleanup());
 
   feed(probe, 'Password: ');
-  assert.equal(calls.length, 1);
+  assert.equal(sendCalls(calls).length, 1);
   feed(probe, '\r\nWelcome\r\n');
-  assert.equal(calls.length, 1, 'the completed line is the same line');
+  assert.equal(sendCalls(calls).length, 1, 'the completed line is the same line');
   await delay(10);
 });
 
@@ -152,9 +152,9 @@ test('an echo of the last response is not answered', async (t) => {
   t.after(() => probe.cleanup());
 
   feed(probe, 'root prompt ');
-  assert.equal(calls.length, 1);
+  assert.equal(sendCalls(calls).length, 1);
   feed(probe, '\r\nroot\r\n');
-  assert.equal(calls.length, 1, 'the device echoing the reply must not match the rule');
+  assert.equal(sendCalls(calls).length, 1, 'the device echoing the reply must not match the rule');
   await delay(10);
 });
 
@@ -167,7 +167,7 @@ test('an empty response never fires, but the global switch can be enabled before
   t.after(() => probe.cleanup());
 
   feed(probe, 'Password: ');
-  assert.equal(calls.length, 0, 'a rule with nothing to send stays silent');
+  assert.equal(sendCalls(calls).length, 0, 'a rule with nothing to send stays silent');
 
   probe.read('state.autoReply.enabled = false');
   probe.call('autoReplySetEnabled', true);
@@ -183,10 +183,10 @@ test('a disabled rule stays quiet while its neighbours still answer', (t) => {
   t.after(() => probe.cleanup());
 
   feed(probe, 'login: ');
-  assert.equal(calls.length, 0);
+  assert.equal(sendCalls(calls).length, 0);
   feed(probe, '\r\nPassword: ');
-  assert.equal(calls.length, 1);
-  assert.equal(Buffer.from(calls[0].body.base64, 'base64').toString('utf8'), 'pw\r');
+  assert.equal(sendCalls(calls).length, 1);
+  assert.equal(Buffer.from(sendCalls(calls)[0].body.base64, 'base64').toString('utf8'), 'pw\r');
 });
 
 test('with the master switch off nothing is watched', (t) => {
@@ -194,7 +194,7 @@ test('with the master switch off nothing is watched', (t) => {
   t.after(() => probe.cleanup());
 
   feed(probe, 'login: ');
-  assert.equal(calls.length, 0);
+  assert.equal(sendCalls(calls).length, 0);
   assert.equal(probe.read('state.autoReply.line'), '', 'an off feature must not assemble lines');
 });
 
@@ -205,12 +205,12 @@ test('regex rules match as written, and an invalid one is inert', (t) => {
   t.after(() => probe.cleanup());
 
   feed(probe, 'nope\r\n[42] password: ');
-  assert.equal(calls.length, 1);
+  assert.equal(sendCalls(calls).length, 1);
 
   probe.read('state.autoReply.rules = [{ pattern: "([", isRegex: true, response: "x\\\\n", enabled: true, autoSend: true }].map(autoReplySeedRule);');
   probe.read('state.autoReply.fired = new Set(); state.autoReply.line = ""');
   feed(probe, '([\r\n');
-  assert.equal(calls.length, 1, 'a malformed expression must not send on a guessed match');
+  assert.equal(sendCalls(calls).length, 1, 'a malformed expression must not send on a guessed match');
 });
 
 test('plain rules are case-insensitive unless the rule opts in', (t) => {
@@ -218,8 +218,8 @@ test('plain rules are case-insensitive unless the rule opts in', (t) => {
   t.after(() => probe.cleanup());
 
   feed(probe, 'press enter to continue');
-  assert.equal(calls.length, 1);
-  assert.equal(Buffer.from(calls[0].body.base64, 'base64').toString('utf8'), '\r');
+  assert.equal(sendCalls(calls).length, 1);
+  assert.equal(Buffer.from(sendCalls(calls)[0].body.base64, 'base64').toString('utf8'), '\r');
 });
 
 test('a delayed rule sends after its delay, and not if the switch is turned off', async (t) => {
@@ -241,20 +241,20 @@ test('a delayed rule sends after its delay, and not if the switch is turned off'
   probe.read('state.autoReply.enabled = true');
 
   probe.call('autoReplyFeedRaw', 'boot> ');
-  assert.equal(calls.length, 0, 'a delayed rule must not send immediately');
+  assert.equal(sendCalls(calls).length, 0, 'a delayed rule must not send immediately');
   assert.equal(timers.length, 1);
   assert.equal(timers[0].ms, 250);
 
   timers[0].fn();
-  assert.equal(calls.length, 1, 'the delayed send goes out when the timer fires');
-  assert.equal(Buffer.from(calls[0].body.base64, 'base64').toString('utf8'), 'go\r');
+  assert.equal(sendCalls(calls).length, 1, 'the delayed send goes out when the timer fires');
+  assert.equal(Buffer.from(sendCalls(calls)[0].body.base64, 'base64').toString('utf8'), 'go\r');
 
   // A second fire, then the switch goes off before its timer runs.
   probe.call('autoReplyFeedRaw', '\r\nboot> ');
   assert.equal(timers.length, 2);
   probe.read('state.autoReply.enabled = false');
   timers[1].fn();
-  assert.equal(calls.length, 1, 'a reply waiting out its delay must not outlive the switch');
+  assert.equal(sendCalls(calls).length, 1, 'a reply waiting out its delay must not outlive the switch');
 });
 
 test('a reply waiting out its delay does not follow the user to another session', (t) => {
@@ -275,7 +275,7 @@ test('a reply waiting out its delay does not follow the user to another session'
 
   probe.read('state.sessionId = "sess_2"');
   timers[0].fn();
-  assert.equal(calls.length, 0, 'the match belonged to sess_1, and sess_1 is not the active stream');
+  assert.equal(sendCalls(calls).length, 0, 'the match belonged to sess_1, and sess_1 is not the active stream');
 });
 
 test('closing the session resets its stream but preserves the global switch', (t) => {
@@ -312,10 +312,18 @@ test('rules round-trip through readAppSettings and applyAppSettings', async (t) 
   probe.read('state.autoReply.rules = [{ pattern: "login:", response: "root\\\\n", isRegex: false, caseSensitive: true, delayMs: 120, enabled: false }].map(autoReplySeedRule)');
 
   const settings = probe.call('readAppSettings');
-  assert.deepEqual(
-    JSON.parse(JSON.stringify(settings.autoReplyRules)),
-    [{ pattern: 'login:', response: 'root\\n', isRegex: false, caseSensitive: true, delayMs: 120, enabled: false, autoSend: false }],
-  );
+  const savedRule = JSON.parse(JSON.stringify(settings.autoReplyRules[0]));
+  assert.match(savedRule.id, /^ar_/);
+  assert.equal(savedRule.pattern, 'login:');
+  assert.equal(savedRule.response, 'root\\n');
+  assert.equal(savedRule.isRegex, false);
+  assert.equal(savedRule.caseSensitive, true);
+  assert.equal(savedRule.delayMs, 120);
+  assert.equal(savedRule.enabled, false);
+  assert.equal(savedRule.autoSend, false);
+  assert.equal(savedRule.replies.length, 1);
+  assert.match(savedRule.replies[0].id, /^arr_/);
+  assert.equal(savedRule.replies[0].response, 'root\\n');
   assert.equal(settings.autoReplyEnabled, false);
 
   probe.call('applyAppSettings', {
@@ -365,9 +373,9 @@ test('settings and sidebar share a persisted global switch, restored on a fresh 
   restored.read('state.sessionId = "new_session"');
   const sends = captureSends(restored);
   feed(restored, 'login: ');
-  assert.equal(sends.length, 0, 'a restored rule still waits for Enter');
+  assert.equal(sendCalls(sends).length, 0, 'a restored rule still waits for Enter');
   pressKey(restored, '\r');
-  assert.equal(sends.length, 1, 'a new session uses the restored global setting');
+  assert.equal(sendCalls(sends).length, 1, 'a new session uses the restored global setting');
 
   sidebar.checked = false;
   handlers['sidebar:change']();
@@ -392,11 +400,11 @@ test('switching away and back discards delayed replies and stream-local echo sta
   probe.call('activateSessionTerminal', 'sess_1');
   probe.read('state.sessionId = "sess_1"');
   timers[0].fn();
-  assert.equal(calls.length, 0, 'returning to the original device must not revive its cancelled reply');
+  assert.equal(sendCalls(calls).length, 0, 'returning to the original device must not revive its cancelled reply');
   assert.equal(probe.read('state.autoReply.enabled'), true);
   feed(probe, 'root');
   timers[1].fn();
-  assert.equal(calls.length, 1, 'new prompts are still answered after switching');
+  assert.equal(sendCalls(calls).length, 1, 'new prompts are still answered after switching');
 });
 
 test('disconnect cancels delayed replies and the next session starts with a fresh prompt', (t) => {
@@ -408,15 +416,15 @@ test('disconnect cancels delayed replies and the next session starts with a fres
   feed(probe, 'login: ');
   probe.call('autoReplyStopForSession', 'session disconnected');
   timers[0].fn();
-  assert.equal(calls.length, 0);
+  assert.equal(sendCalls(calls).length, 0);
   probe.read('state.sessionId = ""');
   feed(probe, 'login: ');
   assert.equal(timers.length, 1, 'no session means no reply');
   probe.read('state.sessionId = "sess_2"');
   feed(probe, 'login: ');
   timers[1].fn();
-  assert.equal(calls.length, 1);
-  assert.match(calls[0].url, /\/sess_2\/send-raw$/);
+  assert.equal(sendCalls(calls).length, 1);
+  assert.match(sendCalls(calls)[0].url, /\/sess_2\/send-raw$/);
 });
 
 test('the defaults ship seven rules, and the password ones start disarmed', (t) => {
@@ -532,7 +540,7 @@ test('custom login, password and Enter-only rules created in settings send the e
   feed(probe, '\r\nWelcome\r\nPress ENTER to continue');
   feed(probe, '\r\nboot>');
   await delay(10);
-  assert.deepEqual(sends.map((call) => Buffer.from(call.body.base64, 'base64').toString('utf8')),
+  assert.deepEqual(sendCalls(sends).map((call) => Buffer.from(call.body.base64, 'base64').toString('utf8')),
     ['root\r', 'admin\r', '\r', 'go']);
   assert.doesNotMatch(probe.read('state.terminalText'), /admin/);
   assert.equal(probe.call('readAppSettings').autoReplyRules[1].response, 'admin\\n');
@@ -554,10 +562,17 @@ test('editing a rule replaces it in place, preserves its enabled flag and suppor
   inputs['auto-reply-delay-input'].value = '120';
   enterRule('username:', 'operator', false, true);
   assert.equal(probe.read('state.autoReply.rules.length'), 1);
-  const saved = probe.call('readAppSettings').autoReplyRules[0];
-  assert.deepEqual(JSON.parse(JSON.stringify(saved)), {
-    pattern: 'username:', response: 'operator', isRegex: false, caseSensitive: false, delayMs: 120, enabled: false, autoSend: true,
-  });
+  const saved = JSON.parse(JSON.stringify(probe.call('readAppSettings').autoReplyRules[0]));
+  assert.equal(saved.id, id);
+  assert.equal(saved.pattern, 'username:');
+  assert.equal(saved.response, 'operator');
+  assert.equal(saved.isRegex, false);
+  assert.equal(saved.caseSensitive, false);
+  assert.equal(saved.delayMs, 120);
+  assert.equal(saved.enabled, false);
+  assert.equal(saved.autoSend, true);
+  assert.equal(saved.replies.length, 1);
+  assert.equal(saved.replies[0].response, 'operator');
   assert.equal(probe.read('state.autoReply.rules[0].id'), id);
   assert.equal(probe.read('state.autoReply.editingRuleId'), '');
   probe.call('autoReplyEditRule', id);
@@ -608,7 +623,7 @@ test('an enabled preference with no rules round-trips and resumes after adding a
   assert.equal(probe.read('els.settingAutoReplyStatus.textContent'), 'On');
   const sends = captureSends(probe);
   feed(probe, 'login: ');
-  assert.equal(sends.length, 1);
+  assert.equal(sendCalls(sends).length, 1);
   probe.call('autoReplyRemoveRule', probe.read('state.autoReply.rules[0].id'));
   assert.equal(probe.call('readAppSettings').autoReplyEnabled, true);
 });
@@ -659,6 +674,154 @@ test('Enter sends the offered reply and is swallowed', async (t) => {
   assert.equal(probe.read('state.autoReply.pending'), null);
   assert.match(probe.read('state.terminalText'), /\[auto-reply\] Matched "login:" — sent 5 byte\(s\)\./);
   assert.doesNotMatch(probe.read('state.terminalText'), /root/, 'the response never reaches the transcript');
+});
+
+test('Up and Down choose among reply options and Enter sends the selected one', async (t) => {
+  const { probe, calls } = bootWaiting([{
+    pattern: 'Password:',
+    replies: [
+      { id: 'reply_a', response: 'alpha\\n' },
+      { id: 'reply_b', response: 'beta\\n' },
+      { id: 'reply_c', response: 'gamma\\n' },
+    ],
+  }]);
+  t.after(() => probe.cleanup());
+  const writes = attachTerminal(probe);
+
+  feed(probe, 'Password: ');
+  assert.equal(probe.read('state.autoReply.pending.selectedIndex'), 0);
+  assert.match(writes.join(''), /1\/3/);
+
+  assert.equal(pressKey(probe, '\x1b[B'), true, 'Down changes the local choice');
+  assert.equal(probe.read('state.autoReply.pending.selectedIndex'), 1);
+  assert.equal(probe.read('state.autoReply.pending.response'), 'beta\\n');
+  assert.match(writes.join(''), /2\/3[\s\S]*beta/);
+
+  assert.equal(pressKey(probe, '\x1bOB'), true, 'application-cursor Down keeps cycling');
+  assert.equal(probe.read('state.autoReply.pending.selectedIndex'), 2);
+  assert.equal(pressKey(probe, '\x1b[A'), true, 'Up moves back');
+  assert.equal(probe.read('state.autoReply.pending.selectedIndex'), 1);
+
+  assert.equal(pressKey(probe, '\r'), true);
+  await delay(10);
+  assert.deepEqual(sentBytes(calls), ['beta\r']);
+  assert.notEqual(probe.call('readAppSettings').autoReplyMemory, undefined);
+  assert.doesNotMatch(probe.read('state.terminalText'), /beta/);
+});
+
+test('automatic replies remember the device choice across a renamed port', async (t) => {
+  const { probe, calls } = bootConfigured([{
+    pattern: 'Password:',
+    replies: [
+      { id: 'reply_usb_a', response: 'usb-a\\n' },
+      { id: 'reply_usb_b', response: 'usb-b\\n' },
+    ],
+  }]);
+  t.after(() => probe.cleanup());
+  await delay(60);
+  calls.length = 0;
+  const rememberedRules = JSON.stringify([{
+    pattern: 'Password:',
+    replies: [
+      { id: 'reply_usb_a', response: 'usb-a\\n' },
+      { id: 'reply_usb_b', response: 'usb-b\\n' },
+    ],
+    autoSend: true,
+  }]);
+  probe.read(`
+    state.autoReply.rules = ${rememberedRules}.map(autoReplySeedRule);
+    state.autoReply.enabled = true;
+    state.sessionId = 'sess_a';
+    state.sessionsCache = [{ sessionId: 'sess_a', type: 'serial', port: 'COM238' }];
+    state.portCatalog = new Map([['COM238', {
+      device: 'COM238', serial_number: 'USB-SERIAL-42', vid: '0x2c7c', pid: '0x6005',
+      friendly_name: 'EC200A', role: 'at', usb: { interface_number: 2 }
+    }]]);
+  `);
+  const firstKey = probe.call('autoReplyMemoryKey', 'sess_a');
+
+  feed(probe, 'Password: ');
+  await delay(10);
+  assert.deepEqual(sentBytes(calls), ['usb-a\r']);
+  feed(probe, '\r\n$ ');
+
+  probe.read(`
+    state.sessionId = 'sess_b';
+    state.sessionsCache = [{ sessionId: 'sess_b', type: 'serial', port: 'COM12' }];
+    state.portCatalog = new Map([['COM12', {
+      device: 'COM12', serial_number: 'USB-SERIAL-42', vid: '0x2c7c', pid: '0x6005',
+      friendly_name: 'EC200A', role: 'at', usb: { interface_number: 2 }
+    }]]);
+  `);
+  assert.equal(probe.call('autoReplyMemoryKey', 'sess_b'), firstKey,
+    'the USB serial number, not the COM name, identifies the remembered device');
+  feed(probe, 'Password: ');
+  await delay(10);
+  assert.deepEqual(sentBytes(calls), ['usb-a\r', 'usb-a\r'],
+    'a new prompt starts with the remembered choice');
+});
+
+test('an automatic reply advances after failure and stops after every option fails', async (t) => {
+  const { probe, calls } = bootConfigured([{
+    pattern: 'Password:',
+    replies: [
+      { id: 'reply_1', response: 'first\\n' },
+      { id: 'reply_2', response: 'second\\n' },
+    ],
+  }]);
+  t.after(() => probe.cleanup());
+  await delay(60);
+  calls.length = 0;
+  const rotationRules = JSON.stringify([{
+    pattern: 'Password:',
+    replies: [
+      { id: 'reply_1', response: 'first\\n' },
+      { id: 'reply_2', response: 'second\\n' },
+    ],
+    autoSend: true,
+  }]);
+  probe.read(`
+    state.autoReply.rules = ${rotationRules}.map(autoReplySeedRule);
+    state.autoReply.enabled = true;
+    state.sessionId = 'sess_1';
+  `);
+
+  feed(probe, 'Password: ');
+  await delay(10);
+  feed(probe, '\r\nLogin incorrect\r\n');
+  feed(probe, 'Password: ');
+  await delay(10);
+  assert.deepEqual(sentBytes(calls), ['first\r', 'second\r']);
+
+  feed(probe, '\r\nLogin incorrect\r\n');
+  feed(probe, 'Password: ');
+  await delay(10);
+  assert.deepEqual(sentBytes(calls), ['first\r', 'second\r'],
+    'the final failure must not cycle back to the first password');
+  assert.match(probe.read('state.terminalText'), /Every reply choice failed/);
+});
+
+test('an immediate repeat of an automatic prompt advances without a failure banner', async (t) => {
+  const probe = bootRenderer();
+  const calls = captureSends(probe);
+  t.after(() => probe.cleanup());
+  await delay(60);
+  probe.read('state.sessionId = "sess_1"');
+  const rules = JSON.stringify([{
+    pattern: 'Password:',
+    replies: [
+      { id: 'repeat_first', response: 'first\\n' },
+      { id: 'repeat_second', response: 'second\\n' },
+    ],
+    autoSend: true,
+  }]);
+  probe.read(`state.autoReply.rules = ${rules}.map(autoReplySeedRule); state.autoReply.enabled = true`);
+
+  feed(probe, 'Password: ');
+  await delay(10);
+  feed(probe, '\r\nPassword: ');
+  await delay(10);
+  assert.deepEqual(sentBytes(calls), ['first\r', 'second\r']);
 });
 
 test('Escape cancels the hint without sending, and the key is swallowed', async (t) => {

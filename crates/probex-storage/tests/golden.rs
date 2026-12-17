@@ -134,6 +134,47 @@ fn default_profile_matches() {
 }
 
 #[test]
+fn multi_reply_rules_and_choice_memory_round_trip() {
+    let input = json!({
+        "settings": {
+            "autoReplyRules": [{
+                "id": "ar_password",
+                "pattern": "Password:",
+                "response": "one\\n",
+                "replies": [
+                    { "id": "reply_one", "response": "one\\n" },
+                    { "id": "reply_two", "response": "two\\n" },
+                    { "response": "" }
+                ],
+                "autoSend": true
+            }],
+            "autoReplyMemory": {
+                "serial-usb:2c7c:6005:ABC:2": {
+                    "ar_password": { "replyId": "reply_two", "updatedAt": 1234 }
+                },
+                "bad": { "rule": { "replyId": "" } }
+            }
+        }
+    });
+    let sanitized = profile::sanitize_profile(&input).unwrap();
+    let rule = &sanitized["settings"]["autoReplyRules"][0];
+    assert_eq!(rule["id"], "ar_password");
+    assert_eq!(rule["replies"].as_array().unwrap().len(), 2);
+    assert_eq!(rule["replies"][1]["id"], "reply_two");
+    assert_eq!(
+        sanitized["settings"]["autoReplyMemory"]["serial-usb:2c7c:6005:ABC:2"]["ar_password"],
+        json!({ "replyId": "reply_two", "updatedAt": 1234 })
+    );
+    assert!(sanitized["settings"]["autoReplyMemory"]
+        .get("bad")
+        .is_none());
+
+    let dir = scratch("multi-reply-memory");
+    profile::write_profile(&dir, &sanitized).unwrap();
+    assert_eq!(profile::read_profile(&dir), sanitized);
+}
+
+#[test]
 fn quick_command_group_order_is_normalized_and_round_trips() {
     let input = json!({
         "settings": {
